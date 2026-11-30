@@ -1295,6 +1295,16 @@ Vehicle::~Vehicle()
 
 	if (this->index == VehicleID::Invalid()) return; // Temporary instances which were never added to the pool
 
+	/* R3R (第 528 轮 / KI-698-C): any other way a train can be destroyed (company
+	 * removal, disaster clean-up, ...) must drop its couple target lock too, so no
+	 * surviving partner keeps a lock pointing at a freed train.
+	 * Only the chain head may run this: this destructor deletes head->next
+	 * recursively, so a non-head car's `previous` pointer already dangles and
+	 * First() would dereference freed memory. */
+	if (this->type == VehicleType::Train && this->Previous() == nullptr) {
+		R3RReleaseCouplePair(Train::From(this), "destroyed");
+	}
+
 	if (this->type != VehicleType::Effect) InvalidateVehicleTickCaches();
 
 	if (this->type == VehicleType::Disaster) RemoveFromOtherVehicleTickCache(this);

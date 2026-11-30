@@ -8,6 +8,9 @@
 /** @file train_cmd.cpp Handling of trains. */
 
 #include "stdafx.h"
+#include <cstdarg>
+#include <filesystem>
+#include <vector>
 #include <set>
 #include <string_view>
 #include <unordered_map>
@@ -78,6 +81,7 @@
 #include "safeguards.h"
 
 extern btree::btree_multimap<VehicleID, PendingSpeedRestrictionChange> _pending_speed_restriction_change_map;
+
 
 enum {
 	REALISTIC_BRAKING_MIN_SPEED = 5,
@@ -2640,6 +2644,30 @@ static void R3RNormaliseArticGroupBakes(Train *head)
 }
 
 /**
+ * R3R (第 529 轮续 / KI-699): 这条链"是否正在等待被挂接"，含库内停放态。
+ *
+ * 库外的口径一字不变：只有 `current_order == OT_WAIT_COUPLE` 才算在等。
+ *
+ * 库内多一条：停着的车**不跑 ProcessOrders**，所以 `current_order` 会一直停在
+ * `OT_NOTHING`，真正的等待命令留在**有效表**的当前条里。现场
+ * （build\R3Rdepot.log，2026-11-29 19:01）：
+ *     veh=118 ord=0 idxOrd=17(WAIT_COUPLE) stops=1 trk=80 full=1
+ * 它明明就是等待被挂的那一条，却因为 `current_order` 为空而进不了候选集。
+ *
+ * @param t 候选链头。
+ * @return True 表示它正在等（或停在库里等）被挂接。
+ */
+static bool R3RIsWaitingForCouple(const Train *t)
+{
+	if (t == nullptr) return false;
+	if (t->current_order.IsType(OT_WAIT_COUPLE)) return true;
+	if (!IsRailDepotTile(t->tile)) return false;
+	const Order *const pending = (t->GetEffectiveOrders() != nullptr) ?
+			t->GetOrder(t->cur_real_order_index) : nullptr;
+	return pending != nullptr && pending->IsType(OT_WAIT_COUPLE);
+}
+
+/**
  * R3R (KI-62): whether a consist may be the destination of an automatic coupling
  * (and may therefore be coupled onto once a locomotive has reached it).
  *
@@ -2713,7 +2741,9 @@ bool R3RIsCoupleTarget(const Train *t)
 	 * 代价（预期行为）：对方进站滑行期间 `found=0`，挂接方继续原地等；
 	 * 对方停稳后下一 tick 即可被锁。 */
 	if (t->cur_speed != 0) return false;
-	return t->current_order.IsType(OT_WAIT_COUPLE);
+	/* R3R (第 529 轮续 / KI-699): 库内停放态下 current_order 恒为 OT_NOTHING，
+	 * 等待命令在有效表里；用 R3RIsWaitingForCouple() 统一两种形态。 */
+	return R3RIsWaitingForCouple(t);
 }
 
 /**
@@ -4712,6 +4742,21 @@ CommandCost CmdSellRailWagon(DoCommandFlags flags, Vehicle *t, bool sell_chain, 
 		if (!HasBit(v->subtype, GVSF_VIRTUAL)) {
 			InvalidateWindowData(WindowClass::VehicleDepot, v->tile.base());
 			InvalidateVehicleListWindows(VehicleType::Train);
+		}
+
+		/* R3R (第 528 轮 / KI-698-C): if the sold block contains the chain head, the
+		 * lock that head carries dies with it. Drop both halves while the object is
+		 * still alive, otherwise the surviving partner keeps a lock pointing at a
+		 * destroyed train (and R3RHasCouplePair() keeps advertising the waiting
+		 * consist as taken). Selling only part of the chain leaves the head in
+		 * place, so a legitimate rendezvous is untouched. */
+		if (sell_head != nullptr) {
+			for (const Train *r3r_sold = sell_head; r3r_sold != nullptr; r3r_sold = r3r_sold->Next()) {
+				if (r3r_sold == first) {
+					R3RReleaseCouplePair(first, "sold");
+					break;
+				}
+			}
 		}
 
 		/* Actually delete the sold 'goods' */
@@ -12264,6 +12309,513 @@ static void Couple(Train *v, Train *u)
 	v->MarkDirty();
 }
 
+/* ================= R3R 第 530 轮临时探针（验证 U-530-5） =================
+ *
+ * 要回答的唯一问题：把挂接寻路的 follower 换成原生 CYapfFollowRailT 之后，
+ * 原生的安全位回溯会不会让预留停在**会合点前一格**？
+ *
+ * 背景：原生 FindSafePositionOnSafePositionNodes() 只把预留推进到路径上第一个
+ * IsSafeWaitingPosition()==true 的格。会合点通常是站台格、无信号，而
+ * IsSafeWaitingPosition() 对「站台内无信号、且后面还有可走轨」的格返回 false
+ * （它只判几何，不看预留）。若会合点不是安全位，预留就停在它前一格，机车开到
+ * 那儿停住，TrainCoupleHandler 每 tick 返回 false —— 永远贴不上，症状与本次
+ * 报告一致。
+ *
+ * 判读：
+ *   MEET-TD 任一行 safeEOL=1  → 结局 A：会合点本身就是安全位，换 follower 即可。
+ *   MEET-TD 全部 safeEOL=0    → 结局 B 或 C：需要 ExtendTrainReservation 续铺过去
+ *                                 （B）或在回溯里把会合点当作额外停止点（C）。
+ *   free=0                     → 这一格还被别人（或车底）占着，另一件事；
+ *                                 partner-air 豁免生效时它应为 1。
+ *
+ * 只读：不写地图、不改车辆状态，只 fopen/fprintf/fclose。
+ * 开关：环境变量 R3R_DBG=0 关闭。节流：每个 (车, 会合点) 只写一次。
+ * 用非 static 函数 + yapf_destrail.hpp 侧手写 extern 的方式接线，避免改 .h 结构。
+ */
+
+/* 第 530 轮续：第一次跑没生成 R3R_debug.log —— 说明探针一次都没执行到。
+ * 快照函数在会合点探针之前有 8 处提前返回，任何一处命中都会让上面那个探针
+ * 静默不执行、连文件都不创建。所以必须再补一条"入口 + 退出原因"的记录，
+ * 否则 "探针没生效" 与 "配对锁没建立" 无法区分。
+ *
+ * 阶段码（stage）：
+ *   0 ENTRY              进入快照函数（= SetDestination 被调过 = 挂接寻路跑过）
+ *   1 SKIP depot         车库型挂接，不走快照
+ *   2 SKIP no-head       取不到链头
+ *   3 SKIP no-pair       本链 r3r_couple_target 为空 —— 配对锁没建立
+ *   4 SKIP bad-pair-id   锁里记的车号已失效
+ *   5 SKIP target-gone   锁里的车不存在 / 不是主车
+ *   6 SKIP target-not-wait  车底订单不是 WAIT_COUPLE
+ *   7 SKIP target-not-stn   车底不在站台格（会合点算不出"排"）
+ *   8 SKIP pair-mismatch 配对锁不是双向成立
+ *   9 OK                 快照成立，会合点已算出（由 R3RProbeMeet 继续打明细）
+ */
+/* R3R（第 530 轮续二）：日志落盘路径。
+ *
+ * 上一版直接用 fopen("R3R_debug.log") —— 那是相对路径，解析基准是**进程当前
+ * 工作目录**，而它取决于玩家怎么启动游戏（快捷方式 / Start-Process / 命令行），
+ * 完全不可控。实测结果是文件哪都没出现，连"写失败"都看不见。
+ *
+ * 现在按可靠性顺序试多个绝对路径，并把每个尝试的结果写进文件头：
+ *   1. 进程 CWD（历史上 R3R_debug.log 就落在这里）
+ *   2. OpenTTD 个人目录（Documents\OpenTTD，crashlog 就写这里，一定可写）
+ *   3. exe 所在目录
+ * 第一条成功的就用；若全部失败，用 Debug() 报到游戏控制台。
+ */
+extern std::string _personal_dir; // fileio_func.h
+
+static const std::string &R3RProbeLogPath()
+{
+	static std::string chosen;
+	static bool tried = false;
+	if (tried) return chosen;
+	tried = true;
+
+	std::string tried_paths;
+	std::vector<std::string> candidates;
+
+	std::error_code ec;
+	const std::string cwd = std::filesystem::current_path(ec).string();
+	if (!ec) candidates.push_back(cwd + "\\R3R_debug.log");
+
+	if (!_personal_dir.empty()) {
+		std::string dir = _personal_dir;
+		if (!dir.empty() && dir.back() != '\\' && dir.back() != '/') dir += '\\';
+		candidates.push_back(dir + "R3R_debug.log");
+	}
+
+	for (const std::string &p : candidates) {
+		FILE *f = fopen(p.c_str(), "a");
+		tried_paths += p;
+		tried_paths += (f != nullptr) ? " [OK] " : " [FAIL] ";
+		if (f != nullptr) {
+			fclose(f);
+			chosen = p;
+			break;
+		}
+	}
+
+	/* 诊断头：无论成功与否都把"试过哪些路径"落下来。若全部失败，改打控制台。 */
+	if (!chosen.empty()) {
+		FILE *f = fopen(chosen.c_str(), "a");
+		if (f != nullptr) {
+			fprintf(f, "R3R530-PROBE cwd=%s personal=%s tried=%s\n",
+					cwd.c_str(), _personal_dir.c_str(), tried_paths.c_str());
+			fclose(f);
+		}
+	} else {
+		Debug(misc, 0, "R3R530-PROBE: could not open any log path; tried: {}", tried_paths);
+	}
+	return chosen;
+}
+
+/** 追加一行到已选定的日志路径（每次 fopen/fclose，保证落盘）。 */
+static void R3RProbeWrite(const char *fmt, ...)
+{
+	const std::string &path = R3RProbeLogPath();
+	if (path.empty()) return;
+	FILE *f = fopen(path.c_str(), "a");
+	if (f == nullptr) return;
+	va_list ap;
+	va_start(ap, fmt);
+	vfprintf(f, fmt, ap);
+	va_end(ap);
+	fclose(f);
+}
+
+/* 启动横幅：挂在 Train::Tick() 入口，只用一次。
+ * 作用是把"exe 是新的 / 探针活着 / 日志落在哪"这三件事一次证明掉 ——
+ * 否则"没日志"永远无法区分是没执行还是写不进去。 */
+extern const char _openttd_revision[]; // rev.h
+
+void R3RProbeBanner()
+{
+	static bool done = false;
+	if (done) return;
+	done = true;
+	R3RProbeWrite("R3R530-BANNER alive=1 tick=%u rev=%s\n", (uint)_tick_counter, _openttd_revision);
+}
+
+/* R3R（第 530 轮续四）：挂接"启动链"的阶段探针。
+ *
+ * 起因：MEET-STAGE 与 CPL-ENTER 在玩家完整跑过挂接场景后**仍为 0 条**，
+ * 说明挂接寻路根本没被启动。问题从"算不出来"上移到"谁会去调它"。
+ * 上游只有一条驱动链：
+ *   TrainLocoHandler()
+ *     → R3RSkipCoupleOrdersForRealArtic()   ← 可能把 OT_GOTO_COUPLE 命令整个跳掉
+ *     → R3REnsureCouplePair()               ← 配对锁；建立成功才"踢一脚"订路
+ *         → TryPathReserveWithResultFlags()  → ChooseTrainTrack() → 挂接分支
+ * 以及一道排在它们之间的门：
+ *   if (Stopped && cur_speed == 0) return true;   ← 此门之后的一切永不执行
+ *
+ * 本探针把这条链的每一站打一行，一次判死卡在哪。
+ *
+ * 阶段码（gate）：
+ *   0 HANDLER-ENTRY   进入 TrainLocoHandler，且（当前订单或实表当前项）是挂接命令
+ *   1 STOPPED-BLOCK   被"停止即冻结"门挡回
+ *   2 SKIP-ARTIC      R3RSkipCoupleOrdersForRealArtic 把命令跳掉了
+ *   3 ENSURE-NOPAIR   扫描跑完但没有候选
+ *   4 ENSURE-BACKOFF  退避窗口内，本轮没扫
+ *   5 ENSURE-LOCKED   配对锁建立/保持成功（此时必然会去订路，故 CPL-ENTER 应随之出现）
+ *   6 NOT-COUPLE-ORDER 进了 handler 但订单不是挂接命令
+ *
+ * 节流：同一 (车, 阶段) 只写一次，附加字段按需。
+ */
+void R3RProbeGate(const Train *v, int stage)
+{
+	if (v == nullptr) return;
+	static const bool r3r_gate_probe_off = []() {
+		const char *env = std::getenv("R3R_DBG");
+		return env != nullptr && env[0] == '0';
+	}();
+	if (r3r_gate_probe_off) return;
+
+	static std::unordered_map<uint64_t, uint8_t> r3r_gate_seen;
+	const uint64_t key = ((uint64_t)v->index.base() << 8) | (uint64_t)(stage & 0xFF);
+	if (r3r_gate_seen.find(key) != r3r_gate_seen.end()) return;
+	r3r_gate_seen[key] = 1;
+
+	static const char *const names[] = {
+		"HANDLER-ENTRY",        ///< 0 闯过门 A、门 B
+		"STOPPED-BLOCK",        ///< 1 被"停止即冻结"挡回
+		"SKIP-ARTIC",           ///< 2 被 R3RSkipCoupleOrdersForRealArtic 跳掉命令
+		"ENSURE-NOPAIR",        ///< 3 配对扫描无候选
+		"ENSURE-BACKOFF",       ///< 4 退避窗口内没扫
+		"ENSURE-LOCKED",        ///< 5 配对锁建立成功
+		"RESV-ENTRY",           ///< 6 进入 TryPathReserveWithResultFlags
+		"RESV-NOBOOK-PARKED",   ///< 7 被 D1 R3RIsParkedWaiting 拒
+		"RESV-NOBOOK-WAIT",     ///< 8 被 D2 R3RShouldActAsWaitingForCouple 拒
+		"RESV-NOBOOK-WP",       ///< 9 被 D3 R3RShouldHoldForCouple 拒
+		"RESV-CORE",            ///< 10 三门全过，进入 R3RTryPathReserveCore
+		"DEPOT-RESV-BLOCK",     ///< 11 车库：库格预留被占
+		"DEPOT-NEXT-BLOCK",     ///< 12 车库：库口下一格被占
+		"DEPOT-PASS",           ///< 13 车库分支通过
+		"RESV-ALREADY-OK",      ///< 14 手上已有可用前路，早退（本 tick 不重订）
+		"CHOOSE-TT",            ///< 15 真的调用 ChooseTrainTrack
+		"REACH0",               ///< 16 下一格无可走轨，ChooseTrainTrack 整段跳过
+		"QUICK-EXIT-SAFE",      ///< 17 短预留快退被挂接订单豁免（修复现场标记）
+	};
+	const char *name = (stage >= 0 && stage <= 17) ? names[stage] : "?";
+
+	const Train *head = (v->First() != nullptr) ? Train::From(v->First()) : nullptr;
+	const VehicleOrderID real_idx = head->cur_real_order_index;
+	const Order *real_ord = (head->GetNumOrders() > 0 && (uint)real_idx < head->GetNumOrders())
+			? head->GetOrder(real_idx) : nullptr;
+	R3RProbeWrite("CPL-GATE veh=%u stage=%d %s cur=%d curCouple=%d real=%d realType=%d dest=%d spd=%d stopped=%d tile=%u,%u tgt=%d req=%d\n",
+			(uint)v->index.base(), stage, name,
+			(int)v->current_order.GetType(),
+			v->current_order.IsType(OT_GOTO_COUPLE) ? 1 : 0,
+			(int)real_idx,
+			(real_ord != nullptr) ? (int)real_ord->GetType() : -1,
+			(int)v->current_order.GetDestination().ToStationID().base(),
+			(int)v->cur_speed,
+			v->vehstatus.Test(VehState::Stopped) ? 1 : 0,
+			(uint)TileX(v->tile), (uint)TileY(v->tile),
+			(int)head->r3r_couple_target.base(), (int)head->r3r_couple_requester.base());
+}
+
+static void R3RProbeOpenFile(FILE **f)
+{
+	const std::string &path = R3RProbeLogPath();
+	*f = path.empty() ? nullptr : fopen(path.c_str(), "a");
+}
+
+/** 记录快照函数走到了哪一个阶段。每个 (车, 阶段) 只写一次。 */
+void R3RProbeMeetStage(const Train *v, int stage)
+{
+	static const bool r3r_meet_probe_off = []() {
+		const char *env = std::getenv("R3R_DBG");
+		return env != nullptr && env[0] == '0';
+	}();
+	if (r3r_meet_probe_off) return;
+	if (v == nullptr) return;
+
+	static std::unordered_map<uint32_t, int> r3r_stage_seen;
+	const uint32_t key = (uint32_t)v->index.base();
+	const auto it = r3r_stage_seen.find(key);
+	if (it != r3r_stage_seen.end() && it->second == stage) return;
+	r3r_stage_seen[key] = stage;
+
+	FILE *f = nullptr;
+	R3RProbeOpenFile(&f);
+	if (f == nullptr) return;
+
+	static const char *const names[] = {
+		"ENTRY", "SKIP-depot", "SKIP-no-head", "SKIP-no-pair", "SKIP-bad-pair-id",
+		"SKIP-target-gone", "SKIP-target-not-wait", "SKIP-target-not-stn",
+		"SKIP-pair-mismatch", "OK",
+	};
+	const char *name = (stage >= 0 && stage <= 9) ? names[stage] : "?";
+
+	const Train *head = (v->First() != nullptr) ? Train::From(v->First()) : nullptr;
+	const VehicleID tgt = (head != nullptr) ? head->r3r_couple_target : VehicleID::Invalid();
+	const VehicleID req = (head != nullptr) ? head->r3r_couple_requester : VehicleID::Invalid();
+	const Train *other = Train::GetIfValid(tgt);
+	fprintf(f, "MEET-STAGE veh=%u stage=%d %s order=%d ordDest=%d spd=%d tile=%u,%u tgtHead=%d reqHead=%d tgtOrd=%d tgtTile=%u,%u tgtFirst=%d\n",
+			(uint)v->index.base(), stage, name,
+			(int)v->current_order.GetType(),
+			(int)v->current_order.GetDestination().ToStationID().base(),
+			(int)v->cur_speed,
+			(uint)TileX(v->tile), (uint)TileY(v->tile),
+			(int)tgt.base(), (int)req.base(),
+			(other != nullptr) ? (int)other->current_order.GetType() : -1,
+			(other != nullptr) ? (uint)TileX(other->tile) : 0,
+			(other != nullptr) ? (uint)TileY(other->tile) : 0,
+			(other != nullptr) ? (int)other->current_order.IsType(OT_WAIT_COUPLE) : -1);
+	fclose(f);
+}
+
+/** 挂接寻路入口被调用过。用来区分 "寻路根本没跑" 与 "跑了但快照没成立"。 */
+void R3RProbeCoupleEnter(const Train *v)
+{
+	if (v == nullptr) return;
+	static const bool r3r_enter_probe_off = []() {
+		const char *env = std::getenv("R3R_DBG");
+		return env != nullptr && env[0] == '0';
+	}();
+	if (r3r_enter_probe_off) return;
+
+	static std::unordered_map<uint32_t, uint64_t> r3r_enter_seen;
+	const uint32_t key = (uint32_t)v->index.base();
+	const auto it = r3r_enter_seen.find(key);
+	if (it != r3r_enter_seen.end() && it->second == (uint64_t)_tick_counter) return;
+	r3r_enter_seen[key] = (uint64_t)_tick_counter;
+
+	FILE *f = nullptr;
+	R3RProbeOpenFile(&f);
+	if (f == nullptr) return;
+	fprintf(f, "CPL-ENTER veh=%u tick=%u order=%d spd=%d tile=%u,%u\n",
+			(uint)v->index.base(), (uint)_tick_counter,
+			(int)v->current_order.GetType(), (int)v->cur_speed,
+			(uint)TileX(v->tile), (uint)TileY(v->tile));
+	fclose(f);
+}
+
+void R3RProbeMeet(const Train *v, TileIndex meet)
+{
+	if (v == nullptr || meet == INVALID_TILE) return;
+	static const bool r3r_meet_probe_off = []() {
+		const char *env = std::getenv("R3R_DBG");
+		return env != nullptr && env[0] == '0';
+	}();
+	if (r3r_meet_probe_off) return;
+
+	static std::unordered_map<uint32_t, uint32_t> r3r_meet_seen;
+	const uint32_t key = (uint32_t)v->index.base();
+	const uint32_t sig = (uint32_t)meet.base();
+	const auto it = r3r_meet_seen.find(key);
+	if (it != r3r_meet_seen.end() && it->second == sig) return;
+	r3r_meet_seen[key] = sig;
+
+	FILE *f = nullptr;
+	R3RProbeOpenFile(&f);
+	if (f == nullptr) return;
+
+	const bool is_stn = IsRailStationTile(meet);
+	fprintf(f, "MEET-CHK veh=%u meet=%u,%u stn=%d stnid=%d axis=%d loco=%d,%d\n",
+			(uint)v->index.base(), (uint)TileX(meet), (uint)TileY(meet),
+			is_stn ? 1 : 0,
+			is_stn ? (int)GetStationIndex(meet).base() : -1,
+			is_stn ? (int)GetRailStationAxis(meet) : -1,
+			(int)v->x_pos, (int)v->y_pos);
+
+	const TrackdirBits tdbs = GetTileTrackdirBits(meet, ::TransportType::Rail, 0);
+	for (TrackdirBits tb = tdbs; tb != TRACKDIR_BIT_NONE; tb = KillFirstBit(tb)) {
+		const Trackdir td = (Trackdir)FindFirstBit(tb);
+		const bool safe_eol = IsSafeWaitingPosition(v, meet, td, true, _settings_game.pf.forbid_90_deg);
+		const bool safe_noeol = IsSafeWaitingPosition(v, meet, td, false, _settings_game.pf.forbid_90_deg);
+		const bool wfree = IsWaitingPositionFree(v, meet, td, _settings_game.pf.forbid_90_deg);
+		const bool held = TrackOverlapsTracks(GetReservedTrackbits(meet), TrackdirToTrack(td));
+		fprintf(f, "MEET-TD  veh=%u meet=%u,%u td=%d track=%d resid=%d safeEOL=%d safeNoEOL=%d free=%d\n",
+				(uint)v->index.base(), (uint)TileX(meet), (uint)TileY(meet),
+				(int)td, (int)TrackdirToTrack(td), held ? 1 : 0,
+				safe_eol ? 1 : 0, safe_noeol ? 1 : 0, wfree ? 1 : 0);
+	}
+	fclose(f);
+}
+
+/* 挂接寻路返回后的现场：预留实际覆盖到哪一格、返回的轨、以及订单目的地。
+ * 用来把 MEET-CHK 的"理论安全位"与实际预留终点对账 —— 若两者相等的格就是
+ * 会合点，说明预留确实覆盖了会合点；若停在会合点前一格，就是结局 C 的现场。 */
+/* R3R（第 530 轮续五）：会合点为什么算不出来。
+ *
+ * 现场（build\R3R_debug.log，2026-11-30 02:00:43，veh=66）：
+ *   MEET-STAGE veh=66 stage=0 ENTRY tgtTile=1424,1874
+ *   MEET-STAGE veh=66 stage=9 OK                      <- 快照成立
+ *   （但没有 MEET-CHK / MEET-TD，因为 R3RProbeMeet 在 meet==INVALID_TILE 时直接返回）
+ *   CPL-RESV-END veh=66 front=1513,1877 resvEnd=1424,1874 dest=1431,1874
+ * ⇒ snap_meet_tile == INVALID_TILE，终点退回「同排」口径（整排站台格都算到达），
+ *   于是机车把预留一路铺到车底自己的 1424,1874，而不是紧贴车尾的那一格。
+ *
+ * R3RComputeMeetTile() 有四个提前返回点，本探针把"是哪一条"打出来：
+ *   reason 0 = near_tile == far_tile          （车底两端同格 / 只有一节）
+ *   reason 1 = near_tile 不是站台格            （车底近端已伸到站台外）
+ *   reason 2 = near_c == far_c                 （两端在同一条垂直线上，取不到轴向差）
+ *   reason 3 = meet 格不是铁轨/站台            （紧贴那一格不可通行）
+ *   reason 9 = OK                              （应该同时出现 MEET-CHK）
+ */
+void R3RProbeMeetCalc(TileIndex near_tile, TileIndex far_tile, int reason)
+{
+	static const bool r3r_off = []() {
+		const char *env = std::getenv("R3R_DBG");
+		return env != nullptr && env[0] == '0';
+	}();
+	if (r3r_off) return;
+
+	static std::unordered_map<uint64_t, uint8_t> seen;
+	const uint64_t key = ((uint64_t)near_tile.base() << 20) ^ ((uint64_t)far_tile.base() << 4) ^ (uint64_t)reason;
+	if (seen.find(key) != seen.end()) return;
+	seen[key] = 1;
+
+	FILE *f = nullptr;
+	R3RProbeOpenFile(&f);
+	if (f == nullptr) return;
+	const bool near_stn = IsRailStationTile(near_tile);
+	const bool far_stn = IsRailStationTile(far_tile);
+	fprintf(f, "MEET-CALC near=%u,%u stn=%d far=%u,%u stn=%d reason=%d %s\n",
+			(uint)TileX(near_tile), (uint)TileY(near_tile), near_stn ? 1 : 0,
+			(uint)TileX(far_tile), (uint)TileY(far_tile), far_stn ? 1 : 0,
+			reason,
+			reason == 0 ? "SAME-TILE" : reason == 1 ? "NEAR-NOT-STN" :
+			reason == 2 ? "SAME-AXIS-C" : reason == 3 ? "MEET-NOT-RAIL" : "OK");
+	fclose(f);
+}
+
+/* R3R（第 531 轮, 修法 C）：本次挂接预留被截断到哪一格。
+ * full = 摸路给出的全程格数；seg = 截到"第一个安全位"后的格数；
+ * stop = 截断后的终点格。判读：seg < full ⇒ 逐段推进生效（与原生同构）；
+ * seg == full ⇒ 整条路上没有安全位，直达会合点（正确行为）。 */
+void R3RProbeSeg(size_t full, size_t seg, TileIndex stop)
+{
+	static const bool r3r_off = []() {
+		const char *env = std::getenv("R3R_DBG");
+		return env != nullptr && env[0] == '0';
+	}();
+	if (r3r_off) return;
+
+	static std::unordered_map<uint64_t, uint8_t> seen;
+	const uint64_t key = ((uint64_t)full << 20) ^ ((uint64_t)seg << 8) ^ (uint64_t)stop.base();
+	if (seen.find(key) != seen.end()) return;
+	seen[key] = 1;
+
+	FILE *f = nullptr;
+	R3RProbeOpenFile(&f);
+	if (f == nullptr) return;
+	fprintf(f, "CPL-SEG full=%u seg=%u stop=%u,%u %s\n",
+			(uint)full, (uint)seg,
+			stop == INVALID_TILE ? 0 : (uint)TileX(stop),
+			stop == INVALID_TILE ? 0 : (uint)TileY(stop),
+			seg < full ? "SEGMENTED" : "FULL");
+	fclose(f);
+}
+
+void R3RProbeCoupleResvEnd(const Train *v, Track result)
+{
+	if (v == nullptr || result == INVALID_TRACK) return;
+
+	static const bool r3r_resv_probe_off = []() {
+		const char *env = std::getenv("R3R_DBG");
+		return env != nullptr && env[0] == '0';
+	}();
+	if (r3r_resv_probe_off) return;
+
+	/* 只在值变化时写一行：result/front tile 每 tick 都可能重复。 */
+	static std::unordered_map<uint32_t, uint32_t> r3r_resv_seen;
+	const Train *const front = v->GetMovingFront();
+	const TileIndex front_tile = (front != nullptr) ? front->tile : v->tile;
+	const PBSTileInfo resv = FollowTrainReservation(v, nullptr, FollowTrainReservationFlag::IgnoreLookahead);
+	const uint32_t key = (uint32_t)v->index.base();
+	const uint32_t sig = ((uint32_t)resv.tile.base() << 4) ^ (uint32_t)result;
+	const auto it = r3r_resv_seen.find(key);
+	if (it != r3r_resv_seen.end() && it->second == sig) return;
+	r3r_resv_seen[key] = sig;
+
+	FILE *f = fopen("R3R_debug.log", "a");
+	if (f == nullptr) return;
+	fprintf(f, "CPL-RESV-END veh=%u ret=%d front=%u,%u resvEnd=%u,%u dest=%u,%u spd=%d\n",
+			(uint)v->index.base(), (int)result,
+			(uint)TileX(front_tile), (uint)TileY(front_tile),
+			(uint)TileX(resv.tile), (uint)TileY(resv.tile),
+			(uint)TileX(v->dest_tile), (uint)TileY(v->dest_tile),
+			(int)v->cur_speed);
+	fclose(f);
+}
+
+/* R3R（第 531 轮, KI-717 步 0）：选轨决策的真值 —— 分清"沿预留走"与"零预留前滚"。
+ *
+ * 为什么需要它：`CPL-RESV-END` 的 `ret` 是 ChooseTrainTrack() 交给行进层的轨，但它有两条来路 ——
+ *   ① 原生早退 `return { FindFirstTrack(res_tracks), ... }`（res_tracks 已按 enterdir 过滤）：
+ *      沿自己已订的轨走，合法；
+ *   ② 挂接寻路失败后的 `FindFirstTrack(tracks)`（本格**全部**可走轨）：可能一格预留都没有。
+ * 单看 ret 无法区分，而这两种情况的修法完全不同。本探针在早退判定点把三个位图并排打出来。
+ *
+ * 字段：
+ *   tracks = 本格可走轨（进参）
+ *   resv   = GetReservedTrackbits(tile) & DiagdirReachesTracks(enterdir)，**任何人的**
+ *   own    = resv 中归属本车链头的位（仅 plain rail 逐位判定；站台整格位原样计入）
+ *   exit   = 1 吃了原生早退（沿预留），0 落到 Extend + A*
+ *   st/fo  = `stuck_retry` / `foreign_res` 的取值（`split_res` / `no_lookahead` 已在
+ *            KI-718 删除，不再有这两个字段）
+ *
+ * 判读：
+ *   own 非空 + exit=1  ⇒ 沿预留，正常（原生行为）
+ *   own 非空 + exit=0  ⇒ 有预留却仍去寻路 ⇒ 只可能是 st=1（停住占接车），看 CPL-PICK-BEST
+ *   own == NONE        ⇒ 本格无我方预留，exit 必为 0，属正常续铺 */
+void R3RProbeCouplePick(const Train *v, TileIndex tile, TrackBits tracks, TrackBits resv,
+		TrackBits own, int exit, int stuck, int foreign)
+{
+	if (v == nullptr) return;
+	static const bool r3r_off = []() {
+		const char *env = std::getenv("R3R_DBG");
+		return env != nullptr && env[0] == '0';
+	}();
+	if (r3r_off) return;
+
+	static std::unordered_map<uint64_t, uint8_t> seen;
+	const uint64_t key = ((uint64_t)v->index.base() << 40) ^ ((uint64_t)tile.base() << 12)
+			^ ((uint64_t)tracks << 8) ^ ((uint64_t)resv << 4) ^ (uint64_t)own;
+	if (seen.find(key) != seen.end()) return;
+	seen[key] = 1;
+
+	FILE *f = nullptr;
+	R3RProbeOpenFile(&f);
+	if (f == nullptr) return;
+	fprintf(f, "CPL-PICK veh=%u tile=%u,%u tracks=0x%X resv=0x%X own=0x%X exit=%d st=%d fo=%d %s\n",
+			(uint)v->index.base(), (uint)TileX(tile), (uint)TileY(tile),
+			(uint)tracks, (uint)resv, (uint)own, exit, stuck, foreign,
+			own == TRACK_BIT_NONE ? "NO-OWN" : (exit ? "RESV-WALK" : "ASTAR"));
+	fclose(f);
+}
+
+/* R3R（第 531 轮, KI-717 步 0）：挂接分支最终采纳了什么。
+ * astarOK = A* 是否找到路（out 参数 r3r_couple_path_found）；ret = 它交回的轨；best = 实际返回给行进层的轨。
+ * 判读：astarOK=1 且 best!=ret ⇒ 采纳门把它丢了（KI-712 家族）；
+ *       astarOK=0 ⇒ 走的是失败回退，best 来自 FindFirstTrack(tracks)。 */
+void R3RProbeCouplePickBest(const Train *v, TileIndex tile, int astar_ok, Track ret, Track best)
+{
+	if (v == nullptr) return;
+	static const bool r3r_off = []() {
+		const char *env = std::getenv("R3R_DBG");
+		return env != nullptr && env[0] == '0';
+	}();
+	if (r3r_off) return;
+
+	static std::unordered_map<uint64_t, uint8_t> seen;
+	const uint64_t key = ((uint64_t)v->index.base() << 40) ^ ((uint64_t)tile.base() << 12)
+			^ ((uint64_t)astar_ok << 10) ^ ((uint64_t)ret << 5) ^ (uint64_t)best;
+	if (seen.find(key) != seen.end()) return;
+	seen[key] = 1;
+
+	FILE *f = nullptr;
+	R3RProbeOpenFile(&f);
+	if (f == nullptr) return;
+	fprintf(f, "CPL-PICK-BEST veh=%u tile=%u,%u astarOK=%d ret=%d best=%d %s\n",
+			(uint)v->index.base(), (uint)TileX(tile), (uint)TileY(tile),
+			astar_ok, (int)ret, (int)best,
+			astar_ok ? (ret == best ? "ADOPT" : "DROPPED") : "FALLBACK");
+	fclose(f);
+}
+
 /**
  * Does the coupler's GOTO_COUPLE order allow this candidate at all?
  *
@@ -12343,9 +12895,11 @@ static bool R3RCanCoupleNow(const Train *coupler, const Train *target, const cha
 		reason = "active-not-goto";
 	} else if (!target->IsSegmentFront()) {
 		reason = "target-not-segment";
-	} else if (!target->current_order.IsType(OT_WAIT_COUPLE)) {
+	} else if (!R3RIsWaitingForCouple(target)) {
 		reason = "target-not-wait";
 	} else if (coupler->vehstatus.Test(VehState::Stopped)) {
+		/* R3R (第 529 轮续三 / KI-701, 玩家拍板「停止即冻结」): 库内也不再豁免。
+		 * 停止 = 不执行任何行动，包括挂接。 */
 		reason = "active-stopped";
 	} else if (target->vehstatus.Test(VehState::Stopped)) {
 		reason = "target-stopped";
@@ -12564,6 +13118,8 @@ R3RUnpairCoupleTargets(coupler);
 		 * 这是迟滞的实现点——`parked-no-pair` 门在退避窗口里沿用上一次真正扫完的
 		 * 结论，结论不会因为"这一 tick 没扫"而翻转，于是不会出现 0/27/30 那种
 		 * 每 tick 一开一关的蠕动起步。 */
+		/* R3R（第 530 轮探针）：退避窗口内没扫。 */
+		R3RProbeGate(coupler, 4);
 		return;
 	}
 
@@ -12587,6 +13143,8 @@ R3RUnpairCoupleTargets(coupler);
 			continue;
 		}
 		if (!R3RIsCoupleTarget(t)) { continue; }
+		/* R3R (第 529 轮续三 / KI-701, 玩家拍板「停止即冻结」): 被停止的等待车底
+		 * 同样不参与挂接 —— 库内也不再豁免。想让别人来取，就把它启动。 */
 		if (t->vehstatus.Test(VehState::Stopped)) { continue; }
 		/* R3R (KI-319, round 212): the destination rule is applied *here*, before
 		 * the pair-lock report, and not only by R3RCoupleAllowedIgnoringPair()
@@ -12622,6 +13180,8 @@ R3RUnpairCoupleTargets(coupler);
 		_r3r_pair_scan_tick[coupler->index.base()] = _tick_counter;
 		/* 第 318 轮: 真扫过了，确实没人 ⇒ 门必须拒绝订路（"没有配对锁就禁止滑行"）。 */
 		_r3r_pair_verdict[coupler->index.base()] = R3RPairVerdict{ false, 0, (uint64_t)_tick_counter };
+		/* R3R（第 530 轮探针）：扫遍全池没有候选 —— 挂接寻路因此不会被启动。 */
+		R3RProbeGate(coupler, 3);
 		return;
 	}
 	if (!R3RPairCoupleTargets(coupler, best)) {
@@ -12639,6 +13199,8 @@ R3RUnpairCoupleTargets(coupler);
 	_r3r_pair_scan_tick.erase(coupler->index.base());
 	/* 第 318 轮: 锁已建立 ⇒ 门放行；顺便清掉护栏节流，下一次违规才能再报一行。 */
 	_r3r_pair_verdict[coupler->index.base()] = R3RPairVerdict{ true, 1, (uint64_t)_tick_counter };
+	/* R3R（第 530 轮探针）：配对锁建立成功 —— 下面必然去订路，CPL-ENTER 应随之出现。 */
+	R3RProbeGate(coupler, 5);
 
 	/* R3R (2026-10-26, 玩家硬要求「第 5 步：必须先有配对再起动」): 配对一建立，
 	 * 就在这里替这台车订一次路线。
@@ -12663,6 +13225,89 @@ R3RUnpairCoupleTargets(coupler);
 	 * next; dump both effective schedules on the very tick the lock is taken. */
 	
 
+}
+
+/**
+ * R3R (第 528 轮 / KI-698): drop the couple target lock because the state which
+ * justified it is gone.
+ *
+ * The lock (#Vehicle::r3r_couple_target on the active side, #r3r_couple_requester
+ * on the passive side) is the outer gate of every coupling resolution, so a lock
+ * which outlives its reason does real damage: R3RHasCouplePair() only looks at the
+ * two stored ids, so the waiting consist keeps advertising itself as somebody's
+ * target and no other locomotive may take it -- and the scan delay / cached verdict
+ * keep answering for a rendezvous which no longer exists.
+ *
+ * Three events end the rendezvous, and every one of them is wired to this function:
+ *  - either side leaves the couple preparation order (R3RValidateCouplePairOrderState);
+ *  - the player stops either side (CmdStartStopVehicle);
+ *  - either side is destroyed: sold in CmdSellRailWagon, crashed in Train::Crash,
+ *    or removed by any other `delete` (~Vehicle).
+ *
+ * Only the chain which changed is "forgotten": its scan delay, cached verdict and
+ * "who started first" stamp are dropped. The other side keeps its stamp -- a
+ * locomotive which is still executing the same GOTO_COUPLE must not lose its
+ * precedence in the next contention.
+ *
+ * @param v Any vehicle of the chain which lost the reason for its lock.
+ * @param why Short tag naming the event (diagnostics only in this build).
+ */
+void R3RReleaseCouplePair(Train *v, const char *why)
+{
+	if (v == nullptr || v->type != VehicleType::Train) return;
+	Train *const head = Train::From(v->First());
+	if (head == nullptr || !R3RHasCouplePair(head)) return;
+
+	Train *const partner = R3RGetCouplePairPartner(head);
+	R3RUnpairCoupleTargets(head);
+
+	/* Forget the scan state of both sides so the released lock can neither be
+	 * re-used by the "no lock, no movement" gate nor hold the next scan back. */
+	_r3r_pair_scan_tick.erase(head->index.base());
+	_r3r_pair_verdict.erase(head->index.base());
+	_r3r_couple_enter_tick.erase(head->index.base());
+	if (partner != nullptr) {
+		_r3r_pair_scan_tick.erase(partner->index.base());
+		_r3r_pair_verdict.erase(partner->index.base());
+	}
+
+	(void)why;
+}
+
+/**
+ * R3R (第 528 轮 / KI-698-A): a locked chain must still be executing a couple
+ * preparation order.
+ *
+ * Reads the order list at #Vehicle::cur_real_order_index rather than the copied
+ * #Vehicle::current_order: the list is already up to date in the same tick an order
+ * is skipped / deleted / batch-edited, while the copy may still hold the old type --
+ * and a stopped train never runs ProcessOrders() at all, so its copy can stay stale
+ * for ever.
+ *
+ * Called from TrainLocoHandler() *before* the "train is stopped" early return, so a
+ * parked train cannot keep a dead lock either. Covers both halves: an active
+ * locomotive which left GOTO_COUPLE and a waiting consist which left WAIT_COUPLE.
+ */
+static void R3RValidateCouplePairOrderState(Train *v)
+{
+	if (v == nullptr || v->type != VehicleType::Train) return;
+	Train *const head = Train::From(v->First());
+	if (head == nullptr || !R3RHasCouplePair(head)) return;
+
+	const Order *const order = head->GetOrder(head->cur_real_order_index);
+	/* Each half only exists for one role: the active side (target set) must be
+	 * running GOTO_COUPLE, the passive side (requester set) must be running
+	 * WAIT_COUPLE. Accepting either type for either half was too coarse -- a
+	 * waiting consist which switched to GOTO_COUPLE (i.e. it now wants to couple
+	 * onto somebody else) kept advertising itself as a target. */
+	const bool goto_couple = order != nullptr && order->IsType(OT_GOTO_COUPLE);
+	const bool wait_couple = order != nullptr && order->IsType(OT_WAIT_COUPLE);
+	if ((head->r3r_couple_target != VehicleID::Invalid() && goto_couple) ||
+			(head->r3r_couple_requester != VehicleID::Invalid() && wait_couple)) {
+		return;
+	}
+
+	R3RReleaseCouplePair(head, "order-changed");
 }
 
 /**
@@ -13267,8 +13912,24 @@ static bool TrainCoupleHandler(Train *v)
 	 * synchronized tick counter plus the (also synchronized) vehicle index: the rate
 	 * stays one search per R3R_COUPLE_DEST_IDLE_LIMIT ticks, but every machine picks
 	 * the same ticks, and nothing has to be saved. */
+	/* R3R (第 529 轮 / KI-699): 库内不走 500 tick 的停驻窗口。
+	 *
+	 * 上面这道窗口是为"站台/旷野上停着等汇合"的机车设的：那些分支要跑全图候选
+	 * 搜索（GetCouplePosition + 3x3 触摸扫描）甚至 TryTrainCouple，代价高，而且
+	 * 窗口本身还兼着"别让停驻机车沿站台蹭行"的作用。库内分支（下面的
+	 * `v->track == TRACK_BIT_DEPOT`）只扫两格（v->tile 与库门口），代价可以忽略，
+	 * 却继承了同一条窗口 —— 于是"两车都已经在库里、甚至就在同一格"这种最该立刻
+	 * 完成的耦合，必须先空等最多 500 tick（约 15 秒）才轮到一次扫描。
+	 *
+	 * 玩家现场（2026-11-29）：「两条成段链能挂接上，但在此之前必然会干瞪眼很久」。
+	 * 相位 `(_tick_counter + index) % 500` 是确定性的，所以这个等待是"必然"的，
+	 * 且时长在 0~499 tick 之间 —— 与"很久但终究会挂上"完全吻合。
+	 *
+	 * 库内改用 8 tick 的窗口：仍然保留一个上界（避免每 tick 都试一次 Couple），
+	 * 但把等待压到约 0.25 秒。站台/旷野的 500 tick 行为一字未变。 */
+	const uint32_t r3r_wait_window = (v->track == TRACK_BIT_DEPOT) ? R3R_COUPLE_SCAN_PHASE : R3R_COUPLE_DEST_IDLE_LIMIT;
 	if (!r3r_rolling && R3RCoupleOrderDestinationReached(v)) {
-		if (((uint32_t)_tick_counter + v->index.base()) % R3R_COUPLE_DEST_IDLE_LIMIT != 0) return false;
+		if (((uint32_t)_tick_counter + v->index.base()) % r3r_wait_window != 0) return false;
 	}
 
 	/* R3R (第 255 轮, P2): declared here (not inside the open-track branch) so the
@@ -13402,7 +14063,17 @@ static bool TrainCoupleHandler(Train *v)
 			_r3r_couple_fail_news_shown.erase(v->index);
 			/* The pair lock may point at a consist that is not there any more; keeping it
 			 * would block the next, legitimate coupling target that shows up later. */
-			R3RUnpairCoupleTargets(v);
+			/* R3R (第 529 轮 / KI-699): 但"对端就在同一个库里"不算"不在了"。
+			 * 库内扫描窗口已从 500 tick 收紧到 8 tick（见本函数开头的
+			 * r3r_wait_window），若这一相位恰好没扫到、就立刻把锁拆掉，
+			 * R3REnsureCouplePair() 每一轮都会重建一次 —— 正是 KI-310 记录过的
+			 * 锁抖动（锁活不过一个 tick）。对端仍停在同一 depot 时保留锁；
+			 * 它真的开出库 / 被卖掉时照旧在这里拆掉（另有 KI-698 的三条释放事件兜底）。 */
+			const Train *r3r_pair_now = R3RGetCouplePairPartner(v);
+			const bool r3r_pair_in_same_depot = r3r_pair_now != nullptr &&
+					IsRailDepotTile(v->tile) && IsRailDepotTile(r3r_pair_now->tile) &&
+					GetDepotIndex(r3r_pair_now->tile) == GetDepotIndex(v->tile);
+			if (!r3r_pair_in_same_depot) R3RUnpairCoupleTargets(v);
 
 			return false;
 		} else {
@@ -14355,9 +15026,12 @@ bool R3RCouplePathBlockedByThirdParty();
  * @param do_track_reservation Whether to reserve the path.
  * @return The track to take, or #INVALID_TRACK if no path was found.
  */
-static Track DoTrainCouplePathfind(const Train *v, bool do_track_reservation)
+static Track DoTrainCouplePathfind(const Train *v, TileIndex tile, DiagDirection enterdir, TrackBits tracks,
+		bool &path_found, bool do_track_reservation, PBSTileInfo *target = nullptr, TileIndex *dest = nullptr)
 {
-	return YapfTrainCoupleTrack(v, !do_track_reservation);
+	/* R3R（第 531 轮, R-531-A）：改走与普通寻路共用的原生管线。
+	 * 本树（JGRPP）只保留 YAPF，没有 pathfinder_for_trains 开关。 */
+	return YapfTrainCoupleChooseTrack(v, tile, enterdir, tracks, path_found, do_track_reservation, target, dest);
 }
 
 /**
@@ -14403,7 +15077,8 @@ struct R3RLoopMemo {
  * 20 + 25 + 4 = 49 bit, fits a uint64_t with room to spare. */
 static std::unordered_map<uint64_t, R3RLoopMemo> _r3r_loop_memo;
 
-static PBSTileInfo ExtendTrainReservation(const Train *v, const PBSTileInfo &origin, TrackBits *new_tracks, DiagDirection *enterdir, TraceRestrictSlotTemporaryState &temporary_slot_state)
+static PBSTileInfo ExtendTrainReservation(const Train *v, const PBSTileInfo &origin, TrackBits *new_tracks, DiagDirection *enterdir, TraceRestrictSlotTemporaryState &temporary_slot_state,
+		bool dry_run = false)
 {
 	CFollowTrackRail ft(v);
 
@@ -14417,6 +15092,9 @@ static PBSTileInfo ExtendTrainReservation(const Train *v, const PBSTileInfo &ori
 	 * 表现为边走边铺；同时前瞻永远填不上，`r3r_couple_no_lookahead` 恒真，永不吃
 	 * `early-haverserved` 捷径，自锁。第 522 轮日志侧证：RESV-HAVERES nolook=1
 	 * 235 条、RP cur= 63 条。
+	 * 【第 531 轮 KI-718 订正】`r3r_couple_no_lookahead` 已整个删除 —— 它在 TBM_ORIGINAL
+	 * 下恒真（lookahead 只在真实制动模型下才创建），已不是有效判据，见 `ChooseTrainTrack()`
+	 * 里 early-haverserved 那段。本段对 B 修法的描述仍然有效。
 	 *
 	 * B 修法保留 X-2 的范围（不越出站台），但不再撒谎：站台内该铺几格就铺几格，
 	 * 到边界如实报「路径到此有效、剩下交给寻路器」，由 DoTrainCouplePathfind() /
@@ -14660,7 +15338,8 @@ static PBSTileInfo ExtendTrainReservation(const Train *v, const PBSTileInfo &ori
 		if (IsSafeWaitingPosition(v, tile, cur_td, true, _settings_game.pf.forbid_90_deg)) {
 			PBSWaitingPositionRestrictedSignalState restricted_signal_state;
 			bool wp_free = IsWaitingPositionFree(v, tile, cur_td, _settings_game.pf.forbid_90_deg, &restricted_signal_state);
-			if (!(wp_free && TryReserveRailTrackdir(v, tile, cur_td))) { r3r_backout_reason = wp_free ? "safe-reserve-fail" : "safe-not-free"; break; }
+			/* R3R（第 531 轮, KI-711）：dry_run = 只探路不订轨（挂接订单用，见函数注释）。 */
+			if (!(wp_free && (dry_run || TryReserveRailTrackdir(v, tile, cur_td)))) { r3r_backout_reason = wp_free ? "safe-reserve-fail" : "safe-not-free"; break; }
 			/* Safe position is all good, path valid and okay. */
 			/* R3R (REG-505-32-A): safe-waiting-position success exit, see the choice exit above. */
 			
@@ -14699,7 +15378,7 @@ static PBSTileInfo ExtendTrainReservation(const Train *v, const PBSTileInfo &ori
 			}
 		}
 
-		if (!TryReserveRailTrackdir(v, tile, cur_td)) { r3r_backout_reason = "reserve-fail"; break; }
+		if (!dry_run && !TryReserveRailTrackdir(v, tile, cur_td)) { r3r_backout_reason = "reserve-fail"; break; }
 	}
 
 	if (ft.err == CFollowTrackRail::ErrorCode::Owner || ft.err == CFollowTrackRail::ErrorCode::NoWay) {
@@ -15477,16 +16156,43 @@ static ChooseTrainTrackResult ChooseTrainTrack(Train *consist, const TileIndex t
 	 * 行驶中的车、车库型挂接订单、以及全部非挂接订单逐字不变。 */
 	const bool r3r_couple_stuck_retry = consist->current_order.IsType(OT_GOTO_COUPLE) &&
 			!consist->current_order.GetCoupleIsDepot() && consist->cur_speed == 0;
+	/* R3R（第 530 轮, KI-710）：非车库型挂接订单的预留必须**一路铺到会合点**。
+	 *
+	 * 现场（build\R3R_debug.log，2026-11-30 01:09:31，veh=66）：
+	 *   stage=13 DEPOT-PASS   cur=16 curCouple=1 tgt=-1   ← 机车在库格里，车库分支通过
+	 *   stage=15 CHOOSE-TT    cur=16 curCouple=1 tgt=-1   ← 真的进了 ChooseTrainTrack
+	 *   （之后没有任何 CPL-ENTER，挂接寻路从未被调用）
+	 *
+	 * 断言根因：本函数下面有一段"订到一个安全位就收工"的 quick exit：
+	 *   if (!long_reserve) { ...; return { best_track, result_flags }; }
+	 * 它对普通订单是对的（铺到下一个安全位、开过去再续铺），对挂接订单是错的 ——
+	 * 后面挂接分支自己的注释写得很清楚："always reserve the couple path ... it must
+	 * extend right up to the consist"。quick exit 排在它前面，把这条要求整个架空。
+	 *
+	 * 为什么车库出发特别容易命中：出库时 ExtendTrainReservation() 会把"库格 → 库口 →
+	 * 库外第一格"算成一个合法的**短**预留，long_reserve 为假 ⇒ 每次出库都走 quick exit。
+	 * 车于是"拿到一小段、走完、再订一小段"，永远到不了挂接寻路（本次报告的全部症状）。
+	 *
+	 * 作用域：仅"非车库型 OT_GOTO_COUPLE"。普通到站/到库/路点、以及车库型挂接
+	 * （GetCoupleIsDepot()）逐字不变。 */
+	const bool r3r_couple_want_full_path = consist->current_order.IsType(OT_GOTO_COUPLE) &&
+			!consist->current_order.GetCoupleIsDepot();
 	/* R3R (第 329 轮 E1c, KI-504): 上面那条捷径的语义前提是"该格本车预留足以唯一确定走哪根轨"。
 	 * 岔道格（如 15,14 同时有 TRACK_X|TRACK_LOWER）上本车预留往往两根轨都有 ⇒ res_tracks 有两个 bit
 	 * ⇒ FindFirstTrack 恒取最低位（TRACK_X = 0，track_type.h:19）⇒ 车被钉在直行轨上，
 	 * yapf（含 DoTrainCouplePathfind）根本没被调用。第 289 轮续五只放行了"已停住"的车，
 	 * 漏掉了"正在行驶、沿预留最低位滑过岔道"这一半，所以现场仍从 15,14 直行到 14,14。
 	 * 这里补上第二半：挂接订单 + 非车库 + 预留不唯一时同样不吃捷径。
-	 * 单轨格（KillFirstBit == NONE）与全部非挂接订单逐字不变。 */
-	const bool r3r_couple_split_res = consist->current_order.IsType(OT_GOTO_COUPLE) &&
-			!consist->current_order.GetCoupleIsDepot() &&
-			KillFirstBit(res_tracks) != TRACK_BIT_NONE;
+	 * 单轨格（KillFirstBit == NONE）与全部非挂接订单逐字不变。
+	 *
+	 * R3R（第 531 轮, KI-718）：**本条已删除**。玩家拍板「挂接的沿预留走行只要照抄原生」，
+	 * 而原生上游（2e2a6d4909, svn r13952）的写法是**零豁免**的一条：
+	 *
+	 *     TrackBits res_tracks = GetReservedTrackbits(tile) & DiagdirReachesTracks(enterdir);
+	 *     if (res_tracks != TRACK_BIT_NONE) return FindFirstTrack(res_tracks);
+	 *
+	 * 岔道格上"预留铺了两根、取最低位"是**原生本来的行为**，不是挂接独有的缺陷；
+	 * 用 A* 去替原生挑方向，反而让选轨完全脱离了预留（KI-717/718 的现场就是这么丢的）。 */
 	
 	/* R3R (第 343 轮, memo §24.16 修法 1 / memo §25): early-haverserved 的语义是「下一格已经有
 	 * **我的**预留，直接开进去就行」（第 289 轮续五注释），但它的判据 res_tracks 来自
@@ -15503,28 +16209,74 @@ static ChooseTrainTrackResult ChooseTrainTrack(Train *consist, const TileIndex t
 	 *
 	 * 作用域刻意收窄到「挂接订单 + 非车库」，与上面两条豁免同域：全部非挂接订单逐字不变。
 	 */
+	/* R3R（第 531 轮, KI-717 步 0）：CPL-PICK 用 —— 过滤前的原始位图与本车归属位。 */
+	TrackBits r3r_pick_resv = res_tracks;
+	TrackBits r3r_pick_own = TRACK_BIT_NONE;
+
 	bool r3r_couple_foreign_res = false;
 	if (consist->current_order.IsType(OT_GOTO_COUPLE) && !consist->current_order.GetCoupleIsDepot() &&
 			res_tracks != TRACK_BIT_NONE) {
 		bool owned = false;
 		if (IsPlainRailTile(tile)) {
-			for (TrackBits b = res_tracks; b != TRACK_BIT_NONE && !owned; b = KillFirstBit(b)) {
+			/* R3R（第 531 轮, KI-717 步 1）：把"归属布尔门"换成"归属过滤器"。
+			 *
+			 * 原写法只回答"至少有一条轨是我的"（owned），然后拿这个布尔值决定吃不吃早退；
+			 * 一旦为真，早退执行 FindFirstTrack(res_tracks) —— 取的是**位序最低**那条，
+			 * 若该格同时有别人的位，交回去的可能不是我的轨。
+			 *
+			 * 原生的 res_tracks 语义是"本格**我可以开进去**的轨"（16052 已按 enterdir 过滤），
+			 * 所以这里把别人的位直接剔掉，写回 res_tracks：早退、采纳门（16487）、
+			 * 以及后续任何读 res_tracks 的地方都只看到自己的位。
+			 * 剔空 ⇒ owned 为假 ⇒ 与原 foreign_res 门等效（两处捷径都不吃，落到 Extend + A*）。
+			 *
+			 * 单轨格行为不变（唯一的位要么是我的、要么剔空）。 */
+			TrackBits own = TRACK_BIT_NONE;
+			for (TrackBits b = res_tracks; b != TRACK_BIT_NONE; b = KillFirstBit(b)) {
 				/* R3R (第 361 轮, REG-359-E): 用**仲裁版** —— 预留两端都压着车时，
 				 * 原版"先命中先返回"会把本车的位判给另一端那列车（KI-330/350）。 */
-				const Train *const owner = GetTrainForReservationArbitrated(tile, FindFirstTrack(b));
-				owned = (owner != nullptr && owner->First() == consist->First());
+				const Track r3r_pick_track = FindFirstTrack(b);
+				const Train *const owner = GetTrainForReservationArbitrated(tile, r3r_pick_track);
+				if (owner != nullptr && owner->First() == consist->First()) own |= TrackToTrackBits(r3r_pick_track);
 			}
+			r3r_pick_own = own;
+			owned = (own != TRACK_BIT_NONE);
+			/* 必须**无条件**写回（包括剔空）：早退的判据是"res_tracks 里有我可以开的轨"，
+			 * 若这里只在 owned 为真时才覆盖，别人的位会留在 res_tracks 里被早退交回 ——
+			 * 正是 KI-359 那次"别人的一格预留让我裸奔"的形态。 */
+			res_tracks = own;
 		} else if (IsRailStationTile(tile)) {
 			/* R3R (第 361 轮, REG-359-E): 整格位同样用仲裁版 —— 站台格上"取等挂者"
 			 * 就是这条路径的语义（等待车底占的整格位不该被判给挂车方）。 */
 			const Train *const owner = GetTrainForWholeTileReservationArbitrated(tile);
 			owned = (owner != nullptr && owner->First() == consist->First());
+			if (owned) {
+				r3r_pick_own = res_tracks;
+			} else {
+				/* 整格位不是我的 ⇒ 一位都不能交回（同上，避免沿别人的预留走）。 */
+				res_tracks = TRACK_BIT_NONE;
+			}
 		} else {
 			/* 车库/道口/隧道桥：非 plain rail 或整格位，保持原判据不动。 */
 			owned = true;
+			r3r_pick_own = res_tracks;
 		}
 		r3r_couple_foreign_res = !owned;
 	}
+
+	/* R3R（第 531 轮, KI-718）：`no_lookahead` 改回**按制动模型生效**的窄口径。
+	 *
+	 * 原判据是 `consist->lookahead == nullptr`，而 `lookahead` 只在真实制动模型下才被
+	 * 创建/填充（FillTrainReservationLookAhead 的调用点全部带 TBM_REALISTIC 守卫），
+	 * 默认 `TBM_ORIGINAL` 下它对全世界恒为 nullptr：
+	 *   build\R3R_debug.log（2026-11-30 19:39）CPL-PICK 96 条全部 nl=1、exit=1 为 0 条
+	 * ⇒ 早退一次都没执行过，挂接每格都去问 A*。
+	 *
+	 * 现在加上模型前置：**只有真实制动下"前瞻为空"才值得怀疑**（那时它确实表示这段
+	 * 预留不是由正常订路流程产生的，KI-359 的原意）。原始制动下 lookahead 恒空，
+	 * 与预留真假无关，不能再拿它当判据 —— 否则就是"永远不沿预留走"。 */
+	const bool r3r_couple_no_lookahead = _settings_game.vehicle.train_braking_model == TBM_REALISTIC &&
+			consist->current_order.IsType(OT_GOTO_COUPLE) &&
+			!consist->current_order.GetCoupleIsDepot() && consist->lookahead == nullptr;
 	
 	/* R3R (第 338 轮, KI-359 修法 P1): early-haverserved 还漏了一条前提 —— 「本车手上已有前瞻」。
 	 *
@@ -15542,10 +16294,24 @@ static ChooseTrainTrackResult ChooseTrainTrack(Train *consist, const TileIndex t
 	 *
 	 * 作用域与上面两条豁免同域（挂接订单 + 非车库）：其余订单（含普通 GOTO_STATION/WAYPOINT）
 	 * 逐字不变 —— 那些订单一律靠上游長预留维持 lookahead，不走这里。
-	 */
-	const bool r3r_couple_no_lookahead = consist->current_order.IsType(OT_GOTO_COUPLE) &&
-			!consist->current_order.GetCoupleIsDepot() && consist->lookahead == nullptr;
-	
+	 *
+	 * R3R（第 531 轮, KI-718）：上面这段历史保留，但判据已经改窄 —— 只看真实制动模型。
+	 *
+	 * 原来无条件用 `lookahead == nullptr` 代理"这段预留不是真路径"。`game_settings.ini`
+	 * 的 `vehicle.train_braking_model` 默认值是 **TBM_ORIGINAL**，而 `lookahead` 只在
+	 * 真实制动下才被创建/填充 ⇒ 该代理在默认设置下**恒真**：
+	 *
+	 *   build\R3R_debug.log（2026-11-30 19:39，19:34 版 exe）：
+	 *     CPL-PICK … nl=1 共 96 条；nl=0 共 0 条；exit=1 共 0 条
+	 *
+	 * ⇒ 挂接订单一次都没吃过原生早退，每格都去问 A*，而 A* 与预留无关 ——
+	 * 这才是"偏离预留"的真正入口（1450,1873 预留 LOWER、车按 X 走）。
+	 *
+	 * 现在把模型前置加回去：KI-359 的原意只在真实制动下成立（那时前瞻确实代表
+	 * "正常订路流程留下的路"）；原始制动下前瞻恒空、与预留真假无关，不能再挡早退。
+	 * KI-359 原本还要防的"脚下保护/残留位"（①②③）已由上面的归属过滤器处理，
+	 * 比"有没有 lookahead"精确得多。 */
+
 	/* R3R (第 505 轮续, REG-505-32-C): `early-haverserved` 这条 return 此前一个字都不打，
 	 * 是最大的探针盲区（详见 R3R_couple_resv_unsafe_turnout_20261124_memo.md §32.10）。
 	 * 它排在下面 if (do_track_reservation) 之前，一旦命中就不调 ExtendTrainReservation()、
@@ -15553,8 +16319,38 @@ static ChooseTrainTrackResult ChooseTrainTrack(Train *consist, const TileIndex t
 	 * 只读：四个豁免的取值直接说明是哪一条把"必须重算路径"的要求放过去了。
 	 * key=veh，签名含 res/tile/spd/look，同一形态只打一次，不刷屏。 */
 	
-	/* Do we have a suitable reserved track? */
-	if (res_tracks != TRACK_BIT_NONE && !r3r_couple_stuck_retry && !r3r_couple_split_res && !r3r_couple_foreign_res && !r3r_couple_no_lookahead) return { FindFirstTrack(res_tracks), result_flags };
+	/* Do we have a suitable reserved track?
+	 *
+	 * R3R（第 531 轮, KI-718）：**照抄原生**。上游（2e2a6d4909, svn r13952）原句是
+	 *     if (res_tracks != TRACK_BIT_NONE) return FindFirstTrack(res_tracks);
+	 * 这里只多两条，都是挂接独有的、原生没有对应物的情形：
+	 *
+	 *   `!r3r_couple_stuck_retry` —— 车停在预留末端前一格等着挂接：
+	 *     停住的挂接车 cur_speed == 0 ⇒ TrainLocoHandler 走停驶分支 ⇒ 不再进 TrainController
+	 *     ⇒ 前方永远不会出现新预留。此时若还吃这条早退，就变成"有预留、但永远不再续铺"的
+	 *     死锁（KI-457 现场：veh=21 停在 250,233 一格预留里再也不动）。
+	 *
+	 *   `!r3r_couple_no_lookahead` —— 现在只在 **TBM_REALISTIC** 下可能为真
+	 *     （原始制动下前瞻恒空，已加模型前置，见上方说明）。
+	 *
+	 * 也就是说：**行驶中一律沿预留走（= 原生）；停住时、或真实制动下前瞻缺失时才重算路径。**
+	 *
+	 * 与原生不同的两处补充（都不改变"沿预留走"这条主路径）：
+	 *   `split_res` 已删除 —— 岔道格两根预留取最低位是**原生本来的行为**，不该用 A* 改写；
+	 *   `foreign_res` 的职责已由上面的**归属过滤器**接管（res_tracks 只留我方位），
+	 *     布尔门不再参与这条早退，只保留给下面的单轨信号快捷路径。
+	 * 现场（build\R3R_debug.log, 2026-11-30 19:39）：
+	 *   :229 CPL-PICK tile=1450,1873 tracks=0x9 resv=0x8 own=0x8 nl=1 → ASTAR
+	 *   :234 CPL-PICK-BEST tile=1450,1873 astarOK=1 ret=0 best=0 ADOPT   ← A* 选 TRACK_X
+	 *   :235 CPL-PICK tile=1449,1873 resv=0x0 → NO-OWN                     ← 踩到无预留的轨
+	 * 预留是 LOWER(0x8)、车却按 X(0) 开走 —— 正是玩家报的"偏离预留"。 */
+	const bool r3r_pick_exit = (res_tracks != TRACK_BIT_NONE && !r3r_couple_stuck_retry && !r3r_couple_no_lookahead);
+	/* R3R（第 531 轮, KI-717 步 0, 只读）：早退判定点的真值。挂接订单才打。 */
+	if (consist->current_order.IsType(OT_GOTO_COUPLE) && !consist->current_order.GetCoupleIsDepot()) {
+		R3RProbeCouplePick(consist, tile, tracks, r3r_pick_resv, r3r_pick_own, r3r_pick_exit ? 1 : 0,
+				r3r_couple_stuck_retry ? 1 : 0, r3r_couple_foreign_res ? 1 : 0);
+	}
+	if (r3r_pick_exit) return { FindFirstTrack(res_tracks), result_flags };
 
 	bool mark_stuck = (flags & CTTF_MARK_STUCK);
 
@@ -15634,7 +16430,24 @@ static ChooseTrainTrackResult ChooseTrainTrack(Train *consist, const TileIndex t
 	PBSTileInfo   res_dest(tile, INVALID_TRACKDIR, false);
 	DiagDirection dest_enterdir = enterdir;
 	if (do_track_reservation) {
-		res_dest = ExtendTrainReservation(consist, origin, &tracks, &dest_enterdir, temporary_slot_state);
+		/* R3R（第 531 轮, KI-711）：挂接订单只让 Extend **探路**，不实际订轨。
+		 *
+		 * 现场（玩家 2026-11-30）：「预留在不安全的道岔终止，随后机车走过那个道岔位，
+		 * 随即出现偏离预留的行驶，并造成孤儿预留」。
+		 *
+		 * 成因：本函数按 v->dest_tile（**订单车站**）方向逐格真的订轨，而挂接 A* 的
+		 * 起点是 v->tile（特判）、目的地是**会合点**。两者方向不同时，Extend 铺的那段
+		 * 没人走 ⇒ 孤儿预留；它的末端停在道岔（不安全位）正是玩家看到的那一格；
+		 * 机车随后按 A* 给的轨走 ⇒ 表现为"偏离预留"。
+		 *
+		 * KI-710 之前不会显形，因为 !long_reserve 会早退、Extend 那段被当成路径用掉。
+		 * 现在流程继续到挂接分支，Extend 结果被丢弃，问题才暴露。
+		 *
+		 * 修法：dry_run = true ⇒ 不订轨，但 res_dest 的返回值不变（能否通过只取决于
+		 * 别人状态；本就有自订豁免 KI-361，所以"探"与"真订"的结论一致）。
+		 * 普通订单与车库型挂接传 false，逐字不变。 */
+		res_dest = ExtendTrainReservation(consist, origin, &tracks, &dest_enterdir, temporary_slot_state,
+				r3r_couple_want_full_path);
 		if (res_dest.tile == INVALID_TILE) {
 			/* R3R (第 289 轮, 只读取证): 这一条出口是"机车一步不动"的嫌疑真凶 —— 它
 			 * 早于 16151 的 DoTrainCouplePathfind()，所以日志里既没有 CPL-ENTRY 也没有
@@ -15683,7 +16496,14 @@ static ChooseTrainTrackResult ChooseTrainTrack(Train *consist, const TileIndex t
 					TryReserveRailTrack(moving_front->tile, TrackdirToTrack(moving_front->GetVehicleTrackdir()));
 				}
 				if (_settings_game.vehicle.train_braking_model == TBM_REALISTIC) FillTrainReservationLookAhead(consist);
-				return { best_track, result_flags };
+				/* R3R（第 530 轮, KI-710）：非车库型挂接订单**不许**在这里收工 ——
+				 * 那会让下面的挂接分支永远得不到执行，机车只拿到一小段出库/进站预留。
+				 * 见上面 r3r_couple_want_full_path 的说明。 */
+				if (r3r_couple_want_full_path) {
+					R3RProbeGate(consist, 17);
+				} else {
+					return { best_track, result_flags };
+				}
 			}
 		}
 
@@ -15755,7 +16575,16 @@ static ChooseTrainTrackResult ChooseTrainTrack(Train *consist, const TileIndex t
 		/* R3R: always reserve the couple path - the loco needs a reservation
 		 * to move, and it must extend right up to the consist. Without this the
 		 * loco only reserves on force_res ticks and then moves without one. */
-		Track path_found = DoTrainCouplePathfind(consist, true);
+		/* R3R（第 531 轮, R-531-A）：与普通寻路共用同一条管线，起点/可走位由本函数
+		 * 给出（tile/enterdir/tracks 都在作用域内）。修法 C 已下沉到共享的
+		 * FindSafePositionOnSafePositionNodes()，由目的地类的 R3RMeetTile() 驱动。 */
+		bool r3r_couple_path_found = false;
+		PBSTileInfo r3r_couple_target(tile, INVALID_TRACKDIR, false);
+		Track path_found = DoTrainCouplePathfind(consist, tile, enterdir, tracks,
+				r3r_couple_path_found, true, &r3r_couple_target);
+		/* R3R（第 530 轮临时探针，验证 U-530-5）：把本次预留的实际终点打出来，
+		 * 与 MEET-CHK 的会合点对账 —— 相等 = 预留覆盖了会合点；差一格 = 结局 C。 */
+		R3RProbeCoupleResvEnd(consist, path_found);
 		/* R3R (第 344 轮, 玩家 2026-10-28 强令「挂接寻路全面接线普通寻路」):
 		 *
 		 * 改前挂接分支只有一条出口：CYapfCoupleRail 算不出路径就是 INVALID_TRACK，
@@ -15778,7 +16607,23 @@ static ChooseTrainTrackResult ChooseTrainTrack(Train *consist, const TileIndex t
 		 *
 		 * R3R (第 386 轮, KI-551): 原「等待区截断态不许再往前铺」一项随截断机制
 		 * 一并删除，判据里不再有 r3r_wait_cut。 */
-		if (path_found == INVALID_TRACK
+		/* R3R（第 531 轮, KI-713）：成败判断必须用 out 参数 r3r_couple_path_found，
+		 * **不能**用返回值 path_found。
+		 *
+		 * R-531-A 收敛到原生 YapfTrainCoupleChooseTrack() 之后，它的返回语义是原生的：
+		 *   return (td_ret != INVALID_TRACKDIR) ? TrackdirToTrack(td_ret) : FindFirstTrack(tracks);
+		 * ⇒ **失败时也返回一条合法轨**（FindFirstTrack），永不返回 INVALID_TRACK。
+		 * 原生靠 out 参数 path_found 判断成败，这里也一样。
+		 *
+		 * 旧判断 `path_found == INVALID_TRACK` 在收敛后**恒假**，导致：
+		 *   ① 本失败兜底块从不执行；
+		 *   ② 下方 `result_flags |= CTTRF_RESERVATION_MADE` 无条件置位。
+		 * 两者叠加 = A* 没算出路也报"预留成功" ⇒ 机车在**零预留**状态下高速前进，
+		 * 就是玩家 2026-11-30 报的"偏离预留"。
+		 * 现场（build\R3R_debug.log:74-80）：`CPL-RESV-END front=1450,1873
+		 * resvEnd=1450,1873 spd=160` —— resvEnd == front 即一格预留都没有。 */
+		bool r3r_couple_no_route = false;
+		if (!r3r_couple_path_found
 				&& !R3RCoupleSearchSkipped(consist)
 				&& !IsRailDepotTile(consist->tile)
 				&& !R3RCouplePathBlockedByThirdParty()
@@ -15789,6 +16634,36 @@ static ChooseTrainTrackResult ChooseTrainTrack(Train *consist, const TileIndex t
 			const Track r3r_pf_track = DoTrainPathfind(consist, tile, enterdir, tracks, r3r_pf_found, do_track_reservation, &r3r_pf_dest, &r3r_pf_final);
 			if (r3r_pf_found && r3r_pf_track != INVALID_TRACK) {
 				path_found = r3r_pf_track;
+			} else {
+				r3r_couple_no_route = true;
+			}
+		}
+
+		/* R3R（第 531 轮, KI-717 步 2）：链空 + 寻路失败 ⇒ 停住，不许零预留前滚。
+		 *
+		 * 玩家 2026-11-30 拍板「链断时必须停住」。三级口径（备忘 §33.2）：
+		 *   ① 链上有下一步        ⇒ 沿链走（原生早退，本函数 16179 那一条）
+		 *   ② 链为空              ⇒ 重新寻路续铺（Extend + A*）。这是挂接**分段铺设**的常态，
+		 *                            绝不能停 —— 否则每走完一段就停一次，速度永远上不去（KI-319/351）
+		 *   ③ 链为空 + 寻路失败   ⇒ **停住**（本节）。只有这样才不会"零预留高速前进"
+		 *
+		 * 为什么不能把 ② 也当停车：车一旦被 MarkTrainAsStuck 停下，cur_speed == 0 ⇒
+		 * TrainLocoHandler 走停驶分支，**不再进 TrainController（唯一预留点）** ⇒ 前方再也
+		 * 不会出现新预留 ⇒ "前方没订就停"变成永久停（KI-710 记的就是这个死锁闭环）。
+		 *
+		 * 判据与 :16709 段同一套：FollowTrainReservation 无预留时停在起点，且必须
+		 * IgnoreLookahead —— 真实制动模型下 lookahead 的终点是"计划终点"而不是"已订下的路"。
+		 * 手上有自己的预留就沿它走完这一段，不打断。 */
+		if (r3r_couple_no_route) {
+			const Train *const r3r_nr_front = consist->GetMovingFront();
+			const PBSTileInfo r3r_nr_own = FollowTrainReservation(consist, nullptr, FollowTrainReservationFlag::IgnoreLookahead);
+			if (r3r_nr_front == nullptr || r3r_nr_own.tile == r3r_nr_front->tile) {
+				if (changed_signal != INVALID_TRACKDIR) MarkSingleSignalDirty(tile, changed_signal);
+				FreeTrainTrackReservation(consist, origin.tile, origin.trackdir);
+				/* 在动的必须当场停住；已停着的车只在调用方要求时才标卡住，免得把
+				 * "正常等车底"刷成界面红（与 :16718 同一口径）。 */
+				if (consist->cur_speed != 0 || mark_stuck) MarkTrainAsStuck(consist);
+				return { FindFirstTrack(tracks), result_flags };
 			}
 		}
 
@@ -15968,7 +16843,39 @@ const Track r3r_same_tile = FindFirstTrack(tracks);
 
 			return { FindFirstTrack(tracks), result_flags };
 		}
-		result_flags |= CTTRF_RESERVATION_MADE;
+		/* R3R（第 531 轮, KI-713）：只有真正铺出预留时才报"预留成功"。
+		 *
+		 * `CTTRF_RESERVATION_MADE` 是上层 TryPathReserveCore() 判断预留成功的唯一依据
+		 * （train_cmd.cpp:17790）。原来这里无条件置位，于是 A* 失败/节流跳过时也报成功，
+		 * 上层既不清预留也不标卡住 ⇒ 机车零预留高速前进。
+		 *
+		 * 现在：真成功才置位；失败时落回上面的兜底块（普通寻路再算一次），
+		 * 再失败则走 KI-316（撤预留 + MarkTrainAsStuck + 原地等），
+		 * 符合玩家 2026-10-28 口径「预留失败时原地保号、等待重试」。 */
+		if (r3r_couple_path_found) result_flags |= CTTRF_RESERVATION_MADE;
+		/* R3R（第 531 轮, KI-712）：**必须把挂接寻路算出的轨采纳为 best_track**。
+		 *
+		 * 现场（玩家 2026-11-30）：「机车偏离预留不沿着预留走行的问题依然存在」。
+		 *
+		 * 漏在哪：本分支把 A* 的结果存进局部变量 path_found，只用它判"失败没有"，
+		 * 之后再没读过；而函数末尾返回的是 best_track。best_track 只有两处会被赋值 ——
+		 *   :16234 单轨快速路径（KillFirstBit(tracks) == NONE）—— 岔道格不满足；
+		 *   :16474 兜底块内（仅当挂接寻路**失败**且普通寻路成功）—— 成功时不执行。
+		 * 于是"挂接寻路成功 + 本格有多条可选轨" ⇒ 返回 INVALID_TRACK。
+		 *
+		 * 后果：预留按 A* 的节点链铺得完全正确（TryReservePath 与返回值无关），
+		 * 但**行进方向不是 A* 选的那条** ⇒ 玩家看到的"偏离预留"。
+		 * TryPathReserveCore() 只看 CTTRF_RESERVATION_MADE、不读 result.track，
+		 * 所以这条路还报"成功"，掩盖了问题。
+		 *
+		 * 兜底块 :16474 早就这么做了（best_track = path_found），正常路径只是漏了。
+		 *
+		 * 只在**真成功**时采纳，判据用 out 参数 r3r_couple_path_found（见上方说明）：
+		 * 返回的 path_found 在失败时是 FindFirstTrack(tracks)，采纳它等于把
+		 * "第一条可走轨"当成 A* 的选择，会更偏离。 */
+		if (r3r_couple_path_found) best_track = path_found;
+		/* R3R（第 531 轮, KI-717 步 0, 只读）：A* 交回的轨与实际返回给行进层的轨。 */
+		R3RProbeCouplePickBest(consist, tile, r3r_couple_path_found ? 1 : 0, path_found, best_track);
 	}
 
 	if (res_dest.tile != INVALID_TILE && !res_dest.okay && (!consist->current_order.IsType(OT_GOTO_COUPLE) || r3r_couple_depot)) {
@@ -16332,11 +17239,21 @@ static bool R3RDepotCoupleAppliesToThisDepot(const Train *consist)
 		return true;
 	}
 
-	/* 支二（库内挂接块的 `r3r_pending_depot_couple`）：被 R3R 自己的库内工具停放
-	 * （`r3r_parked`，R3RStopChainInDepot 置位）的机车从未跑过 ProcessOrders，当前
-	 * 命令仍是 OT_NOTHING，真正的挂接命令停在**有效表**里待落地（KI-182）。
-	 * 必须按有效表读——`current_order` 在这一支上恒为 OT_NOTHING。 */
-	if (!consist->IsEngine() || !consist->r3r_parked) return false;
+	/* 支二（库内挂接块的 `r3r_pending_depot_couple`）：库里停着的机车从未跑过
+	 * ProcessOrders，当前命令仍是 OT_NOTHING，真正的挂接命令停在**有效表**里待落地
+	 * （KI-182）。必须按有效表读——`current_order` 在这一支上恒为 OT_NOTHING。
+	 *
+	 * R3R (第 529 轮续 / KI-699): 这里不再要求 `r3r_parked`，与
+	 * TrainLocoHandler() 里 `r3r_pending_depot_couple` 的新定义保持逐字同源
+	 * （那边去掉该条件后，若这里仍要求它，`apply` 会恒假、库内块转去跑
+	 * NormalizeTrainVehInDepot，两本账立刻分叉）。`r3r_parked` 会被玩家按
+	 * 开始/停止、车库拖动、上一次挂接成功清掉，不能用来判断"这条链现在还想不想
+	 * 挂接"；想不想由订单说，能不能由 `IsRailDepotTile` + 目的库相等挡住。
+	 *
+	 * R3R (第 529 轮续三 / KI-701): 本支只决定"库内块会不会接管"，**不**决定
+	 * "能不能挂接"。被停止的车根本进不到这里（TrainLocoHandler 的「停止即冻结」
+	 * 门在更前面就 return 了），所以这里放宽 `r3r_parked` 不会让停止的链被吸附。 */
+	if (!consist->IsEngine()) return false;
 	const Order *pending = (consist->GetEffectiveOrders() != nullptr) ?
 			consist->GetOrder(consist->cur_real_order_index) : nullptr;
 	return pending != nullptr && pending->IsType(OT_GOTO_COUPLE) &&
@@ -16576,6 +17493,8 @@ static bool R3RChainTouchesTile(const Train *head, TileIndex tile)
 
 TryPathReserveResultFlags TryPathReserveWithResultFlags(Train *consist, bool mark_as_stuck, bool first_tile_okay)
 {
+	/* R3R（第 530 轮探针）：订路入口被调用了。用于区分"从没被调"与"被调但被门拒"。 */
+	R3RProbeGate(consist, 6);
 	/* R3R (第 357 轮, KI-533 / R48-1~R48-3): 预留尝试的**入口**台账。
 	 *
 	 * 玩家主诉（第 356 轮）四环：①列车等足才启动、出发预留成功；②这次成功预留
@@ -16635,6 +17554,8 @@ TryPathReserveResultFlags TryPathReserveWithResultFlags(Train *consist, bool mar
 	if (R3RIsParkedWaiting(consist, &r3r_nobook_reason)) {
 		
 		(void)(_r3r_waiter_nobook_logged.insert(consist->index).second);
+		/* R3R（第 530 轮探针）：被"原地等待"门拒订路。 */
+		R3RProbeGate(consist, 7);
 		return TPRRF_NONE;
 	}
 
@@ -16662,6 +17583,8 @@ TryPathReserveResultFlags TryPathReserveWithResultFlags(Train *consist, bool mar
 	 * 不动；配对锁一建立判据即失效，车立刻正常开过去粘贴。 */
 	if (R3RShouldActAsWaitingForCouple(consist)) {
 		
+		/* R3R（第 530 轮探针）：被"等价原地等待"门拒订路。 */
+		R3RProbeGate(consist, 8);
 		return TPRRF_NONE;
 	}
 	/* R3R (C4-3, round 272): a chain held on a pass-through waiting waypoint must not
@@ -16676,8 +17599,13 @@ TryPathReserveResultFlags TryPathReserveWithResultFlags(Train *consist, bool mar
 	 * chain starts rolling as soon as R3RShouldHoldForCouple() turns false. */
 	if (R3RShouldHoldForCouple(consist)) {
 		
+		/* R3R（第 530 轮探针）：被"等待区路点拦住"门拒订路。 */
+		R3RProbeGate(consist, 9);
 		return TPRRF_NONE;
 	}
+
+	/* R3R（第 530 轮探针）：三个门全部通过，真正进入订路核心。 */
+	R3RProbeGate(consist, 10);
 
 	const TryPathReserveResultFlags r3r_res = R3RTryPathReserveCore(consist, mark_as_stuck, first_tile_okay);
 	
@@ -16868,14 +17796,20 @@ static TryPathReserveResultFlags R3RTryPathReserveCore(Train *consist, bool mark
 		
 		if (r3r_depot_resv && !r3r_self_rel) {
 			if (mark_as_stuck) MarkTrainAsStuck(consist);
+			/* R3R（第 530 轮探针）：车库格预留被占 ⇒ 不出库、不订路、挂接寻路永不启动。
+			 * 玩家 2026-11-30 现场："主动方机车从车库出发执行挂接命令"，正落在这条上。 */
+			R3RProbeGate(consist, 11);
 			return TPRRF_NONE;
 		} else if (r3r_next_resv && !R3RCouplePartialReserved(consist, moving_front->tile, r3r_next_tile)) {
 			/* Depot not reserved, but the next tile might be.
 			 * R3R (第 399 轮, R-399-1'): 只有当库口下一格的预留不属于本车时才拒绝。
 			 * 本车刚通过 cpl-partial-res 保留过半截路径的情形见记账函数注释 ——
 			 * 那笔预留正是出库要用的路径，拦下来就是自订预留自锁（exit=12）。 */
+			R3RProbeGate(consist, 12);
 			return TPRRF_NONE;
 		}
+		/* R3R（第 530 轮探针）：车库分支放行。 */
+		R3RProbeGate(consist, 13);
 	}
 
 	if (IsTileType(moving_front->tile, TileType::TunnelBridge) && IsTunnelBridgeSignalSimulationExitOnly(moving_front->tile) &&
@@ -17073,6 +18007,9 @@ static TryPathReserveResultFlags R3RTryPathReserveCore(Train *consist, bool mark
 		}
 		/* R3R (KI-179): the path is reserved, so the one-shot ability is used up. */
 		r3r_one_shot.reserved = true;
+		/* R3R（第 530 轮探针）：手上已有可用前路 ⇒ 早退，本 tick 不会重订、
+		 * 也不会启动挂接寻路。 */
+		R3RProbeGate(consist, 14);
 		return TPRRF_RESERVATION_OK;
 	}
 
@@ -17098,12 +18035,19 @@ static TryPathReserveResultFlags R3RTryPathReserveCore(Train *consist, bool mark
 	 * an actual ChooseTrainTrack attempt. See the TPR-EXIT probe at the top. */
 	TryPathReserveResultFlags result_flags = TPRRF_NONE;
 	if (reachable != TRACK_BIT_NONE) {
+		/* R3R（第 530 轮探针）：真正走到 ChooseTrainTrack —— 挂接分支就在它内部，
+		 * 若这行出现而仍无 CPL-ENTER，说明断在 ChooseTrainTrack 内。 */
+		R3RProbeGate(consist, 15);
 		ChooseTrainTrackResult result = ChooseTrainTrack(consist, new_tile, exitdir, reachable, CTTF_FORCE_RES | (mark_as_stuck ? CTTF_MARK_STUCK : CTTF_NONE));
 		if (result.ctt_flags & CTTRF_RESERVATION_MADE) {
 			result_flags |= TPRRF_RESERVATION_OK;
 		} else if (result.ctt_flags & CTTRF_REVERSE_AT_SIGNAL) {
 			result_flags |= TPRRF_REVERSE_AT_SIGNAL;
 		}
+	} else {
+		/* R3R（第 530 轮探针）：下一格没有任何可走轨（reach0）⇒ ChooseTrainTrack 被
+		 * 整段跳过 ⇒ 挂接寻路不会启动。 */
+		R3RProbeGate(consist, 16);
 	}
 
 	if ((result_flags & TPRRF_RESERVATION_OK) == 0) {
@@ -18261,6 +19205,12 @@ void Train::ClearReservationUnderConsist() const
  */
 uint Train::Crash(bool flooded)
 {
+	/* R3R (第 528 轮 / KI-698-C): a crashed chain is unusable as a coupling partner
+	 * and is about to leave the world. Drop its lock now, while both objects are
+	 * still alive, so the survivor is released immediately instead of holding on to
+	 * a crashed target until its own next scan. */
+	R3RReleaseCouplePair(this, "crashed");
+
 	uint victims = 0;
 	if (this->IsFrontEngine()) {
 		victims += 2; // driver
@@ -20485,7 +21435,28 @@ static bool TrainLocoHandler(Train *consist, bool mode)
 	 * bought train that was never started". */
 	/* 修法 D: 借用态下真正待执行的那条命令在跟随表里，必须按有效表读。 */
 	const Order *r3r_pend = (consist->GetEffectiveOrders() != nullptr) ? consist->GetOrder(consist->cur_real_order_index) : nullptr;
-	const bool r3r_pending_depot_couple = consist->IsEngine() && consist->r3r_parked && r3r_pend != nullptr &&
+	/* R3R (第 529 轮续 / KI-699): 判据从「R3R 工具停放过」改成「订单意图」。
+	 *
+	 * 旧判据要求 `consist->r3r_parked`，而它是一个极易失真的 UI 标签：玩家按一次
+	 * 开始/停止（vehicle_cmd.cpp:1337）、做一次车库拖动（本文件 :8207）、或上一次
+	 * 挂接刚成功（:20711），它就变回 false。可是车还停在库里、订单还写着「前往本库
+	 * 并挂接」、current_order 还是 OT_NOTHING（停着的车不跑 ProcessOrders）——
+	 * 于是 r3r_pending_depot_couple 恒假，下面那道「停驶就早退」的门每 tick 直接
+	 * return，配对锁一次都建不起来，两车永久干瞪眼且不留任何日志。
+	 *
+	 * 现场（build\R3Rdepot.log，2026-11-29 19:01）：
+	 *   veh=115 ord=0 idxOrd=16(GOTO_COUPLE) stops=1 spd=0 trk=80 pend=0 parked=0 pair=无锁
+	 *   —— 持「前往并挂接」命令、整链在库、却只有 PRE 行没有 DEP 行；
+	 *   同一台车 orders 推进成 17(WAIT_COUPLE) 后 stops 变 0，当 tick 立刻出现 DEP 行；
+	 *   全日志 108 行的 pair= 均为 1048575/1048575（= VehicleID::Invalid()）。
+	 *
+	 * 新的判据只认**订单意图 + 库内**，不再看 `r3r_parked`。注意它现在**不会**
+	 * 让被停止的车挂接：`r3r_pending_depot_couple` 已经不再豁免上面那道
+	 * 「停止即冻结」的门（第 529 轮续三 / KI-701），所以本标志真正的作用只剩
+	 * 一个 —— 让**已经启动**、但因为在库里从未跑过 ProcessOrders 而
+	 * `current_order` 仍是 OT_NOTHING 的链，能按有效表把订单 materialise 出来
+	 * 并完成挂接。这正是玩家要的"启动才允许并且要挂接"。 */
+	const bool r3r_pending_depot_couple = consist->IsEngine() && r3r_pend != nullptr &&
 			r3r_pend->IsType(OT_GOTO_COUPLE) && r3r_pend->GetCoupleIsDepot() &&
 			IsRailDepotTile(consist->tile) &&
 			r3r_pend->GetDestination().ToDepotID() == GetDepotIndex(consist->tile);
@@ -20502,10 +21473,35 @@ static bool TrainLocoHandler(Train *consist, bool mode)
 	 * 15121 tick、全日志零条 DISP-POOL-*，就是这个原因。 */
 	TrainDispatchHandler(consist);
 
-	/* exit if train is stopped (a stopped locomotive should not keep trying to
-	 * couple: the player stopped it, so give control back for stop/skip/return
-	 * commands instead of parking it in the GOTO_COUPLE state forever). */
-	if (!r3r_pending_depot_couple && consist->vehstatus.Test(VehState::Stopped) && consist->cur_speed == 0) {
+	/* R3R (第 528 轮 / KI-698-A): drop a pair lock whose reason is gone *before* the
+	 * stopped gate below. A stopped train never reaches R3REnsureCouplePair(), so its
+	 * order edit (skip / delete / batch change) would otherwise leave the lock -- and
+	 * with it the waiting consist's "somebody's target" advertisement -- alive for
+	 * ever. The depot-pending flow materialises its order later in this handler and
+	 * re-ensures the lock there, so it is exempt. */
+	if (!r3r_pending_depot_couple) R3RValidateCouplePairOrderState(consist);
+
+	/* R3R (第 529 轮续三 / KI-701, 玩家拍板「停止即冻结」): 被停止的列车不执行
+	 * 任何行动 —— 包括库内自动挂接。
+	 *
+	 * 玩家原话：「列车没有启动，不应该执行任何行动。也就是"停止即冻结"。但是，
+	 * 这绝不是回退。之前是列车启动之后也不挂接。现在是列车不启动就挂接。我要列车
+	 * 不启动就不挂接，启动才允许并且要挂接」。
+	 *
+	 * 因此这道门**不再**给 `r3r_pending_depot_couple` 开豁免（那是 KI-699 修法
+	 * 引入的口子，它让两条都被玩家停止的段链仅凭订单匹配就在库里自动合并）。
+	 * 与此同时，KI-699 修的另一个毛病必须保住：**启动之后**要真的挂得上 ——
+	 * 那一条靠的是 `r3r_pending_depot_couple` 不再依赖易失的 `r3r_parked`
+	 * （见下方判据），与这道门无关。
+	 *
+	 * 冻结期间顺手把配对锁放掉：一条冻结的链不该继续对外宣称"我锁了谁"，否则
+	 * 对手会被一个不参与挂接的目标永久占位。玩家再按开始时，本 handler 后面的
+	 * `R3REnsureCouplePair()` 会重新建锁。 */
+	if (consist->vehstatus.Test(VehState::Stopped) && consist->cur_speed == 0) {
+		/* R3R（第 530 轮探针）：被冻结门挡回。此处若出现，说明后面的配对扫描
+		 * 与挂接寻路本 tick 都没有机会执行。 */
+		R3RProbeGate(consist, 1);
+		R3RReleaseCouplePair(consist, "frozen");
 		return true;
 	}
 
@@ -20514,7 +21510,11 @@ static bool TrainLocoHandler(Train *consist, bool mode)
 	 * lock below, so a chain that just lost its R3R command never even becomes a
 	 * candidate for R3REnsureCouplePair(), and before the order processing further
 	 * down, so the pathfinder never books a route for it. */
-	R3RSkipCoupleOrdersForRealArtic(consist);
+	if (R3RSkipCoupleOrdersForRealArtic(consist)) {
+		/* R3R（第 530 轮探针）：命令被闸门跳掉了 —— 挂接寻路永远不会被调用。
+		 * 这正是"订单看起来在挂着，但寻路从不发生"的一条完整解释。 */
+		R3RProbeGate(consist, 2);
+	}
 	/* R3R 探针（item 3）：真铰接硬闸门之后的快照。本行出现 0->1 就是闸门自己
 	 * 跳了命令（既有 ARTIC-SKIP-R3R 只记"跳了什么"，本行连同上一站的基线
 	 * 一起给出"跳掉的到底是哪一条"）。 */
@@ -20524,6 +21524,7 @@ static bool TrainLocoHandler(Train *consist, bool mode)
 	 * the locomotive locks onto exactly one waiting consist, and both sides mark
 	 * that lock ("已有耦合目标"); the couple pathfinder then only ever resolves
 	 * that one consist. */
+	R3RProbeGate(consist, 0);
 	R3REnsureCouplePair(consist);
 
 	/* R3R 探针（第 230 轮 / KI-339，只读、零行为变更）：GOTO_COUPLE 机车"到了库却什么都不发生"
@@ -21367,6 +22368,8 @@ Money Train::GetRunningCost() const
  */
 bool Train::Tick()
 {
+	/* R3R（第 530 轮探针）：一次启动横幅，证明 exe 是新的且探针能落盘。 */
+	R3RProbeBanner();
 	DEBUG_UPDATESTATECHECKSUM("Train::Tick: v: {}, x: {}, y: {}, track: {}", this->index, this->x_pos, this->y_pos, this->track);
 	UpdateStateChecksum((((uint64_t) this->x_pos) << 32) | (this->y_pos << 16) | this->track);
 	if (this->IsFrontEngine()) {

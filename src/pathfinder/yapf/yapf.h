@@ -107,6 +107,9 @@ bool YapfTrainFindNearestSafeTile(const Train *v, TileIndex tile, Trackdir td, b
  * @param dont_reserve Whether to skip making a reservation.
  * @return The track to take, or #INVALID_TRACK if no path was found.
  */
-Track YapfTrainCoupleTrack(const Train *v, bool dont_reserve);
+/* R3R（第 531 轮, R-531-A）：挂接入口镜像原生 YapfTrainChooseTrack 的签名——
+ * 起点与可走位由调用方给出，与普通寻路共用同一条管线。 */
+Track YapfTrainCoupleChooseTrack(const Train *v, TileIndex tile, DiagDirection enterdir, TrackBits tracks,
+		bool &path_found, bool reserve_track, struct PBSTileInfo *target, TileIndex *dest);
 
 #endif /* YAPF_H */

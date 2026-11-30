@@ -24,6 +24,8 @@
 #include "../../rail_map.h" // R3R (KI-504 探针): GetRailReservationTrackBits, to log the reservation already on a tile
 #include "../../date_func.h" // R3R (第 246 轮): _tick_counter, for the synchronized couple-scan throttle
 #include <map> // R3R (KI-190): per-vehicle couple scan throttle state
+#include <unordered_map> // R3R (第 531 轮, KI-715): CPL-TGT 探针去重
+#include <cstdlib>       // R3R: R3R_DBG 环境变量
 
 #include "../../safeguards.h"
 
@@ -142,6 +144,39 @@ static std::map<uint32_t, uint32_t> _r3r_answer_hit_count;
  * 与既有"开 desync/yapfdesync 调试时一律走原生寻路"同一处守卫。 */
 extern bool _networking;
 
+/* R3R（第 531 轮, KI-715）：CPL-TGT —— 预留目标格的**真值**。
+ *
+ * 为什么必须有它：此前只能看 resvEnd（FollowTrainReservation 的回溯终点），
+ * 而那条回溯会连同车底自己的预留一起走通（partner 预留是连着的），
+ * 所以 resvEnd=1424 不能证明 A* 的终点是 1424。本探针直接读 res_dest_tile。
+ *
+ * 判读：
+ *   resDest==meet            ⇒ 寻路与预留目标都正确，问题在预留执行/行进层
+ *   resDest!=meet, hitMeet=0 ⇒ A* 根本没走到会合点，问题在目的地判定/跳段
+ *   resDest!=meet, hitMeet=1 ⇒ 会合点被越过（截断逻辑错） */
+void R3RProbeCoupleTarget(TileIndex meet, TileIndex res_dest, uint nodes, int hit_meet)
+{
+	static const bool r3r_off = []() {
+		const char *env = std::getenv("R3R_DBG");
+		return env != nullptr && env[0] == '0';
+	}();
+	if (r3r_off) return;
+
+	static std::unordered_map<uint64_t, uint8_t> seen;
+	const uint64_t key = ((uint64_t)meet.base() << 24) ^ ((uint64_t)res_dest.base() << 6) ^ (uint64_t)hit_meet;
+	if (seen.find(key) != seen.end()) return;
+	seen[key] = 1;
+
+	FILE *f = fopen("R3R_debug.log", "a");
+	if (f == nullptr) return;
+	fprintf(f, "CPL-TGT meet=%u,%u resDest=%u,%u hitMeet=%d nodes=%u %s\n",
+			(uint)TileX(meet), (uint)TileY(meet),
+			(uint)TileX(res_dest), (uint)TileY(res_dest),
+			hit_meet, nodes,
+			(res_dest == meet) ? "TARGET-OK" : (hit_meet ? "OVERSHOOT" : "MISS-MEET"));
+	fclose(f);
+}
+
 /** 丢弃某车的答案（卖车/解挂/掉头等链结构变化处显式调用；换单由回放里的目的地比对兜住）。reason 只用于探针。 */
 void R3RAnswerDrop(VehicleID veh, const char *reason)
 {
@@ -251,190 +286,28 @@ private:
 	}
 
 
+	/* R3R（第 528 轮, M1, 玩家 2026-11-29 拍板）：FindSafeCouplePositionProc() 整块删除
+	 * （约 180 行）。
+	 *
+	 * 它做的是"回溯时逐格预判这一格能不能过"：沿站台双向扫链头、比 TrackdirToTrack、
+	 * 数链头数、对别人预留位 `TryReserveRailTrack()` 试订一次再撤销、识别"占位者是自己"
+	 * 并豁免。这些判断把原生成本模型里的**软成本**（yapf_costrail.hpp 的
+	 * ReservationCost：站台预留 = rail_pbs_station_penalty、交叉预留 =
+	 * rail_pbs_cross_penalty，都是"这条路贵一点"）硬化成**硬否决**（"这条路不存在"）。
+	 *
+	 * 结果是同一问题两个答案：A* 说可走，回溯说不存在。现场族：
+	 *   KI-510 / KI-358（自己挡自己 ⇒ 回溯硬失败 ⇒ 挂接寻路永远出不来）
+	 *   KI-516（一格被挡 ⇒ 整条路作废 ⇒ 原地不动）
+	 *   KI-690 / KI-691（为它打的"截断/收在安全位"两块补丁，已随它一并删除）
+	 *   KI-562（多链头格"判不了就不放行"的口径，本质是这块预判的副产物）
+	 *
+	 * 判定职责本就分散在正确的位置：可达性归 follower（follow_track.hpp 的
+	 * CanEnterNewTile 完全不查预留），能不能订归 TryReserveRailTrack。回溯只需回答
+	 * "路径的起点节点是哪个"，与普通寻路一致。
+	 *
+	 * 附：FindSafePositionProc() 保留不动 —— 那是原生"安全位"判据，普通寻路在用。 */
+
 	/**
-	 * R3R: couple-specific safe-position detector (ported from the pxp-decouple
-	 * patch). Tracks the waiting consist's own reservation so the coupling
-	 * locomotive drives right up to it.
-	 */
-	bool FindSafeCouplePositionProc(TileIndex tile, Trackdir td)
-	{
-		if (IsRailDepotTile(tile)) {
-		return false;
-	}
-		TrackdirBits tdb = TrackdirToTrackdirBits(td);
-		TrackBits tracks = TrackdirBitsToTrackBits(tdb);
-		if (HasReservedTracks(tile, tracks)) {
-			Train *best = nullptr;
-			Train *second_best = nullptr;
-			/* R3R (REG-359-I): 整个格的链头集合，**故意不套 :199 的轨道筛选**。
-			 * 同格可能停着两列车的链头（解挂后机车半与车底半被摆在同一格的不同轨上），
-			 * 而 check_train_on_tile() 的轨道位筛选会让其中一台完全不可见 —— 于是 best
-			 * 只剩一台，判据看起来是"这格只有一辆车"，实际是"看不见的那辆决定了结论"
-			 * （现场：best=57 而 index 更小的 veh0 在同一格却未计入）。
-			 * 这类格本帧无法判定 ⇒ 暂存（视为可通行、但**不当作终点**），下一 tick 寻路
-			 * 重入时再扫；等那台车开走、格上只剩一个链头，判据自然恢复。 */
-			static const uint MAX_TILE_HEADS = 4;
-			Train *tile_heads[MAX_TILE_HEADS] = {};
-			uint n_tile_heads = 0;
-			bool tile_heads_have_target = false;
-			auto note_tile_head = [&](TileIndex t) {
-				for (Train *tr : VehiclesOnTile<VehicleType::Train>(t)) {
-					if (tr->vehstatus.Test(VehState::Crashed)) continue;
-					Train *head = tr->First();
-					bool seen = false;
-					for (uint i = 0; i < n_tile_heads; i++) {
-						if (tile_heads[i]->index == head->index) {
-							seen = true;
-							break;
-						}
-					}
-					if (seen) continue;
-					if (n_tile_heads < MAX_TILE_HEADS) tile_heads[n_tile_heads++] = head;
-					/* 只对"格上确实存在合法挂接目标"的多链头格暂存：整格全是无关车
-					 * （都进不了配对）时仍按障碍处理，不放松对普通占位列的判别。 */
-					if (R3RIsCoupleTarget(head) && R3RCoupleAllowed(Train::From(Yapf().GetVehicle()), head)) {
-						tile_heads_have_target = true;
-					}
-				}
-			};
-			auto check_train_on_tile = [&](TileIndex t) {
-				for (Train *tr : VehiclesOnTile<VehicleType::Train>(t)) {
-					if (tr->vehstatus.Test(VehState::Crashed)) continue;
-					if (tr->track == TRACK_BIT_WORMHOLE || HasBit((TrackBits)tr->track, TrackdirToTrack(td))) {
-						Train *head = tr->First();
-						if (best != nullptr && head->index != best->index) second_best = head;
-						if (best == nullptr || head->index < best->index) best = head;
-					}
-				}
-			};
-			if (IsRailStationTile(tile)) {
-				TileIndexDiff diff = TileOffsByDiagDir(TrackdirToExitdir(ReverseTrackdir(td)));
-				for (TileIndex st_tile = tile + diff; IsCompatibleTrainStationTile(st_tile, tile); st_tile += diff) {
-					check_train_on_tile(st_tile);
-					note_tile_head(st_tile);
-				}
-			}
-			check_train_on_tile(tile);
-			note_tile_head(tile);
-			/* KI-562（玩家拍板 C-562-D，2026-11-06）：**数到发线上的链头数，只有
-			 * 一个链头时才放行，多链头一律算卡住**。
-			 *
-			 * 旧判据（REG-359-I）是 `n_tile_heads >= 2 && tile_heads_have_target`
-			 * ⇒ return true：多链头格"暂存"（视为可通行、但不当终点），指望下一
-			 * tick 重入时另一台车已开走。KI-562 的现场恰恰相反 —— 解挂留下的前链
-			 * 未脱离、永远停在同一格（它自己也卡着），暂存于是变成**永久放行**：
-			 * 寻路把该格当可通行、把后链当终点，命中最小的那条链或直接拼上去，
-			 * 两列车体坐标重合。
-			 *
-			 * 按玩家口径收口：判不了就不放行。多链头 ⇒ 本格不是安全位置 ⇒ 挂接
-			 * 寻路摸不到终点 ⇒ 机车原地不动（玩家说的"算卡住"），等前链脱离、
-			 * 该到发线只剩一个链头时判据自然恢复。 */
-			if (n_tile_heads >= 2) {
-				/* 按"格 + 最小两个车号"变化各打一行，避免每 tick 刷屏。 */
-				static uint32_t last_key = 0xFFFFFFFF;
-				uint32_t key = (tile.base() << 8) ^ (tile_heads[0]->index.base() << 4) ^ tile_heads[1]->index.base();
-				if (key != last_key) {
-					last_key = key;
-				}
-				return false;
-			}
-			if (best != nullptr) {
-				/* R3R: the tile may be occupied by the pathfinding locomotive's
-				 * own consist (it is still standing on the first segment of its
-				 * path, e.g. straddling a depot door or the rail in front of it).
-				 * That train drives away, so its occupied tile is not an obstacle
-				 * for the couple path - treat it as passable. Without this the
-				 * back-walk's CheckSafePositionOnNode fails on the loco's own
-				 * first tile (FSCP ... fail=notWC best=<self>) and the locomotive
-				 * is locked forever: no track, speed 0, COUPLE-FAIL every tick. */
-				if (best->index == Yapf().GetVehicle()->index) return true;
-				/* R3R (KI-62): same gate as the pathfinder's destination test -- only a
-				 * real segment waiting to be coupled onto counts as a couple target, so
-				 * its occupied tile is passable for the couple path. A loose wagon chain
-				 * ("散链") is an obstacle like any other train. */
-				if (!R3RIsCoupleTarget(best)) {
-					return false;
-				}
-				/* R3R: couple group whitelist (step 5). A waiting consist in a
-				 * different couple group is not a couple target at all, so its
-				 * occupied tile counts as an obstacle for the couple path exactly
-				 * like any other train. No probe here: this runs for every tile of
-				 * every back-walk and a rejection is a normal outcome -- the
-				 * caller already reports CPL-SAFE-FAIL. */
-				if (!R3RCoupleAllowed(Train::From(Yapf().GetVehicle()), best)) return false;
-				if (second_best != nullptr) {
-					return false;
-				}
-				Vehicle *other_train = nullptr;
-				FollowTrainReservation(best, &other_train);
-				/* R3R (S2 后续, 走错岔道真因): 若这里的"第三人"就是询路车**自己**，
-				 * 说明两边的预留已经对接（本车的挂接预留接到了车底平台上），
-				 * 这不是第三方冲突，不该否决整条挂接路径。
-				 *
-				 * 现场（build\R3R_debug.log:1769-1776，S2 版 exe）：
-				 *   CPL-PATHFOUND veh=57 found=1          ← 路径找到了
-				 *   FSCP tile=5,15 fail=other best=0 other=57   ← 占位者是自己
-				 *   CPL-SAFE-FAIL veh=57 tile=5,15        ← 整条路径作废
-				 *   CPL-RET ... ret=0x1 why=cpl-moving-keep   ← 退回普通寻路方向(X)
-				 *   LOCO-MOVE veh=57 tile=15,14 track=01  ← 于是沿 X 直行
-				 * 而上一 tick 的挂接预留明明成功订到了 LOWER
-				 *   （CPL-RESERVE reserved=1 next=3 path=4 booked=4, res=0x8）。
-				 * 结果就是"预留成功却走错道岔"。豁免本车与 :222 的既有豁免同源：
-				 * 自己手里的预留不是障碍。 */
-				if (other_train != nullptr && other_train != best && other_train->index != Yapf().GetVehicle()->index) {
-					return false;
-				}
-			}
-		} else if (GetReservedTrackbits(tile) != TRACK_BIT_NONE) {
-			/* R3R (第 340 轮, 定案 R338-A + 方案 δ): 该格已有预留位，但占位者可能是
-			 * 询路车**自己**——自己编组的某一节就站在该格上（现场：15,14 上
-			 * veh=59 占 TRACK_X，而 57 想订交叉位 TRACK_LOWER）。TryReserveRailTrack
-			 * 的交叉互斥只看位、不看 owner，于是"自己挡自己"被误判成阻塞，
-			 * FindSafeCouplePositionProc 在这个格硬失败，挂接寻路永远出不来
-			 * （KI-510/KI-358 的真因，见备忘 §37）。这里只做一件事：若占位者是
-			 * 本链车头，则本车已持有该格，视为不阻塞，让 back-walk 继续。
-			 * **不放宽**任何位级互斥——TryReserveRailTrack 本身一个字没改。 */
-			Train *const coupler = const_cast<Train *>(Train::From(Yapf().GetVehicle()));
-			bool self_held = false;
-			{
-				const uint8_t reserved = (uint8_t)(GetReservedTrackbits(tile) & TRACK_BIT_MASK);
-				for (Track tk = TRACK_BEGIN; tk != TRACK_END; tk++) {
-					if (!HasBit(reserved, tk)) continue;
-					const Train *const holder = GetTrainForReservation(tile, tk);
-					if (holder == nullptr || holder->First() != coupler->First()) continue;
-					/* 二次确认：GetTrainForReservation 在站台会整板扫描，可能指到
-					 * 本链车头但实际占位属于别人；该格上必须真有本链车节才豁免。 */
-					bool on_tile = false;
-					for (Train *t : VehiclesOnTile<VehicleType::Train>(tile)) {
-						if (t->First() == coupler->First()) { on_tile = true; break; }
-					}
-					if (!on_tile) continue;
-					self_held = true;
-					break;
-				}
-			}
-			/* R3R (第 341 轮, 方案 δ 已被实测证伪, 见备忘 §38): "本车已持有该格"
-			 * **不等于** "本车能通过该格"。该格的位锁在 X 时，道岔物理上只能沿 X
-			 * 走，而 yapf 计划写的是交叉位 LOWER —— δ 放行后列车就在该格沿 X 直行，
-			 * 与计划方向不符，表现为"走错岔道"。所以 self_held 只做诊断（FSCP 行的
-			 * self=%d / FSCP-SELFHELD），**不参与判定**，该格照旧以
-			 * TryReserveRailTrack 的结果为准：拒绝即拒绝，这正是道岔位的真实状态。
-			 * 真正的修法在上层（计划层判该机动不可达 / 先退车释放 X 位），见备忘 §38.4。 */
-			if (!TryReserveRailTrack(tile, TrackdirToTrack(td))) {
-				/* R3R (第 342 轮, 方案 ε-A): 只有"失败 + 占位者是本链"才是自锁。
-				 * 若 self_held 但 TryReserveRailTrack 成功（两位不交叉），不算自锁。 */
-				if (self_held) R3RNoteSelfLock(tile, coupler->index);
-				return false;
-			}
-			/* R3R (第 243 轮, REG-243-O): name this release (the couple pathfinder's
-			 * own rollback of a half-reserved safe tile) so the UNRES-RAIL line says
-			 * "yapf-fscp" instead of inheriting the caller's phase. Log only, no
-			 * behaviour. */
-			R3RResvPhaseGuard r3r_phase_fscp("yapf-fscp", R3RResvActorID(Yapf().GetVehicle()));
-			UnreserveRailTrack(tile, TrackdirToTrack(td));
-		}
-		return true;
-	}	/**
 	 * Reserve a railway platform. Tile contains the failed tile on abort.
 	 * @param tile The start tile.
 	 * @param dir The direction to reserve further tiles in.
@@ -842,55 +715,75 @@ public:
 	}
 
 
-	/**
-	 * R3R: couple-specific node check (ported from pxp-decouple). Uses
-	 * FindSafeCouplePositionProc so the coupling locomotive tracks the waiting
-	 * consist's reservation instead of stopping at an ordinary safe position.
-	 */
-	inline bool CheckSafePositionOnNode(Node *node)
-	{
-		dbg_assert(node->parent != nullptr);
-
-		if (!node->IterateTiles(Yapf().GetVehicle(), Yapf(), *this, &CYapfReserveTrack<Types>::FindSafeCouplePositionProc)) {
-			return false;
-		}
-		return true;
-	}
-
-	/**
-	 * R3R (第 525 轮续, KI-691): CheckSafePositionOnNode() 的"判到 stop_tile 为止"版本。
-	 *
-	 * 节点的 segment 可能是「整段站台跳格」（现场 1442 → 1424 一步跨过整个站台），
-	 * 于是判据会去判车底远端那几格 —— 那些格本车永远不会开过去，判它们只会把
-	 * 整条路误判成不通。本函数走到 stop_tile（= 会合点）即停，之后的格一概不问。
-	 *
-	 * 必须在基类里实现：FindSafeCouplePositionProc 是 private，派生类
-	 * CYapfFollowCoupleRailT 拿不到成员指针。
-	 *
-	 * @param node       待检查的节点
-	 * @param stop_tile  行驶终点（含）。到达该格即停止检查，不再往后判。
-	 * @param fail_tile  出参：判据失败的那一格（未失败时不动）。
-	 * @return true 表示从节点起点到 stop_tile 为止全部通过。
-	 */
-	inline bool CheckSafePositionOnNodeTo(Node *node, TileIndex stop_tile, TileIndex *fail_tile)
-	{
-		dbg_assert(node->parent != nullptr);
-
-		bool ok = true;
-		node->template IterateTiles<CYapfReserveTrack>(Yapf().GetVehicle(), Yapf(), [&](TileIndex tile, Trackdir td) -> bool {
-			if (tile == stop_tile) return false;   // 行驶终点之后是车底自己的位置，与本次行驶无关
-			if (!this->FindSafeCouplePositionProc(tile, td)) {
-				ok = false;
-				if (fail_tile != nullptr) *fail_tile = tile;
-				return false;
-			}
-			return true;
-		});
-		return ok;
-	}	/** Find a reservation target on the path ending at this node. */
+	/* R3R（第 528 轮, M1）：CheckSafePositionOnNode() 与
+	 * CheckSafePositionOnNodeTo() 已删除 —— 它们是 FindSafeCouplePositionProc() 的两个
+	 * 调用外壳（一个逐节点判、一个"判到 stop_tile 为止"）。回溯层不再预判可达性，
+	 * 见文件上方 FindSafeCouplePositionProc 删除处与挂接回溯循环处的说明。 */
+	/** Find a reservation target on the path ending at this node. */
 	void FindSafePositionOnSafePositionNodes()
 	{
+		/* R3R（第 531 轮, R-531-A + 修法 C）：预留边界 = min(安全位, 目的地)。
+		 *
+		 * 原生只在这里停下：沿 safe_position_nodes（顺序 = 起点→目标）找第一个
+		 * "含不安全格"的节点，把 res_dest_node 改写到它。对普通订单这是"铺到下一个
+		 * 安全位、开过去、再续铺"。
+		 *
+		 * 挂接订单的目的地（会合点）按定义可能不安全。若会合点比第一个安全位更靠前，
+		 * 原生会把预留停在会合点之前，机车永远贴不上。所以：先沿同一条顺序逐格走，
+		 * 谁先出现就停在谁 —— 先遇到会合点 ⇒ 停在会合点（= 目的地）；先遇到不安全格
+		 * ⇒ 走原生逻辑（= 安全位）。二者都不出现 ⇒ 不截断（整条到目标）。
+		 *
+		 * 只对挂接生效：R3RMeetTile() 在其余目的地类里恒 INVALID_TILE。 */
+		const TileIndex r3r_meet = Yapf().R3RMeetTile();
 		const auto &safe_position_nodes = CYapfReserveTrackSafePositionNodes<Node>::safe_position_nodes;
+
+		if (r3r_meet != INVALID_TILE) {
+			/* R3R（第 531 轮, KI-715）：决定性探针 CPL-TGT。
+			 *
+			 * 此前五次修复都只能看到 resvEnd（FollowTrainReservation 的回溯终点），
+			 * 而那个值会连同**车底自己的预留**一起走通（partner 预留是连着的），
+			 * 所以 resvEnd=1424 无法证明 A* 的终点是 1424。本探针直接读
+			 * res_dest_tile —— 那才是"本次要铺到哪一格"的真值。
+			 *
+			 * hitMeet: A* 回溯节点链里是否出现过会合点。
+			 *   0 ⇒ A* 根本没走到 1438，问题在目的地判定/跳段；
+			 *   1 ⇒ A* 走对了，问题在预留执行或行进层。 */
+			bool r3r_hit_meet = false;
+			uint r3r_node_count = 0;
+			for (auto it = safe_position_nodes.rbegin(); it != safe_position_nodes.rend(); ++it) {
+				r3r_node_count++;
+				if (r3r_hit_meet) continue;   /* 已命中：仍需走完循环体以外的逻辑，但不再重复判定 */
+				bool r3r_meet_here = false;
+				(*it)->template IterateTiles<CYapfReserveTrack<Types>>(Yapf().GetVehicle(), Yapf(), [&](TileIndex t, Trackdir) -> bool {
+					if (t == r3r_meet) { r3r_meet_here = true; return false; }
+					return true;
+				});
+				if (r3r_meet_here) r3r_hit_meet = true;
+			}
+
+			for (auto it = safe_position_nodes.rbegin(); it != safe_position_nodes.rend(); ++it) {
+				bool r3r_meet_here = false;
+				(*it)->template IterateTiles<CYapfReserveTrack<Types>>(Yapf().GetVehicle(), Yapf(), [&](TileIndex t, Trackdir) -> bool {
+					if (t == r3r_meet) { r3r_meet_here = true; return false; }
+					return true;
+				});
+				if (r3r_meet_here) {
+					/* 先遇到会合点：停在它所在节点，且不再往后找安全位。 */
+					this->res_dest_node = *it;
+					this->res_dest_tile = r3r_meet;
+					this->res_dest_td = (*it)->GetLastTrackdir();
+					R3RProbeCoupleTarget(r3r_meet, r3r_meet, (uint)r3r_node_count, r3r_hit_meet ? 1 : 0);
+					return;
+				}
+				if (this->FindSafePositionOnNode(*it)) {
+					R3RProbeCoupleTarget(r3r_meet, this->res_dest_tile, (uint)r3r_node_count, r3r_hit_meet ? 1 : 0);
+					return;
+				}
+			}
+			R3RProbeCoupleTarget(r3r_meet, this->res_dest_tile, (uint)r3r_node_count, r3r_hit_meet ? 1 : 0);
+			return;
+		}
+
 		for (auto it = safe_position_nodes.rbegin(); it != safe_position_nodes.rend(); ++it) {
 			if (this->FindSafePositionOnNode(*it)) return;
 		}
@@ -1215,6 +1108,21 @@ public:
 	{
 		const Train *v = Yapf().GetVehicle();
 		TrackFollower follower(v);
+		/* R3R（第 531 轮, KI-714）：挂接寻路必须**站台逐格**，否则会合点落不到。
+		 *
+		 * 舞台：R-531-A 把挂接的 TfollowT 换成原生 CYapfFollowRailT 之后，旧
+		 * CYapfFollowCoupleRailT::PfFollowNode 里那句 `F.platform_leap = false;` 就没人执行了。
+		 * 于是 CFollowTrackT::CanEnterNewTile()（follow_track.hpp:417）在站台上一步跨到远端，
+		 * 节点末格直接落在站台另一端，而 PfDetectDestination(Node&) 只看 node->GetLastTile()。
+		 *
+		 * 现场后果（build\R3R_debug.log，2026-11-30 05:15:08，veh=66）：
+		 *   MEET-CHK veh=66 meet=1438,1874 stn=1        <- 会合点 1438 是站台格
+		 *   CPL-RESV-END ... resvEnd=1424,1874          <- 预留却铺到 1424（钻进车底 14 格）
+		 * 因为 KI-687 的同排兜底（meet_unreachable_in_platform）对整排都成立，
+		 * 跳段后落到 1424 一样判"到达" ⇒ 机车越过会合点继续开 = 玩家报的"偏离预留"。
+		 *
+		 * 只对挂接生效：R3RMeetActive() 在其余目的地类里恒 false，普通寻路逐字不变。 */
+		if (Yapf().R3RMeetActive()) follower.platform_leap = false;
 		if (old_node.flags_u.flags_s.reverse_pending && old_node.segment->end_segment_reason.Any({EndSegmentReason::SafeTile, EndSegmentReason::Depot, EndSegmentReason::DeadEnd})) {
 			Node *rev_node = &old_node;
 			uint length = 0;
@@ -1406,7 +1314,10 @@ public:
 	{
 		/* Create pathfinder instance */
 		Tpf pf1;
-		pf1.DisableCache(true);
+		/* R3R（第 531 轮, R-531-B = C-2）：不再 DisableCache。
+		 * 旧理由（第 503 轮前"目的地会漂、同 tick 两次结果不一致"）在 P0 把目的地
+		 * 钉成快照单格之后已不成立；段缓存只是成本模型缓存，与可达性判定无关。
+		 * 本函数仅为回退路径保留（新入口走 YapfTrainCoupleChooseTrack）。 */
 		return pf1.FindNearestCoupleTrain(v, dont_reserve);
 	}
 
@@ -1415,6 +1326,9 @@ public:
 		/* R3R (KI-207): this is the GOTO_COUPLE pathfinder -- it books the route the
 		 * loco drives to the waiting consist. Name it for the reservation trace. */
 		R3RResvPhaseGuard r3r_phase("yapf-couple", R3RResvActorID(v));
+		/* R3R（第 530 轮探针）：挂接寻路真的被调用了。若日志里连 CPL-ENTER 都没有，
+		 * 说明问题在"根本没走到挂接寻路"，与快照/会合点无关。 */
+		R3RProbeCoupleEnter(v);
 		PBSTileInfo origin = PBSTileInfo(v->tile, v->GetVehicleTrackdir(), false);
 		/* Set origin and destination. */
 		Yapf().SetOrigin(origin.tile, origin.trackdir);
@@ -1576,74 +1490,31 @@ public:
 		std::vector<R3RCoupleStep> r3r_resv_path;
 		bool r3r_single_seg = false;   ///< 走的是单段分支（rp() 摸路的那一支）
 		uint r3r_hops = 0;
-		/* R3R (第 525 轮, KI-690): 回溯段失败不再把整条路径作废，而是"截断到最后一格
-		 * 已验证位"—— 这就是原版预留循环的粒度（铺到下一个安全位为止，下一 tick 再试）。
-		 * 判据见下面注释；零进展时仍走旧行为。 */
-		bool r3r_truncated = false;
-		TileIndex r3r_trunc_tile = INVALID_TILE;
-		/* R3R (第 525 轮续, KI-691): 安全位判据只能覆盖"本车真的要开过去的那一段"。
+		/* R3R（第 528 轮, M1, 玩家 2026-11-29 拍板）：回溯只做一件事 —— 找到路径的
+		 * 起点节点，交给下面铺预留。
 		 *
-		 * 现场（build\R3R_debug.log:1966-1978，第 525 轮盘）：
-		 *   CPL-BACK pPrev=1424,1874 parent=1442,1874     ← YAPF 的 best 落在车底远端
-		 *   FSCP tile=1424,1874 skip=multihead-blocked n=2 h=18,75
-		 *   CPL-SAFE-FAIL veh=15 tile=1424,1874
-		 *   CPL-SAFE-TRUNC veh=15 from=1474,1884 tile=1442,1874
-		 *   CPL-RES-SAFE-STOP … tile=1442,1874 booked=42 goal=1
-		 * 1424,1874 是**车底自己那一排**的远端（车底长 216 节，18/75 两条链都压在那格），
-		 * 本车根本不会开到那里 —— 它要去的只是会合点 `consist_head_tile`（现场 1438,1874）。
-		 * 但 best 节点的 segment 是「整段站台跳格」（1442 → 1424 一步跨过），于是
-		 * ① 判据在 1424 上失败 ⇒ ② 整条路被截断到 1442（比会合点还靠后 4 格）⇒
-		 * ③ 预留就截止在 1442——而那正是岔口 1441（X|LOWER）前一格，不安全、且下一 tick
-		 *    ExtendTrainReservation 从 1442 再往前只看见 choice（steps=0），永远长不出去。
+		 * 原来这里逐节点调 CheckSafePositionOnNodeTo()（= FindSafeCouplePositionProc：
+		 * 逐格 TryReserveRailTrack 试订再撤销）判"这一格能不能过"，失败就截断整条路
+		 * （KI-690 的"截断到最后一格已验证位"、KI-691 的"只判到会合点为止"都是给它
+		 * 打的补丁，状态量 r3r_truncated / r3r_trunc_tile / r3r_drive_end /
+		 * r3r_goal_node 一并删除）。
 		 *
-		 * 所以：行驶终点 `r3r_drive_end`（= 会合点）之后的节点一律不参与安全位判定，
-		 * 且终点所在节点的 segment 只判到会合点为止。判据从此只回答"我要走的路通不通"，
-		 * 不再回答"车底内部能不能站"。 */
-		const TileIndex r3r_drive_end = (consist_head_tile != INVALID_TILE) ? consist_head_tile : pNode->GetLastTile();
-		Node *r3r_goal_node = nullptr;   ///< 行驶终点所在的节点（比它更深的节点都在会合点之外）
-		for (Node *r3r_n = pNode; r3r_n != nullptr; r3r_n = r3r_n->parent) {
-			bool r3r_has_end = false;
-			r3r_n->template IterateTiles<CYapfReserveTrack<Types>>(v, Yapf(), [&](TileIndex t, Trackdir) -> bool {
-				if (t == r3r_drive_end) { r3r_has_end = true; return false; }
-				return true;
-			});
-			if (r3r_has_end) { r3r_goal_node = r3r_n; break; }
-		}
-		bool r3r_goal_passed = (r3r_goal_node == nullptr);
+		 * 那是把原生成本模型里的**软成本**硬化成**硬否决**：
+		 *   yapf_costrail.hpp 的 ReservationCost() 对别人预留的站台/交叉轨只加
+		 *   rail_pbs_station_penalty / rail_pbs_cross_penalty（"这条路贵一点"），
+		 *   而回溯层直接判"这条路不存在"。同一问题两个答案 ⇒ A* 说可走、回溯说不可，
+		 * 现场表现就是"预留成功却走错岔道 / 自锁 / 一格都订不出"（KI-510 / KI-358 /
+		 * KI-516 / KI-690 / KI-691 全族）。
+		 *
+		 * 可达性本来就归 follower（follow_track.hpp 的 CanEnterNewTile 完全不查预留）
+		 * 与真正订位的 TryReserveRailTrack。所以回溯不再预判 —— 与普通寻路一致。
+		 * 预留的停止边界改由下面 R3RReservePathSequence() 的真实订位结果决定
+		 * （第一个订不上的格即停、保留已订格），与原生 PBS 的粒度同构。 */
 		while (pNode->parent != nullptr) {
 			pPrev = pNode;
 			pNode = pNode->parent;
 			++r3r_hops;
-
-			if (!r3r_goal_passed) {
-				/* 比行驶终点更深的节点（车底内部/站台另一侧）：不判、也不截断。 */
-				if (pPrev != r3r_goal_node) continue;
-				r3r_goal_passed = true;
-			}
-			/* 终点所在节点只判到会合点为止：会合点之后是车底自己的位置，与本次行驶无关。 */
-			TileIndex r3r_fail_tile = INVALID_TILE;
-			if (!this->CheckSafePositionOnNodeTo(pPrev, r3r_drive_end, &r3r_fail_tile)) {
-				/* R3R (第 525 轮, KI-690, 修法 2): 记下"这一段的上一格"作为截断位，继续回溯。
-				 * 回溯顺序是 目标→起点，所以更靠起点的失败会覆盖成更近的截断位 ——
-				 * 最终得到的就是"从起点往前走能走到的最后一格已验证位"。
-				 *
-				 * 旧行为（KI-516）是整条路径作废 + 标记"被第三方挡住" + 原地等下一 tick。
-				 * 它与原版预留循环的差别是致命的：原版遇到挡路只退回本次这一小段，车照样
-				 * 开到能到的地方；旧行为是一格都不铺，车原地不动（本现场 `CPL-SAFE-FAIL
-				 * veh=15 tile=1442,1874` 之后 wait 一路涨到 62）。
-				 *
-				 * 截断位等于起点（一格都过不去）时仍走旧行为，见循环后的判据。 */
-				r3r_truncated = true;
-				r3r_trunc_tile = pNode->GetLastTile();
-			}
 		}
-
-		if (r3r_truncated && (r3r_trunc_tile == INVALID_TILE || r3r_trunc_tile == pNode->GetLastTile())) {
-			/* 一格可走都没有：维持 KI-516 的"原地等"，不要降级去绕别的股道。 */
-			_r3r_couple_path_blocked = true;
-			return INVALID_TRACKDIR;
-		}
-		
 
 		next_trackdir = pPrev->GetTrackdir();
 	if (pNode->parent == nullptr && pPrev != nullptr) {
@@ -1657,10 +1528,6 @@ public:
 		TrackFollower ft(v, Yapf().GetCompatibleRailTypes());
 		TileIndex st = pNode->GetLastTile();
 		TileIndex tg = (consist_head_tile != INVALID_TILE) ? consist_head_tile : pPrev->GetLastTile();
-		/* R3R (第 525 轮, KI-690): 回溯段有失败时，摸路终点收到截断位 —— reach() 与 rp()
-		 * 都只走到这里，第二遍就只铺到"能走到的最后一格已验证位"，车开过去停住，
-		 * 下一 tick 重算续铺（与原生 PBS 的逐段推进同构）。 */
-		if (r3r_truncated) tg = r3r_trunc_tile;
 		Trackdir best_td = INVALID_TRACKDIR;
 		/* R3R (第 332 轮): best_td 属于哪一格。贪婪扫描取 st（机车自身格），
 		 * 采纳 YAPF 首步时取首步格 —— 后者才是 new_tile。 */
@@ -1884,38 +1751,55 @@ public:
 						TryReserveRailTrackdir(v, origin.tile, origin.trackdir)) {
 					r3r_resv_path.insert(r3r_resv_path.begin(), R3RCoupleStep{origin.tile, origin.trackdir});
 				}
-				/* R3R (第 525 轮续, KI-691)：被截断的路径必须收在**安全位**上。
+				/* R3R（第 528 轮, M1）：KI-691 的"被截断的路径必须收在安全位上"整块删除。
 				 *
-				 * 玩家 2026-11-27 原话：「veh15 的预留在不安全的位置截止，不安全的截止位
-				 * 坐标为 (1442,1874)」。原版 ExtendTrainReservation() 只把预留推进到
-				 * 下一个 IsSafeWaitingPosition 为止（:17512-17526），所以它的预留端点
-				 * 永远是安全位；挂接这条被截断的路则是"能走到哪儿算哪儿"，端点落到了
-				 * 岔口 1441（X|LOWER）的**前一格**，既不能停、下一 tick 也再长不出去
-				 * （Extend 从 1442 只看见 choice，steps=0）。
-				 *
-				 * 语义与原生同构：截断时把清单收到路径上**最后一个安全位**（含）；
-				 * 路径上根本没有安全位就一格都不订，交回上层"原地等"。
-				 * 未截断（正常走到会合点）时不参与本判定 —— 会合点本身就是终点。 */
-				if (r3r_truncated) {
-					size_t r3r_safe_len = 0;
-					for (size_t i = 0; i < r3r_resv_path.size(); i++) {
-						if (IsSafeWaitingPosition(v, r3r_resv_path[i].first, r3r_resv_path[i].second, true, !TrackFollower::Allow90degTurns())) {
-							r3r_safe_len = i + 1;
-						}
-					}
-					if (r3r_safe_len < r3r_resv_path.size()) {
-						r3r_resv_path.resize(r3r_safe_len);
-					}
-					if (r3r_resv_path.empty()) {
-						/* 一路没有安全位：不铺任何预留（绝不铺到不安全位置），原地等。 */
-						_r3r_couple_path_blocked = true;
+				 * 它存在的唯一前提是"回溯层会判某格不能过、于是把路截短"（KI-690）。
+				 * 那段预判已删（见上面回溯循环的说明），路径不再被截断，也就没有
+				 * "不安全的截止位"需要收口：预留的真实边界 = 第一个订不上的格，
+				 * 由 R3RReservePathSequence() 如实回答，与原生 PBS 同构。
+				 * 玩家 2026-11-27 报的 (1442,1874) 那种"停在岔口前一格"的成因是
+				 * 截断本身，不是缺少这一道收口。 */
+			}
+			/* R3R（第 531 轮, 修法 C, 玩家 2026-11-30 拍板「同意使用修法C」）：
+			 * 预留边界 = **min(安全位, 目的地)**。
+			 *
+			 * 病根（玩家现场观察 + build\R3R_debug.log 2026-11-30 02:21:47 佐证）：
+			 *   CPL-RESV-END veh=66 front=1513,1877 resvEnd=1513→1424 一带
+			 * 机车一次把整条 ~90 格铺到车底自己那一格，**跨过沿途所有 PBS 信号**，
+			 * 与原生"铺到下一个安全位 → 开过去 → 再续铺"完全不同。差别在代码：
+			 * 原生 CYapfFollowRailT 在 SetReservationTarget() 之后还会调
+			 * FindSafePositionOnSafePositionNodes() 把目标改写到第一个安全位；
+			 * 挂接分支没调，目标停在目的地节点 ⇒ TryReservePath 走完全程。
+			 *
+			 * 修法 C：沿**行驶方向**找第一个 IsSafeWaitingPosition() 为真的格，
+			 * 找到就把路径截到它（含）；一个都没有才保留整条（直达会合点）。
+			 * 于是中段与原生 PBS 同构（逐段推进），而最后一段仍能冲进
+			 * "按定义不安全"的站台格 —— 正是玩家第 528 轮口径
+			 * 「除了目的地不安全之外，其它跟普通寻路一模一样」的字面实现。
+			 *
+			 * 尺子与原生同一把：include_line_end = true（与 pbs.cpp 里
+			 * ftoti.res.okay 的调用一致），90 度转弯口径取 TrackFollower 的设置。 */
+			if (r3r_resv_path.size() > 1) {
+				const size_t r3r_full_len = r3r_resv_path.size();
+				for (size_t i = 0; i + 1 < r3r_resv_path.size(); i++) {
+					if (IsSafeWaitingPosition(v, r3r_resv_path[i].first, r3r_resv_path[i].second,
+							true, !TrackFollower::Allow90degTurns())) {
+						r3r_resv_path.resize(i + 1);
+						break;
 					}
 				}
+				R3RProbeSeg(r3r_full_len, r3r_resv_path.size(),
+						r3r_resv_path.empty() ? INVALID_TILE : r3r_resv_path.back().first);
 			}
 			if (!r3r_resv_path.empty()) {
 				const R3RCoupleStep &r3r_last = r3r_resv_path.back();
 				this->SetReservationTarget(pNode, r3r_last.first, r3r_last.second);
 				reserved = this->R3RReservePathSequence(r3r_resv_path, r3r_booked);
+				/* R3R（第 528 轮, M1）：一格都订不上 ⇒ 路线被别人的预留/信号挡住。
+				 * 告诉上层"这是被挡、不是没目标"，让它原地等而不是降级普通寻路
+				 * （降级正是"走错股道"的来源；玩家 2026-10-28 原话：「它自己的路径被
+				 * 挡住了那就等待啊，等到路径被放出来啊」）。 */
+				if (!reserved) _r3r_couple_path_blocked = true;
 				/* KI-563：部分预留时把预留终点收到"最后一格已订"，否则后续逻辑
 				 * 以为整条到会合点都在自己名下。原生 PBS 的预留终点本来就是
 				 * 逐段推进的。 */
@@ -1930,6 +1814,35 @@ public:
 			 * 即"不查终点、格级失败不回滚、答案本不参与"；现在终点交给
 			 * pbs.cpp 的 partner-air 豁免放行（check_target_free=true），格级失败
 			 * 整段回滚（atomic=true），答案本仍不参与（record_answer=false）。 */
+			/* R3R（第 531 轮, 修法 C）：节点链分支同样把预留边界收到
+			 * min(安全位, 目的地) —— 从起点侧（父链末端）往目标方向扫，
+			 * 第一个"整节点所有格都是安全位"的节点即停止边界。 */
+			Node *r3r_stop_node = nullptr;
+			{
+				std::vector<Node *> r3r_nodes;
+				for (Node *n = pNode; n != nullptr && n->parent != nullptr; n = n->parent) r3r_nodes.push_back(n);
+				for (auto it = r3r_nodes.rbegin(); it != r3r_nodes.rend(); ++it) {
+					Node *const n = *it;
+					bool r3r_all_safe = true;
+					n->template IterateTiles<CYapfReserveTrack<Types>>(v, Yapf(), [&](TileIndex t, Trackdir td) -> bool {
+						if (!IsSafeWaitingPosition(v, t, td, true, !TrackFollower::Allow90degTurns())) {
+							r3r_all_safe = false;
+							return false;
+						}
+						return true;
+					});
+					if (r3r_all_safe) {
+						r3r_stop_node = n;
+					} else {
+						break;
+					}
+				}
+				if (r3r_stop_node != nullptr && r3r_stop_node != pNode) {
+					this->SetReservationTarget(r3r_stop_node, r3r_stop_node->GetLastTile(), r3r_stop_node->GetLastTrackdir());
+					pNode = r3r_stop_node;
+					next_trackdir = pNode->GetTrackdir();
+				}
+			}
 			reserved = this->TryReservePath(nullptr, pNode->GetLastTile(),
 					/*atomic*/ true, /*check_target_free*/ true, /*record_answer*/ false);
 		}
@@ -2123,7 +2036,11 @@ public:
 		/* R3R (答案本): 先试照抄上一次的路径，铺成功即不进 YAPF。 */
 		if (reserve_track) {
 			Trackdir answer_td = INVALID_TRACKDIR;
-			if (this->R3RAnswerReplay(v, origin, target, dest, &answer_td)) {
+			/* R3R（第 531 轮, R-531-B = C-2）：挂接订单**不读答案本**。
+			 * 答案本的键是 v->dest_tile（订单车站），而挂接的目的地是会合点格；
+			 * 照抄会拿到一条通向车站其它排的旧路径。判据用 R3RMeetTile() != INVALID_TILE
+			 * （= 本实例的目的地是挂接目的地），普通寻路恒为 INVALID_TILE 故行为不变。 */
+			if (Yapf().R3RMeetTile() == INVALID_TILE && this->R3RAnswerReplay(v, origin, target, dest, &answer_td)) {
 				path_found = true;
 				return answer_td;
 			}
@@ -2166,9 +2083,13 @@ public:
 
 			if (reserve_track && path_found) {
 				if (dest != nullptr) *dest = Yapf().GetBestNode()->GetLastTile();
-				if (this->TryReservePath(target, node->GetLastTile())) {
+				/* R3R（第 531 轮, R-531-B = C-2）：挂接**不写答案本**。
+				 * record_answer 显式传 false 以免逐格序列在 _r3r_answer_build 里白攒一遍；
+				 * commit 也跳过（答案本键是 dest_tile，与挂接目的地不匹配）。 */
+				const bool r3r_is_couple = (Yapf().R3RMeetTile() != INVALID_TILE);
+				if (this->TryReservePath(target, node->GetLastTile(), /*atomic*/ true, /*check_target_free*/ true, /*record_answer*/ !r3r_is_couple)) {
 					/* R3R (答案本): 本次路径已逐格铺好，收进答案本供下一次照抄。 */
-					R3RAnswerCommit(v->index, v->dest_tile);
+					if (!r3r_is_couple) R3RAnswerCommit(v->index, v->dest_tile);
 				}
 			}
 		}
@@ -2269,8 +2190,24 @@ struct CYapfRailNo90     : CYapfRailBase<CYapfRail_TypesT<CYapfRailNo90    , CFo
 struct CYapfAnyDepotRail     : CYapfRailBase<CYapfRail_TypesT<CYapfAnyDepotRail,     CFollowTrackRail    , CYapfDestinationAnyDepotRailT     , CYapfFollowAnyDepotRailT>> {};
 struct CYapfAnyDepotRailNo90 : CYapfRailBase<CYapfRail_TypesT<CYapfAnyDepotRailNo90, CFollowTrackRailNo90, CYapfDestinationAnyDepotRailT     , CYapfFollowAnyDepotRailT>> {};
 
-struct CYapfCoupleRail     : CYapfRailBase<CYapfRail_TypesT<CYapfCoupleRail,     CFollowTrackRail    , CYapfDestinationTrainRailT, CYapfFollowCoupleRailT>> {};
-struct CYapfCoupleRailNo90 : CYapfRailBase<CYapfRail_TypesT<CYapfCoupleRailNo90, CFollowTrackRailNo90, CYapfDestinationTrainRailT, CYapfFollowCoupleRailT>> {};
+/* R3R（第 531 轮, R-531-A, 玩家 2026-11-30 拍板「我认可R-531-A，即选择"是"」）：
+ * 挂接寻路不再自带一套 follower，改为与普通寻路共用原生 CYapfFollowRailT。
+ *
+ * 两套的唯一差异从此只剩 TdestinationT：
+ *   CYapfRail       : CYapfDestinationTileOrStationRailT
+ *   CYapfCoupleRail : CYapfDestinationTrainRailT      <- 目的地 = 会合点单格
+ * ⇒ 起点（FollowTrainReservation）、段缓存、答案本钩子、回溯（FindSafePosition-
+ *   OnSafePositionNodes）、预留（TryReservePath）、失败处置全部逐字共用。
+ *
+ * 分叉当初的三条理由（无 partner-air / 终点检查把对方预留当障碍 / 目的地要动态扫）
+ * 已分别由第 345&368&503 轮、第 528 轮 P0 解决，一条都不剩。
+ *
+ * 修法 C（min(安全位, 目的地)）已下沉到共享的 FindSafePositionOnSafePositionNodes()，
+ * 由 R3RMeetTile() 钩子驱动 —— 普通寻路恒返回 INVALID_TILE 故行为不变。
+ *
+ * CYapfFollowCoupleRailT 保留未删，便于回退（把 TfollowT 换回去即可）。 */
+struct CYapfCoupleRail     : CYapfRailBase<CYapfRail_TypesT<CYapfCoupleRail,     CFollowTrackRail    , CYapfDestinationTrainRailT, CYapfFollowRailT>> {};
+struct CYapfCoupleRailNo90 : CYapfRailBase<CYapfRail_TypesT<CYapfCoupleRailNo90, CFollowTrackRailNo90, CYapfDestinationTrainRailT, CYapfFollowRailT>> {};
 
 struct CYapfAnySafeTileRail     : CYapfRailBase<CYapfRail_TypesT<CYapfAnySafeTileRail    , CFollowTrackFreeRail    , CYapfDestinationAnySafeTileRailT , CYapfFollowAnySafeTileRailT>> {};
 struct CYapfAnySafeTileRailNo90 : CYapfRailBase<CYapfRail_TypesT<CYapfAnySafeTileRailNo90, CFollowTrackFreeRailNo90, CYapfDestinationAnySafeTileRailT , CYapfFollowAnySafeTileRailT>> {};
@@ -2592,26 +2529,50 @@ static void R3RCoupleScanResult(const Train *v, bool found)
  * @param dont_reserve Whether to skip making a reservation.
  * @return The track to take, or #INVALID_TRACK if no path was found.
  */
-Track YapfTrainCoupleTrack(const Train *v, bool dont_reserve)
+/* R3R（第 531 轮, R-531-A）：挂接入口，镜像原生 YapfTrainChooseTrack 的形状。
+ *
+ * 旧签名 YapfTrainCoupleTrack(v, dont_reserve) 不带格与可走位，是因为挂接寻路
+ * 自己从 v->tile 推起点。改用原生管线后，起点与可走位必须由调用方（ChooseTrainTrack）
+ * 给出 —— 与普通寻路完全一致。
+ *
+ * record_answer=false：C-2 口径（玩家 R-531-B）。答案本的键是 v->dest_tile
+ * （订单车站），而挂接的目的地是会合点格，照抄会拿错路径，故挂接不进答案本。
+ * 段缓存照常启用（不再 DisableCache）。 */
+Track YapfTrainCoupleChooseTrack(const Train *v, TileIndex tile, DiagDirection enterdir, TrackBits tracks,
+		bool &path_found, bool reserve_track, PBSTileInfo *target, TileIndex *dest)
 {
-	const uint hold = R3RCoupleScanHold(v, dont_reserve);
+	/* R3R（第 531 轮, R-531-A）：8 tick 空搜索节流原样保留（从旧入口 YapfTrainCoupleTrack 迁来）。
+	 * 语义不变：命中节流 ⇒ 记"本轮未搜"，返回 INVALID_TRACK，让上层 R3RCoupleSearchSkipped()
+	 * 能区分"跳过"与"没目标"。 */
+	const uint hold = R3RCoupleScanHold(v, reserve_track);
 	if (hold != 0) {
-		/* R3R (第 271 轮): 这次 INVALID_TRACK 只是"本轮不搜"，必须让上层看得见，
-		 * 否则它会当作"没有可挂车底"并撤销整段预留（见 R3RCoupleSearchSkipped 的注释）。 */
 		_r3r_couple_skipped_tick[(int)v->index.base()] = (uint64_t)_tick_counter;
+		path_found = false;
 		return INVALID_TRACK;
 	}
 	/* A real search ran this tick, so any stale "was skipped" stamp is gone. */
 	_r3r_couple_skipped_tick.erase((int)v->index.base());
 
-	Trackdir ret = _settings_game.pf.forbid_90_deg
-		? CYapfCoupleRailNo90::stFindNearestCoupleTrain(v, dont_reserve)
-		: CYapfCoupleRail::stFindNearestCoupleTrain(v, dont_reserve);
+	/* R3R（第 531 轮）：CPL-ENTER 从已废弃的 CYapfFollowCoupleRailT::FindNearestCoupleTrain()
+	 * 迁到这里 —— 否则探针永远是 0，会被误读成"寻路没跑"。 */
+	R3RProbeCoupleEnter(v);
 
-	R3RCoupleScanResult(v, ret != INVALID_TRACKDIR);
+	path_found = false;
+	Trackdir td_ret = _settings_game.pf.forbid_90_deg
+		? CYapfCoupleRailNo90::stChooseRailTrack(v, tile, enterdir, tracks, path_found, reserve_track, target, dest)
+		: CYapfCoupleRail::stChooseRailTrack(v, tile, enterdir, tracks, path_found, reserve_track, target, dest);
 
-	return (ret != INVALID_TRACKDIR) ? TrackdirToTrack(ret) : INVALID_TRACK;
+	R3RCoupleScanResult(v, td_ret != INVALID_TRACKDIR);
+
+	return (td_ret != INVALID_TRACKDIR) ? TrackdirToTrack(td_ret) : FindFirstTrack(tracks);
 }
+
+/* R3R（第 531 轮, R-531-A）：旧入口 YapfTrainCoupleTrack(v, dont_reserve) 已删除。
+ *
+ * 它带的是"自己从 v->tile 推起点、自己跑 stFindNearestCoupleTrain"的老模型，
+ * 收敛到原生管线后不再需要。节流与跳过标记已迁入 YapfTrainCoupleChooseTrack()。
+ * 回退方式改为：把 CYapfCoupleRail / CYapfCoupleRailNo90 的 TfollowT 换回
+ * CYapfFollowCoupleRailT，并恢复本函数（两者都还留在 git 历史里）。 */
 
 /** if any track changes, this counter is incremented - that will invalidate segment cost cache */
 int CSegmentCostCacheBase::s_rail_change_counter = 0;

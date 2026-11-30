@@ -1339,6 +1339,12 @@ CommandCost CmdStartStopVehicle(DoCommandFlags flags, VehicleID veh_id, bool eva
 		v->StopSeparation();
 
 		v->vehstatus.Flip(VehState::Stopped);
+		/* R3R (第 528 轮 / KI-698-B): a player stop ends the rendezvous. Handled here
+		 * -- and only here -- so the internal parking flags which also use
+		 * VehState::Stopped (r3r_parked, r3r_pending_depot_couple) keep working. */
+		if (v->type == VehicleType::Train && v->vehstatus.Test(VehState::Stopped)) {
+			R3RReleaseCouplePair(Train::From(v), "stopped");
+		}
 		if (v->type == VehicleType::Road) {
 			if (!RoadVehicle::From(v)->IsRoadVehicleOnLevelCrossing()) v->cur_speed = 0;
 		} else if (v->type != VehicleType::Train) {

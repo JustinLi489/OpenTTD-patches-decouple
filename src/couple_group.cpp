@@ -338,11 +338,12 @@ bool R3RCoupleAllowedIgnoringPair(const Train *coupler, const Train *target)
 	 * consist stood at station 2 -- exactly the "it coupled where it has no
 	 * order to couple" complaint.
 	 *
-	 * This function is the one place all three resolution levels ask: the couple
-	 * pathfinder's destination test (yapf_destrail.hpp PfDetectDestination), the
-	 * back-walk safety test which decides whose occupied tiles the couple path
-	 * may pass through (yapf_rail.cpp CheckSafePositionOnNode), and the arrival
-	 * gate in TrainCoupleHandler (R3RCanCoupleNow -> reject=dest-mismatch).
+	 * This function is the one place both remaining resolution levels ask: the
+	 * couple pathfinder's destination test (yapf_destrail.hpp PfDetectDestination,
+	 * now snapshot-only) and the arrival gate in TrainCoupleHandler
+	 * (R3RCanCoupleNow -> reject=dest-mismatch). (R3R 第 528 轮: the back-walk
+	 * safety test in yapf_rail.cpp is gone -- the back-walk no longer pre-judges
+	 * reachability, so it no longer asks this question at all.)
 	 * Enforcing it here therefore keeps "the target the path was planned for" and
 	 * "the coupling that is finally executed" in agreement. */
 	const Order &order = coupler->current_order;
@@ -453,10 +454,11 @@ bool R3RCoupleAllowedIgnoringPair(const Train *coupler, const Train *target)
 	 * `R3R_COUPLE_DEST_IDLE_LIMIT`=500 只是搜索节流与等待心跳的周期，**不跳命令**
 	 * （第 227 轮勘误：第 212 轮曾写"满 500 tick 后跳过命令"，该行为从未保留）。
 	 *
-	 * 注意：本函数是三个解析层级共用的唯一判据（yapf_destrail.hpp 的目的地测试、
-	 * yapf_rail.cpp 的 CheckSafePositionOnNode 回溯安全测试、train_cmd.cpp 的到点闸门），
-	 * 所以这一处改动对三者同时生效；train_cmd.cpp 里 R3RCanCoupleNow 的 reject 标签
-	 * (R3REDGE_COUPLEGATE) 现在也会报出分组否决。 */
+	 * 注意：本函数是现存两个解析层级共用的唯一判据（yapf_destrail.hpp 的目的地测试、
+	 * train_cmd.cpp 的到点闸门），所以这一处改动对两者同时生效；train_cmd.cpp 里
+	 * R3RCanCoupleNow 的 reject 标签 (R3REDGE_COUPLEGATE) 现在也会报出分组否决。
+	 * R3R 第 528 轮：原第三层（yapf_rail.cpp 的回溯安全测试）已删——回溯不再预判
+	 * 可达性，也就不会再问这个问题。 */
 
 	/* R3R (D6-①): the company boundary is a second, independent gate. Two
 	 * segments of different companies need a matching group (same direct-line rule

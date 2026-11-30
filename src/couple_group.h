@@ -307,6 +307,22 @@ bool R3RPairCoupleTargets(Train *coupler, Train *target);
 void R3RUnpairCoupleTargets(Train *v);
 
 /**
+ * R3R (第 528 轮 / KI-698): drop the couple target lock because the state which
+ * justified it is gone.
+ *
+ * Wired to every event which ends a rendezvous: either side leaves the couple
+ * preparation order (order edit / skip / delete / batch change), the player stops
+ * either side, or either side is destroyed (sold, crashed, or removed by any other
+ * `delete`). Without this a lock outlives its reason: R3RHasCouplePair() only looks
+ * at the two stored ids, so a waiting consist kept advertising itself as somebody's
+ * target for ever and no other locomotive could take it.
+ *
+ * @param v Any vehicle of the chain which lost the reason for its lock; may be nullptr.
+ * @param why Short tag naming the event (kept for diagnostics, not used otherwise).
+ */
+void R3RReleaseCouplePair(Train *v, [[maybe_unused]] const char *why);
+
+/**
  * R3R (KI-182): R3RCoupleAllowed() without the pair flag test.
  *
  * Used while *selecting* a target -- at that moment no pair exists yet -- and

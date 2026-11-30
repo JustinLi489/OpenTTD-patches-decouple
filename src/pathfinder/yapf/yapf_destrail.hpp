@@ -16,6 +16,16 @@
 #include "../pathfinder_type.h"
 #include "../../couple_group.h"
 
+/* R3R（第 530 轮临时探针，验证 U-530-5）：在 src\train_cmd.cpp 里定义，此处手写
+ * 前向声明 —— 沿用本树既有的跨文件通信做法（改 .h 会触发全量重编）。
+ * 语义：把"会合点是不是原生安全位"逐 trackdir 打一行 MEET-CHK / MEET-TD。
+ * 验证完即删。 */
+void R3RProbeMeet(const Train *v, TileIndex meet);
+void R3RProbeMeetStage(const Train *v, int stage);
+void R3RProbeCoupleEnter(const Train *v);
+void R3RProbeMeetCalc(TileIndex near_tile, TileIndex far_tile, int reason);
+void R3RProbeSeg(size_t full, size_t seg, TileIndex stop);
+
 /* R3R (第 236 轮, KI-344): 挂接目的地扫描的"无条件清点"(census)。
  *
  * 起因（第 234 轮日志取证留下的唯一缺口）：PFD-ACCEPT 与 PFD-REJ-* 都是**条件打印**
@@ -60,6 +70,15 @@ public:
 	 * 只有挂接寻路（CYapfDestinationTrainRailT）会覆盖它；其余 rail 目的地类型
 	 * （任意车库 / 任意安全位 / 到站）必须走这里返回 false，保持上游行为。 */
 	bool R3RMeetActive() const { return false; }
+
+	/* R3R（第 531 轮, R-531-A）: 会合点格的默认实现。
+	 *
+	 * 用途：挂接寻路改用原生 CYapfFollowRailT 之后，"预留边界 = min(安全位, 目的地)"
+	 * 这条修法 C 语义必须由共享基类 CYapfReserveTrack 读到。只有挂接目的地类会
+	 * 返回真实格；其余类型恒 INVALID_TILE ⇒ 原生行为逐字不变。
+	 *
+	 * 与 R3RMeetActive() 同源同形（同一个 snap_meet_tile），只是这里要的是"是哪一格"。 */
+	TileIndex R3RMeetTile() const { return INVALID_TILE; }
 };
 
 template <class Types>
@@ -375,21 +394,24 @@ public:
 		snap_row = 0;
 		snap_meet_tile = INVALID_TILE;
 
+		/* R3R（第 530 轮探针）：记录走到了哪个阶段，见 train_cmd.cpp 的阶段码表。 */
+		R3RProbeMeetStage(v, 0);
+
 		/* depot 挂接一律不动：继续走原来的扫描分支（玩家 Q-501-2 口径）。 */
-		if (dest_order.GetCoupleIsDepot()) return;
+		if (dest_order.GetCoupleIsDepot()) { R3RProbeMeetStage(v, 1); return; }
 
 		const Train *act = Train::From(v);
 		const Train *ch = (act != nullptr) ? Train::From(act->First()) : nullptr;
-		if (ch == nullptr) return;
-		if (ch->r3r_couple_target == VehicleID::Invalid()) return;
-		if (!Train::IsValidID(ch->r3r_couple_target)) return;
+		if (ch == nullptr) { R3RProbeMeetStage(v, 2); return; }
+		if (ch->r3r_couple_target == VehicleID::Invalid()) { R3RProbeMeetStage(v, 3); return; }
+		if (!Train::IsValidID(ch->r3r_couple_target)) { R3RProbeMeetStage(v, 4); return; }
 		Train *t = Train::Get(ch->r3r_couple_target);
-		if (t == nullptr || !t->IsPrimaryVehicle()) return;
-		if (!t->current_order.IsType(OT_WAIT_COUPLE)) return;
+		if (t == nullptr || !t->IsPrimaryVehicle()) { R3RProbeMeetStage(v, 5); return; }
+		if (!t->current_order.IsType(OT_WAIT_COUPLE)) { R3RProbeMeetStage(v, 6); return; }
 		/* 车底不在站台格（库内/连接轨上）：快照没有"排"可锚，交回动态扫描。 */
-		if (!IsRailStationTile(t->tile)) return;
+		if (!IsRailStationTile(t->tile)) { R3RProbeMeetStage(v, 7); return; }
 		/* 配对锁必须双向成立 —— 与扫描层、回溯安全位、到点闸门同一条判据。 */
-		if (!R3RCouplePairMatches(act, t)) return;
+		if (!R3RCouplePairMatches(act, t)) { R3RProbeMeetStage(v, 8); return; }
 
 		snap_veh = t->index;
 		snap_tile = t->tile;
@@ -407,6 +429,10 @@ public:
 			snap_meet_tile = R3RComputeMeetTile(head_is_near ? cons_head : cons_tail,
 					head_is_near ? cons_tail : cons_head);
 		}
+		/* R3R（第 530 轮临时探针，验证 U-530-5）：会合点一算出来就问一句
+		 * "它在原生眼里是不是安全位"，见 train_cmd.cpp 里的函数注释。 */
+		R3RProbeMeet(act, snap_meet_tile);
+		R3RProbeMeetStage(v, 9);
 		snap_valid = true;
 
 		/* 订单约束一次性评估：这些都是"同一列固定车底"的属性，逐节点重算没有意义。 */
@@ -487,6 +513,12 @@ public:
 		return this->R3RStaticMeetTile() != INVALID_TILE;
 	}
 
+	/** R3R（第 531 轮, R-531-A）：把会合点格交给共享基类，供修法 C 使用。 */
+	TileIndex R3RMeetTile() const
+	{
+		return this->R3RStaticMeetTile();
+	}
+
 	/** 车底另一端（链尾）所在格，供"取近端"做 O(1) 比较。 */
 	TileIndex R3RStaticTargetFarTile() const
 	{
@@ -562,12 +594,12 @@ public:
 	 *         （调用方据此退回原来的「同排」终点口径） */
 	static TileIndex R3RComputeMeetTile(TileIndex near_tile, TileIndex far_tile)
 	{
-		if (near_tile == far_tile) return INVALID_TILE;
-		if (!IsRailStationTile(near_tile)) return INVALID_TILE;
+		if (near_tile == far_tile) { R3RProbeMeetCalc(near_tile, far_tile, 0); return INVALID_TILE; }
+		if (!IsRailStationTile(near_tile)) { R3RProbeMeetCalc(near_tile, far_tile, 1); return INVALID_TILE; }
 		const Axis axis = GetRailStationAxis(near_tile);
 		const int near_c = (axis == Axis::X) ? (int)TileX(near_tile) : (int)TileY(near_tile);
 		const int far_c = (axis == Axis::X) ? (int)TileX(far_tile) : (int)TileY(far_tile);
-		if (near_c == far_c) return INVALID_TILE;
+		if (near_c == far_c) { R3RProbeMeetCalc(near_tile, far_tile, 2); return INVALID_TILE; }
 		/* R3R (KI-687, 第 518 轮, 2026-11-26): 紧贴车底近端车格**一格**，不再走到
 		 * 站台外第一格。
 		 *
@@ -590,7 +622,8 @@ public:
 		const int step_dy = (axis == Axis::X) ? 0 : step_sign;
 		const TileIndex meet = TileAddWrap(near_tile, step_dx, step_dy);
 		if (meet == INVALID_TILE) return INVALID_TILE;
-		if (!IsTileType(meet, TileType::Railway) && !IsRailStationTile(meet)) return INVALID_TILE;
+		if (!IsTileType(meet, TileType::Railway) && !IsRailStationTile(meet)) { R3RProbeMeetCalc(near_tile, far_tile, 3); return INVALID_TILE; }
+		R3RProbeMeetCalc(near_tile, far_tile, 9);
 		return meet;
 	}
 
@@ -674,8 +707,12 @@ public:
 		 *   异排 -> reject(LINE)；同排但订单约束不过 -> reject(snap_rej)；否则 accept。
 		 * 不再逐格扫站台、不再反查预留、不再逐格重跑四次闸门。
 		 *
-		 * 只对站台格生效：库格（depot 挂接）仍走下面的动态扫描，行为逐字不变。
-		 * 快照失效（车底被移走/订单变了/配对锁改指）时自动回落到动态链。 */
+		 * 只对站台格生效。
+		 *
+		 * R3R（第 528 轮, P0）：原文这里写「库格（depot 挂接）仍走下面的动态扫描」
+		 * 与「快照失效时自动回落到动态链」——两条都已作废。库格不经过本类（非车库型
+		 * 挂接才走挂接寻路，见 train_cmd.cpp 的 !r3r_couple_depot 闸门）；动态链已删，
+		 * 快照失效 ⇒ 直接不可达。 */
 		if (snap_valid && IsRailStationTile(tile) && R3RStaticTargetValid()) {
 			if (!R3RStaticIsSameLine(tile)) {
 				return false;
@@ -686,151 +723,24 @@ public:
 			return true;
 		}
 
-		/* R3R (KI-165): the GOTO_COUPLE order's own destination is enforced one
-		 * level up, in R3RCoupleAllowed() (couple_group.cpp) -- called at the end
-		 * of this function. Keeping it there means the destination set of THIS
-		 * pathfinder, the back-walk safety test in yapf_rail.cpp and the arrival
-		 * gate in train_cmd.cpp all judge candidates by the same rule. */
-
-		TrackdirBits tdb = TrackdirToTrackdirBits(td);
-		bool has_res = HasReservedTracks(tile, TrackdirBitsToTrackBits(tdb));
-		if (!has_res && !IsRailStationTile(tile)) {
-			return false;
-		}
-
-		Train *t = nullptr;
-		if (has_res) {
-			t = GetTrainForReservation(tile, TrackdirToTrack(td));
-			/* R3R: the coupling loco's own reservation may cover the consist's
-			 * platform tile, making GetTrainForReservation return the loco itself
-			 * and mask the consist (couple pathfinder found=0 right next to it).
-			 * The consist is never GOTO_COUPLE - ignore such reservations. */
-			if (t != nullptr && t->IsPrimaryVehicle() && t->current_order.IsType(OT_GOTO_COUPLE)) t = nullptr;
-		}
-		if (t == nullptr && IsRailStationTile(tile)) {
-			/* R3R: the whole-platform reservation may leave reserved tiles that
-			 * have no consist on them (the consist is elsewhere on the platform).
-			 * Scan the rest of the platform for a consist before giving up. */
-			const Track track = TrackdirToTrack(td);
-			const TileIndexDiff delta = TileOffsByAxis(GetRailStationAxis(tile));
-			for (int dir = 0; dir < 2 && t == nullptr; ++dir) {
-				TileIndex st = tile + (dir == 0 ? delta : -delta);
-				while (IsCompatibleTrainStationTile(st, tile)) {
-					if (HasReservedTracks(st, TrackToTrackBits(track))) {
-						t = GetTrainForReservation(st, track);
-						if (t != nullptr && t->IsPrimaryVehicle() && t->current_order.IsType(OT_GOTO_COUPLE)) t = nullptr;
-						if (t == nullptr) {
-							for (Train *tr : VehiclesOnTile<VehicleType::Train>(st)) {
-								Train *first = tr->First();
-								/* R3R (KI-62): only a real segment waiting to be coupled
-								 * onto may be picked up here. A loose wagon chain ("散链")
-								 * or a consist holding some other order must not become the
-								 * couple destination. */
-								if (tr->IsFrontEngine() && R3RIsCoupleTarget(first)) {
-									t = first; break;
-								}
-							}
-						}
-						if (t != nullptr) break;
-					}
-					st += (dir == 0 ? delta : -delta);
-				}
-			}
-		}
-		if (t == nullptr) {
-			/* R3R (第 236 轮, KI-344): 站台格上没有任何合法车底 —— 这是"等待链不在场"
-			 * 的第一个可辨形态（另有 noplat / nores 两种更早的早退）。 */
-			return false;
-		}
-		t = t->First();
-
-		/* R3R (KI-194, 2026-09-24): the destination probe must not report a candidate
-		 * BEFORE the gates have accepted it.
+		/* R3R（第 528 轮, P0, 玩家 2026-11-29 拍板）：动态回退链已整块删除。
 		 *
-		 * The old accept-dump sat exactly here -- in front of the couple-group
-		 * whitelist, TrainFitStation() and R3RIsCoupleTarget() below -- and printed
-		 * every vehicle that merely had a reservation, so a purely REJECTED vehicle
-		 * (a real train holding GOTO_STATION, wc=0, fit=1) read like a valid couple
-		 * destination in the log and made a correct `found=0` look like a bug
-		 * (KI-191: veh=27 in the 2026-09-23 log, veh=33/27 in the 2026-09-24 log).
+		 * 口径（原话）：「D1 已经用快照把动态格固定为静态了，如果不是只能说明你
+		 * 工作没做好」+「挂接寻路担当的职责是单一的…除了目的地不安全之外其它跟
+		 * 普通寻路一模一样」。
 		 *
-		 * yapf_destrail.hpp cannot reuse R3RDbgEdge() (both the gate and its tag enum
-		 * are private to train_cmd.cpp), so rejections are throttled by a tiny
-		 * per-reason counter and accepts are printed one for one (they are rare and
-		 * are the interesting case). */
-		/* R3R: couple group whitelist (step 5). A waiting consist whose segment
-		 * belongs to a different couple group is not a candidate at all: it must
-		 * vanish from the destination set (PfDetectDestination returns false) so the
-		 * pathfinder keeps looking for a consist in the same group and otherwise
-		 * ends up in the ordinary "no couple target" outcome. The rejection itself is
-		 * reported by the throttled PFD-REJ-GROUP probe (see above): this runs for
-		 * every station/depot tile of every path search, so it may not be logged one
-		 * for one. */
-		if (!R3RCoupleAllowed(Train::From(Yapf().GetVehicle()), t)) {
-			return false;
-		}
-
-		/* R3R (pxp-decouple): the waiting formation must fit into its station. */
-		if (!TrainFitStation(t)) {
-			return false;
-		}
-
-		/* R3R (KI-62): only a real segment that is waiting to be coupled onto is a
-		 * couple destination. The segment-front marker is what tells a segment
-		 * ("第 k/N 段") from a loose wagon chain ("散链") in the depot list, and a
-		 * loose chain must never be aimed at. This replaces the old car-only
-		 * short-circuit, which let any zero-power formation through regardless of
-		 * which order it held. */
-		if (!R3RIsCoupleTarget(t)) {
-			return false;
-		}
-
-		/* R3R（第 501 轮, S2, KI-676）：站台挂接的接受格必须落在**车底实际停着的
-		 * 那一排到发线**上（同站 + 同轴 + 同排号）。
+		 * 删掉的是什么：原来快照失效时会回落到
+		 *   HasReservedTracks → GetTrainForReservation → 沿站台双向扫链头 →
+		 *   R3RCoupleAllowed / TrainFitStation / R3RIsCoupleTarget /
+		 *   R3RSameParkingLine → car-only / WAIT_COUPLE 两种接受类型
+		 * 这一整条"从地图上猜车底是谁"的链。它存在的唯一理由是"不知道目标是哪列车"，
+		 * 而配对锁（r3r_couple_target）+ 快照已经把这件事定死。两条链并存时，
+		 * 同一次寻路里"谁是车底"有两个来源（配对锁 vs 预留归属），冲突即判据漂移
+		 * （KI-432 / KI-676 S2b）。
 		 *
-		 * 基线判据只要求"这一格能扫出一个等待车底"，而整站台预留会把同站其它排的格
-		 * 也覆盖进来，于是 YAPF 把平行线判成到达（现场：车底在 y=1874，判到达落在
-		 * 1424,1875 / 1424,1876），回溯与预留一并铺到平行线上，机车永远追不上耦合端。
-		 * IsCompatibleTrainStationTile() 只保证同站同轴、不含排号，所以整条扫描链都
-		 * 看不出这个差别 —— 这道闸就是补上排号。
-		 *
-		 * 为什么不钉成单格：TrackFollower 进站台一步跳到末端，钉单格会让中间格永远
-		 * 判不到（第 475 轮 endhit=0 死锁）。接受集合仍是整排站台格，跳过站台后的
-		 * 落点仍在排内，故不会复发。
-		 *
-		 * 代价（玩家 2026-11-24 已拍板接受）：车底那一排不可达时，结果从"错铺到平行
-		 * 线"变成 found=0（挂接失败），而不是错误铺轨。
-		 * depot 挂接一律不动；判不了排（非站台格）一律放行。 */
-		if (!dest_order.GetCoupleIsDepot() && !R3RSameParkingLine(tile, t)) {
-			return false;
-		}
-
-		/* Target 1: a car-only formation (zero-power train front) waiting to be
-		 * coupled. */
-		if (R3RIsCarOnlyFormation(t)) {
-			return true;
-		}
-
-		/* Target 2 (pxp-decouple reference): a segment which is an independent chain
-		 * head declaring WAIT_COUPLE. That is exactly what R3RIsCoupleTarget() (the
-		 * gate above) has already established -- this comment used to claim the
-		 * WAIT_COUPLE test lived in this branch, which read as if any plain running
-		 * train with a matching load were a valid destination (KI-194 evaluation,
-		 * 2026-09-24: the implementation was correct and the comment was misplaced;
-		 * the accept-dump in front of the gates is what made it look otherwise).
-		 * The explicit IsType() check below is a redundant belt-and-braces guard, not
-		 * a behaviour change. On top of it the candidate must satisfy the load / cargo
-		 * type / wagon count requirements of the locomotive's GOTO_COUPLE order.
-		 * (The trace-restrict-slot requirement used to be a fourth condition here;
-		 * it was abolished in 第 109 轮 -- see the note where CheckOrderSlot() was.) */
-		if (t->IsPrimaryVehicle() && t->current_order.IsType(OT_WAIT_COUPLE)) {
-			if (CheckOrderLoad(t) && CheckOrderCargoType(t) &&
-					CheckNumberOfWagons(t)) {
-				return true;
-			}
-			return false;
-		}
-
+		 * 现在的语义：快照成立 ⇒ 只认会合点/同排（上面两段）；快照不成立 ⇒
+		 * 不可达 ⇒ 返回 false ⇒ 挂接寻路 found=0 ⇒ 机车原地等。
+		 * 「配对锁不成立就不该进挂接寻路」是这条 return false 的全部含义。 */
 		return false;
 	}
 
