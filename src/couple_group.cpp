@@ -455,8 +455,7 @@ bool R3RCoupleAllowedIgnoringPair(const Train *coupler, const Train *target)
 	 * （第 227 轮勘误：第 212 轮曾写"满 500 tick 后跳过命令"，该行为从未保留）。
 	 *
 	 * 注意：本函数是现存两个解析层级共用的唯一判据（yapf_destrail.hpp 的目的地测试、
-	 * train_cmd.cpp 的到点闸门），所以这一处改动对两者同时生效；train_cmd.cpp 里
-	 * R3RCanCoupleNow 的 reject 标签 (R3REDGE_COUPLEGATE) 现在也会报出分组否决。
+	 * train_cmd.cpp 的到点闸门），所以这一处改动对两者同时生效。
 	 * R3R 第 528 轮：原第三层（yapf_rail.cpp 的回溯安全测试）已删——回溯不再预判
 	 * 可达性，也就不会再问这个问题。 */
 

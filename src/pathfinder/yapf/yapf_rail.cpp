@@ -24,8 +24,6 @@
 #include "../../rail_map.h" // R3R (KI-504 探针): GetRailReservationTrackBits, to log the reservation already on a tile
 #include "../../date_func.h" // R3R (第 246 轮): _tick_counter, for the synchronized couple-scan throttle
 #include <map> // R3R (KI-190): per-vehicle couple scan throttle state
-#include <unordered_map> // R3R (第 531 轮, KI-715): CPL-TGT 探针去重
-#include <cstdlib>       // R3R: R3R_DBG 环境变量
 
 #include "../../safeguards.h"
 
@@ -143,39 +141,6 @@ static std::map<uint32_t, uint32_t> _r3r_answer_hit_count;
  * 代价是联机时失去这项优化（单机保留），这是正确性优先的取舍。
  * 与既有"开 desync/yapfdesync 调试时一律走原生寻路"同一处守卫。 */
 extern bool _networking;
-
-/* R3R（第 531 轮, KI-715）：CPL-TGT —— 预留目标格的**真值**。
- *
- * 为什么必须有它：此前只能看 resvEnd（FollowTrainReservation 的回溯终点），
- * 而那条回溯会连同车底自己的预留一起走通（partner 预留是连着的），
- * 所以 resvEnd=1424 不能证明 A* 的终点是 1424。本探针直接读 res_dest_tile。
- *
- * 判读：
- *   resDest==meet            ⇒ 寻路与预留目标都正确，问题在预留执行/行进层
- *   resDest!=meet, hitMeet=0 ⇒ A* 根本没走到会合点，问题在目的地判定/跳段
- *   resDest!=meet, hitMeet=1 ⇒ 会合点被越过（截断逻辑错） */
-void R3RProbeCoupleTarget(TileIndex meet, TileIndex res_dest, uint nodes, int hit_meet)
-{
-	static const bool r3r_off = []() {
-		const char *env = std::getenv("R3R_DBG");
-		return env != nullptr && env[0] == '0';
-	}();
-	if (r3r_off) return;
-
-	static std::unordered_map<uint64_t, uint8_t> seen;
-	const uint64_t key = ((uint64_t)meet.base() << 24) ^ ((uint64_t)res_dest.base() << 6) ^ (uint64_t)hit_meet;
-	if (seen.find(key) != seen.end()) return;
-	seen[key] = 1;
-
-	FILE *f = fopen("R3R_debug.log", "a");
-	if (f == nullptr) return;
-	fprintf(f, "CPL-TGT meet=%u,%u resDest=%u,%u hitMeet=%d nodes=%u %s\n",
-			(uint)TileX(meet), (uint)TileY(meet),
-			(uint)TileX(res_dest), (uint)TileY(res_dest),
-			hit_meet, nodes,
-			(res_dest == meet) ? "TARGET-OK" : (hit_meet ? "OVERSHOOT" : "MISS-MEET"));
-	fclose(f);
-}
 
 /** 丢弃某车的答案（卖车/解挂/掉头等链结构变化处显式调用；换单由回放里的目的地比对兜住）。reason 只用于探针。 */
 void R3RAnswerDrop(VehicleID veh, const char *reason)
@@ -738,29 +703,6 @@ public:
 		const auto &safe_position_nodes = CYapfReserveTrackSafePositionNodes<Node>::safe_position_nodes;
 
 		if (r3r_meet != INVALID_TILE) {
-			/* R3R（第 531 轮, KI-715）：决定性探针 CPL-TGT。
-			 *
-			 * 此前五次修复都只能看到 resvEnd（FollowTrainReservation 的回溯终点），
-			 * 而那个值会连同**车底自己的预留**一起走通（partner 预留是连着的），
-			 * 所以 resvEnd=1424 无法证明 A* 的终点是 1424。本探针直接读
-			 * res_dest_tile —— 那才是"本次要铺到哪一格"的真值。
-			 *
-			 * hitMeet: A* 回溯节点链里是否出现过会合点。
-			 *   0 ⇒ A* 根本没走到 1438，问题在目的地判定/跳段；
-			 *   1 ⇒ A* 走对了，问题在预留执行或行进层。 */
-			bool r3r_hit_meet = false;
-			uint r3r_node_count = 0;
-			for (auto it = safe_position_nodes.rbegin(); it != safe_position_nodes.rend(); ++it) {
-				r3r_node_count++;
-				if (r3r_hit_meet) continue;   /* 已命中：仍需走完循环体以外的逻辑，但不再重复判定 */
-				bool r3r_meet_here = false;
-				(*it)->template IterateTiles<CYapfReserveTrack<Types>>(Yapf().GetVehicle(), Yapf(), [&](TileIndex t, Trackdir) -> bool {
-					if (t == r3r_meet) { r3r_meet_here = true; return false; }
-					return true;
-				});
-				if (r3r_meet_here) r3r_hit_meet = true;
-			}
-
 			for (auto it = safe_position_nodes.rbegin(); it != safe_position_nodes.rend(); ++it) {
 				bool r3r_meet_here = false;
 				(*it)->template IterateTiles<CYapfReserveTrack<Types>>(Yapf().GetVehicle(), Yapf(), [&](TileIndex t, Trackdir) -> bool {
@@ -772,15 +714,12 @@ public:
 					this->res_dest_node = *it;
 					this->res_dest_tile = r3r_meet;
 					this->res_dest_td = (*it)->GetLastTrackdir();
-					R3RProbeCoupleTarget(r3r_meet, r3r_meet, (uint)r3r_node_count, r3r_hit_meet ? 1 : 0);
 					return;
 				}
 				if (this->FindSafePositionOnNode(*it)) {
-					R3RProbeCoupleTarget(r3r_meet, this->res_dest_tile, (uint)r3r_node_count, r3r_hit_meet ? 1 : 0);
 					return;
 				}
 			}
-			R3RProbeCoupleTarget(r3r_meet, this->res_dest_tile, (uint)r3r_node_count, r3r_hit_meet ? 1 : 0);
 			return;
 		}
 
@@ -1326,9 +1265,6 @@ public:
 		/* R3R (KI-207): this is the GOTO_COUPLE pathfinder -- it books the route the
 		 * loco drives to the waiting consist. Name it for the reservation trace. */
 		R3RResvPhaseGuard r3r_phase("yapf-couple", R3RResvActorID(v));
-		/* R3R（第 530 轮探针）：挂接寻路真的被调用了。若日志里连 CPL-ENTER 都没有，
-		 * 说明问题在"根本没走到挂接寻路"，与快照/会合点无关。 */
-		R3RProbeCoupleEnter(v);
 		PBSTileInfo origin = PBSTileInfo(v->tile, v->GetVehicleTrackdir(), false);
 		/* Set origin and destination. */
 		Yapf().SetOrigin(origin.tile, origin.trackdir);
@@ -1780,7 +1716,6 @@ public:
 			 * 尺子与原生同一把：include_line_end = true（与 pbs.cpp 里
 			 * ftoti.res.okay 的调用一致），90 度转弯口径取 TrackFollower 的设置。 */
 			if (r3r_resv_path.size() > 1) {
-				const size_t r3r_full_len = r3r_resv_path.size();
 				for (size_t i = 0; i + 1 < r3r_resv_path.size(); i++) {
 					if (IsSafeWaitingPosition(v, r3r_resv_path[i].first, r3r_resv_path[i].second,
 							true, !TrackFollower::Allow90degTurns())) {
@@ -1788,8 +1723,6 @@ public:
 						break;
 					}
 				}
-				R3RProbeSeg(r3r_full_len, r3r_resv_path.size(),
-						r3r_resv_path.empty() ? INVALID_TILE : r3r_resv_path.back().first);
 			}
 			if (!r3r_resv_path.empty()) {
 				const R3RCoupleStep &r3r_last = r3r_resv_path.back();
@@ -2552,10 +2485,6 @@ Track YapfTrainCoupleChooseTrack(const Train *v, TileIndex tile, DiagDirection e
 	}
 	/* A real search ran this tick, so any stale "was skipped" stamp is gone. */
 	_r3r_couple_skipped_tick.erase((int)v->index.base());
-
-	/* R3R（第 531 轮）：CPL-ENTER 从已废弃的 CYapfFollowCoupleRailT::FindNearestCoupleTrain()
-	 * 迁到这里 —— 否则探针永远是 0，会被误读成"寻路没跑"。 */
-	R3RProbeCoupleEnter(v);
 
 	path_found = false;
 	Trackdir td_ret = _settings_game.pf.forbid_90_deg

@@ -16,16 +16,6 @@
 #include "../pathfinder_type.h"
 #include "../../couple_group.h"
 
-/* R3R（第 530 轮临时探针，验证 U-530-5）：在 src\train_cmd.cpp 里定义，此处手写
- * 前向声明 —— 沿用本树既有的跨文件通信做法（改 .h 会触发全量重编）。
- * 语义：把"会合点是不是原生安全位"逐 trackdir 打一行 MEET-CHK / MEET-TD。
- * 验证完即删。 */
-void R3RProbeMeet(const Train *v, TileIndex meet);
-void R3RProbeMeetStage(const Train *v, int stage);
-void R3RProbeCoupleEnter(const Train *v);
-void R3RProbeMeetCalc(TileIndex near_tile, TileIndex far_tile, int reason);
-void R3RProbeSeg(size_t full, size_t seg, TileIndex stop);
-
 /* R3R (第 236 轮, KI-344): 挂接目的地扫描的"无条件清点"(census)。
  *
  * 起因（第 234 轮日志取证留下的唯一缺口）：PFD-ACCEPT 与 PFD-REJ-* 都是**条件打印**
@@ -394,24 +384,21 @@ public:
 		snap_row = 0;
 		snap_meet_tile = INVALID_TILE;
 
-		/* R3R（第 530 轮探针）：记录走到了哪个阶段，见 train_cmd.cpp 的阶段码表。 */
-		R3RProbeMeetStage(v, 0);
-
 		/* depot 挂接一律不动：继续走原来的扫描分支（玩家 Q-501-2 口径）。 */
-		if (dest_order.GetCoupleIsDepot()) { R3RProbeMeetStage(v, 1); return; }
+		if (dest_order.GetCoupleIsDepot()) return;
 
 		const Train *act = Train::From(v);
 		const Train *ch = (act != nullptr) ? Train::From(act->First()) : nullptr;
-		if (ch == nullptr) { R3RProbeMeetStage(v, 2); return; }
-		if (ch->r3r_couple_target == VehicleID::Invalid()) { R3RProbeMeetStage(v, 3); return; }
-		if (!Train::IsValidID(ch->r3r_couple_target)) { R3RProbeMeetStage(v, 4); return; }
+		if (ch == nullptr) return;
+		if (ch->r3r_couple_target == VehicleID::Invalid()) return;
+		if (!Train::IsValidID(ch->r3r_couple_target)) return;
 		Train *t = Train::Get(ch->r3r_couple_target);
-		if (t == nullptr || !t->IsPrimaryVehicle()) { R3RProbeMeetStage(v, 5); return; }
-		if (!t->current_order.IsType(OT_WAIT_COUPLE)) { R3RProbeMeetStage(v, 6); return; }
+		if (t == nullptr || !t->IsPrimaryVehicle()) return;
+		if (!t->current_order.IsType(OT_WAIT_COUPLE)) return;
 		/* 车底不在站台格（库内/连接轨上）：快照没有"排"可锚，交回动态扫描。 */
-		if (!IsRailStationTile(t->tile)) { R3RProbeMeetStage(v, 7); return; }
+		if (!IsRailStationTile(t->tile)) return;
 		/* 配对锁必须双向成立 —— 与扫描层、回溯安全位、到点闸门同一条判据。 */
-		if (!R3RCouplePairMatches(act, t)) { R3RProbeMeetStage(v, 8); return; }
+		if (!R3RCouplePairMatches(act, t)) return;
 
 		snap_veh = t->index;
 		snap_tile = t->tile;
@@ -429,10 +416,6 @@ public:
 			snap_meet_tile = R3RComputeMeetTile(head_is_near ? cons_head : cons_tail,
 					head_is_near ? cons_tail : cons_head);
 		}
-		/* R3R（第 530 轮临时探针，验证 U-530-5）：会合点一算出来就问一句
-		 * "它在原生眼里是不是安全位"，见 train_cmd.cpp 里的函数注释。 */
-		R3RProbeMeet(act, snap_meet_tile);
-		R3RProbeMeetStage(v, 9);
 		snap_valid = true;
 
 		/* 订单约束一次性评估：这些都是"同一列固定车底"的属性，逐节点重算没有意义。 */
@@ -594,12 +577,12 @@ public:
 	 *         （调用方据此退回原来的「同排」终点口径） */
 	static TileIndex R3RComputeMeetTile(TileIndex near_tile, TileIndex far_tile)
 	{
-		if (near_tile == far_tile) { R3RProbeMeetCalc(near_tile, far_tile, 0); return INVALID_TILE; }
-		if (!IsRailStationTile(near_tile)) { R3RProbeMeetCalc(near_tile, far_tile, 1); return INVALID_TILE; }
+		if (near_tile == far_tile) return INVALID_TILE;
+		if (!IsRailStationTile(near_tile)) return INVALID_TILE;
 		const Axis axis = GetRailStationAxis(near_tile);
 		const int near_c = (axis == Axis::X) ? (int)TileX(near_tile) : (int)TileY(near_tile);
 		const int far_c = (axis == Axis::X) ? (int)TileX(far_tile) : (int)TileY(far_tile);
-		if (near_c == far_c) { R3RProbeMeetCalc(near_tile, far_tile, 2); return INVALID_TILE; }
+		if (near_c == far_c) return INVALID_TILE;
 		/* R3R (KI-687, 第 518 轮, 2026-11-26): 紧贴车底近端车格**一格**，不再走到
 		 * 站台外第一格。
 		 *
@@ -622,8 +605,7 @@ public:
 		const int step_dy = (axis == Axis::X) ? 0 : step_sign;
 		const TileIndex meet = TileAddWrap(near_tile, step_dx, step_dy);
 		if (meet == INVALID_TILE) return INVALID_TILE;
-		if (!IsTileType(meet, TileType::Railway) && !IsRailStationTile(meet)) { R3RProbeMeetCalc(near_tile, far_tile, 3); return INVALID_TILE; }
-		R3RProbeMeetCalc(near_tile, far_tile, 9);
+		if (!IsTileType(meet, TileType::Railway) && !IsRailStationTile(meet)) return INVALID_TILE;
 		return meet;
 	}
 
