@@ -180,6 +180,15 @@ for (const Vehicle *v : Vehicle::IterateFrontOnly()) {
 - 时间戳：三个 `.cpp` 02:43 → 三个 `.obj` 02:45 → `build\openttd.exe` **02:46**
   （53 268 480 B），晚于源码。
 - `ReadLints`：三个文件 0 条。
+- **git**（本轮由玩家要求「提交以确保可回退」）：
+  | 项 | 值 |
+  | --- | --- |
+  | 分支 | `feature/decouple`（沿用既有） |
+  | 提交 1 | `d6012cdf79` R3R: stop destroyed order lists from leaving dangling R3R references (round 536)（5 文件） |
+  | 提交 2 | `ef91868895` docs: record the round 532 decouple-before-loading memo（1 文件，补交上一轮遗留备忘） |
+  | 版本标签 | `R3R-v1.0.8`（annotated，指向 `ef91868895`，即发行二进制所用的提交） |
+  | push | **未执行**（沿用既有口径：玩家确认后再推） |
+
 
 ## 九、运行期对照（旧构建 / 新构建，同一份 desync 存档）—— 未能完成
 
@@ -226,3 +235,48 @@ for (const Vehicle *v : Vehicle::IterateFrontOnly()) {
   现有日志无法判定（没有浮标拆除命令的记录）。KI-721 的修复对这条路径是**必要**的，
   但它是否就是那三次的分叉点，未证。
 
+
+## 十二、发行版编译与打包（R3R-v1.0.8）
+
+- **构建树**：`build-release\`（RelWithDebInfo，`R3R_PROBES_DEFAULT=0`）。
+  本次为**全量**（335 步）：上一版 `build-release` 停在 2026-11-30 的
+  `f264b614b0`，之后有第 535 轮的 `dceb999381`（挂接预留收尾）与本轮三处改动。
+- **环境**：沙箱内 `vcvars64.bat` 仍被拦（`reg.exe`），按既有口径手动设
+  `INCLUDE` / `LIB` / `PATH` 后直调
+  `ninja -C build-release -j 4 openttd`。
+- **结果**：`[335/335] Linking CXX executable openttd.exe`，`RC=0`；
+  日志（`build\_r3r_release_build.log`）里 `warning C` / `error C` 计数 **0**。
+- **产物**：`build-release\openttd.exe` **2026-12-02 03:28:56**，**23 950 336 B**
+  （上一版 2026-11-30 为 23 941 632 B；v1.0.7 的 30 500 864 B 是探针剥离前的体积）。
+  SHA-256（exe）= `88971c1699d371a9c968e18e604e7a985054b120f4c38a02b4f3c96e1474ce08`。
+- **版本串自证**（`build-release\generated\rev.cpp`）：
+  `_openttd_revision[] = "R3R-v1.0.8"`、`_openttd_release_version[] = "0.73.5"`、
+  `_openttd_revision_tagged = 1`、`_openttd_revision_modified = 0`、
+  `_openttd_revision_hash = "ef918688958dbf7d1de212aa26ac7860b0cd068c"`（= 标签提交）。
+  运行时自证：`openttd.exe -D` 首行 `Starting dedicated server, version R3R-v1.0.8`。
+- **探针已剥离**（exe 字面量计数）：`R3R_debug.log` 0、`CPL-SCAN` 0、`FOLDCHK` 0、
+  `LOCO-MOVE` 0；`R3R state:` 1（第 526 轮的 desync 摘要，属于发行版应有的诊断）。
+- **打包**：`R3R-v1.0.8-win64-2026-12-02.zip`
+
+  | 项 | 值 |
+  | --- | --- |
+  | 大小 | **17 402 633 B** |
+  | SHA-256 | `33ddccb2923a507d788f79bc5a1be3cc95299de7dfb04ae0bed0b77c0f6c9621` |
+  | 条目 | **142**（与 v1.0.7 包**逐条同名、同序**，已用 `namelist()` 全等比对） |
+  | 顶层目录 | `R3R-OpenTTD-0.73.5-win64\` |
+  | 完整性 | `ZipFile.testzip()` = `None` |
+  | 与旧包唯一差异 | `openttd.exe`：30 500 864 B → **23 950 336 B**（时间戳 2026-12-02 03:28:56） |
+
+  打包方式沿用既有口径：**以 v1.0.7 包为基底**逐条复制，只替换 `openttd.exe`，
+  从而保留玩家自己放进包里的 `R3R教程.pptx`、`lang/`、`scripts/` 等与上一版逐字一致。
+  旧包已备份为 `build-release\R3R-v1.0.7-win64-2026-11-27.prev.zip`。
+
+## 十三、提交后状态
+
+- 标签 `R3R-v1.0.8` 固定在 `ef91868895`（= 发行二进制的 `_openttd_revision_hash`），
+  本文件与 KI 条目的数字回填发生在其**之后**，按既有口径**不再移动标签**。
+  因此当前 HEAD 是 `R3R-v1.0.8` 之后的一个 docs 提交：若再编一次（不带新标签），
+  `git describe` 会给出 `R3R-v1.0.8-1-g…`，这是正常现象，不要据此认为版本号错了。
+- 内测树 `build\openttd.exe` 本轮**未重编**（源码在 commit 前已编过，字节同源）；
+  它带的是内测版版本串，与发行包无关。
+- 未做：`git push`（含 tag）、GitHub release 资产替换，等玩家确认。

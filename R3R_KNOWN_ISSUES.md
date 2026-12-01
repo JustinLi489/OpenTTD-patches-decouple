@@ -28149,3 +28149,17 @@ if (moving_front->track == TRACK_BIT_DEPOT) {
   已排除 `min_active_clients=0`、`pause_on_newgame=false`（改写临时配置后仍暂停），
   无头模式也拿不到控制台去 `unpause`（dedicated 的 stdin 是真实控制台句柄，管道无效）。
   ⇒ 运行期确认留给玩家，判据见备忘 §六。
+- **发行版 R3R-v1.0.8（2026-12-02）**：标签 `R3R-v1.0.8` → 提交 `ef91868895`
+  （代码提交 `d6012cdf79` + 补交的 532 轮备忘）。`build-release\` 全量 335 步，
+  `[335/335] Linking`、`RC=0`、`warning C`/`error C` **0**；
+  `build-release\openttd.exe` **2026-12-02 03:28:56 / 23 950 336 B /
+  sha256 88971c1699d371a9c968e18e604e7a985054b120f4c38a02b4f3c96e1474ce08**。
+  `rev.cpp`：`R3R-v1.0.8`、tagged=1、modified=0、hash=`ef91868895…`；运行时 `-D` 首行即
+  `version R3R-v1.0.8`。探针字面量 `R3R_debug.log`/`CPL-SCAN`/`FOLDCHK`/`LOCO-MOVE` 全 0，
+  `R3R state:` 1（desync 摘要保留）。
+  包：`R3R-v1.0.8-win64-2026-12-02.zip` **17 402 633 B /
+  sha256 33ddccb2923a507d788f79bc5a1be3cc95299de7dfb04ae0bed0b77c0f6c9621**，
+  142 条目与 v1.0.7 包逐条同名同序，`testzip()`=None，只换 `openttd.exe`；
+  旧包备份 `build-release\R3R-v1.0.7-win64-2026-11-27.prev.zip`。
+  标签不再移动（数字回填在其后的 docs 提交里完成，故 HEAD 领先标签一个提交，属正常）。
+  未做：`git push`（含 tag）、GitHub release 资产替换。
