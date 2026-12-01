@@ -5328,6 +5328,7 @@ static bool R3RConsumeForceReplan(const Train *consist)
  */
 static void ReverseTrainDirection(Train *consist)
 {
+
 	R3RMarkChainJustReversed(consist);
 	/* R3R (答案本): 整列方向已反转，旧答案是一条单向序列，对新的 origin.trackdir 无意义。 */
 	R3RDropAnswerChain(consist, "reverse");
@@ -11685,6 +11686,39 @@ static void Couple(Train *v, Train *u)
 	_r3r_pair_scan_tick.erase(couple_loco_id.base());
 	_r3r_couple_enter_tick.erase(couple_loco_id.base());
 
+	/* R3R（第 538 轮, KI-719, R-540-A）：**配对成功后清掉 Stuck 标志。**
+	 *
+	 * 现场（玩家 2026-12-01，订单 = 尽头式路点换向 → 前往车站挂接）：
+	 *   「列车成功与车底配对，然后再置为 stuck(即"等待空余轨道")」
+	 * 玩家看到的是"配对成功 → 然后 stuck"，但真正的关系是**反的**：
+	 *   Stuck 在配对**之前**就已经置上了，配对成功后没人清。
+	 *
+	 * 依据（`Train` 的 Stuck 是**粘滞**标志，全文件只有 10 处 `flags.Reset(Stuck)`：
+	 * 预留成功 `:17579`、玩家强制通行 `:21511`、掉头分支、等待者清理、库内，
+	 * **`Couple()` 的成功路径里一处都没有**）：
+	 *   ① 带「换向」属性的路点让列车**在有速度时**掉头（`reverse_distance`），
+	 *      掉头后列车继续滑行；这期间订单已是 `OT_GOTO_COUPLE`、配对尚未成立、
+	 *      预留刚被 `ReverseTrainDirection` 整条清空 ⇒ 必然踩到
+	 *      `ChooseTrainTrack` 的一次失败 ⇒ `MarkTrainAsStuck` ⇒ Stuck 置位；
+	 *   ② 列车带着残余速度继续滑到车底旁边停下。停驶分支即使在 Stuck 状态下
+	 *      **仍会调用 `TrainCoupleHandler()`**（`:21687`），于是**配对成功**；
+	 *   ③ 但没有任何代码清 Stuck ⇒ 界面一直显示"等待空余轨道"，
+	 *      而车其实已经挂上了，这个警告是**假的**。
+	 *
+	 * 无「换向」属性时不出现该症状，正好印证：那种流程是"冲到尽头、速度归零、
+	 * 再切订单、同 tick 换向并配对"，全程没有"车在动却订不出路"的 tick ⇒ 从不置 Stuck。
+	 *
+	 * 修法：配对完成 ⇒ 挂接这个目的**达成了** ⇒ "找不到路去配对"这个失败原因**消失**，
+	 * 对应的警告必须撤销。清理对象取合并后的**链头**（`v`/`u` 此时可能指向链内任意
+	 * 车节；与上面 `R3RUnpairCoupleTargets` 取 `First()` 同口径）。
+	 * 只清标志与等待计数，不动速度、不动预留、不动订单 —— 车该怎么走还怎么走。 */
+	Train *const r3r_merged_head = v->First();
+	if (r3r_merged_head != nullptr && r3r_merged_head->flags.Test(VehicleRailFlag::Stuck)) {
+		r3r_merged_head->flags.Reset(VehicleRailFlag::Stuck);
+		r3r_merged_head->wait_counter = 0;
+		SetWindowWidgetDirty(WindowClass::VehicleView, r3r_merged_head->index, WID_VV_START_STOP);
+	}
+
 	/* R3R (KI-188, 玩家规则 2026-09-24): the consist we just coupled onto is
 	 * consumed and must stop advertising itself as "waiting to be coupled onto" in
 	 * this very step.
@@ -15566,6 +15600,7 @@ static void TryLongReserveChooseTrainTrackFromReservationEnd(Train *v, bool no_r
 	}
 }
 
+
 /**
  * Choose a track and reserve if necessary
  *
@@ -16318,7 +16353,31 @@ const Track r3r_same_tile = FindFirstTrack(tracks);
 		 * 只在**真成功**时采纳，判据用 out 参数 r3r_couple_path_found（见上方说明）：
 		 * 返回的 path_found 在失败时是 FindFirstTrack(tracks)，采纳它等于把
 		 * "第一条可走轨"当成 A* 的选择，会更偏离。 */
-		if (r3r_couple_path_found) best_track = path_found;
+		if (r3r_couple_path_found) {
+			best_track = path_found;
+			/* R3R（第 536 轮, KI-719, R-537-A）：**`res_dest` 必须跟着 A\* 走。**
+			 *
+			 * 这是本问题的结构性根因：`res_dest` 全文件只有三个赋值点 ——
+			 *   :15901 `res_dest = ExtendTrainReservation(...)`   ← 挂接订单唯一来源；
+			 *   :16333 `DoTrainPathfind(..., &res_dest, ...)`      ← 该块 :16324 排除挂接订单；
+			 *   :16548 `res_dest = cur_dest`（预留延伸循环内）      ← 已按 R-536-A 挡掉。
+			 * 而 `ExtendTrainReservation` 对挂接订单是 **dry_run**（KI-711），按**订单车站**
+			 * 方向只探路，返回的是"朝车站探到的那一格"。
+			 *
+			 * ⇒ 挂接分支用 A\* 算出并**铺好了**正确路径（TryReservePath 走的是 A\* 节点链），
+			 *   但 `res_dest` 仍描述着车站方向的落点。两个东西各说各话，于是后面
+			 *   所有基于 `res_dest` 的逻辑（`:16504` 的安全位判定与预留延伸、
+			 *   `check_destination_seen()`、`last_station_visited`/订单推进）
+			 *   全部作用在**错误的目标**上 —— 预留被延伸去"别的铁轨尽头"正是这样来的。
+			 *
+			 * `DoTrainCouplePathfind()` 本来就有一个 out 参数 `r3r_couple_target`
+			 * （yapf_rail.cpp:772 / :981 会写入 target->tile/trackdir/okay），
+			 * 正是为这个准备的，此前没有被采纳。
+			 *
+			 * 只在**真成功**且目标有效时采纳，失败时保持 Extend 的结果不变
+			 * （与 best_track 同一判据，避免把 INVALID_TILE 写进去）。 */
+			if (r3r_couple_target.tile != INVALID_TILE) res_dest = r3r_couple_target;
+		}
 	}
 
 	if (res_dest.tile != INVALID_TILE && !res_dest.okay && (!consist->current_order.IsType(OT_GOTO_COUPLE) || r3r_couple_depot)) {
@@ -16427,8 +16486,32 @@ const Track r3r_same_tile = FindFirstTrack(tracks);
 		return { best_track, result_flags };
 	}
 
-	/* No possible reservation target found, we are probably lost. */
-	if (res_dest.tile == INVALID_TILE) {
+	/* No possible reservation target found, we are probably lost.
+	 *
+	 * R3R（第 535 轮, KI-719, R-535-A）：**非车库型挂接订单不吃这条兜底。**
+	 *
+	 * 现场（玩家 2026-12-01，订单 = 尽头式路点掉头 → 前往车站挂接）：
+	 *   「那条长预留的尽头，插向了最近的铁路尽头，像极了列车普通找不到路时候的情景：
+	 *     找不到路，就尝试去最近的地方换向。」
+	 * 即掉头后铺出的那条预留不朝等待车底，而是朝最近的尽头，只活一两个 tick。
+	 *
+	 * 成因：这一分支本来是"迷路了 ⇒ 随便找个安全位"的兜底，对普通订单是对的。
+	 * 但挂接订单在上面 `if (OT_GOTO_COUPLE && !r3r_couple_depot)` 分支里**已经由挂接寻路
+	 * 接手并给出了 best_track**，流程却继续往下走到这里：只要 `res_dest.tile` 还是
+	 * INVALID_TILE（掉头那一 tick 配对锁尚未建立，ExtendTrainReservation 在
+	 * train_cmd.cpp:14684 的 choice-reserved 处回退，见备忘 §19），就会
+	 * `TryReserveSafeTrack()` 铺出一条**通往最近安全格/铁路尽头**的预留，
+	 * 并**覆盖掉挂接分支刚算出的 best_track**。
+	 *
+	 * 于是：机车被指去一个与车底无关的方向，下一 tick 挂接流程重算、这条假预留被清掉，
+	 * 玩家看到的就是"预留走错方向 + 立刻消失、只剩脚下"。两种 Reverse 设置都中招
+	 * （无换向时 res_dest 同样是 INVALID_TILE），也解释了此前改寻路起点/会合点为何无效 ——
+	 * 损坏发生在这条分支**之后**，把它整个结果覆盖了。
+	 *
+	 * 口径与 :16324 对齐：车库型挂接（GetCoupleIsDepot）本来就走普通到库逻辑，照旧。
+	 * 排除之后，挂接订单会落到函数末尾返回挂接分支给出的 best_track（或按 KI-316 停住），
+	 * 不再产生朝尽头的假预留。普通订单逐字不变。 */
+	if (res_dest.tile == INVALID_TILE && (!consist->current_order.IsType(OT_GOTO_COUPLE) || r3r_couple_depot)) {
 		/* Try to find any safe destination. */
 		PBSTileInfo path_end = FollowTrainReservation(consist, nullptr, FollowTrainReservationFlag::OkayUnused);
 		if (TryReserveSafeTrack(consist, path_end.tile, path_end.trackdir, false)) {
@@ -16486,8 +16569,37 @@ const Track r3r_same_tile = FindFirstTrack(tracks);
 			reachable &= ~TrackCrossesTracks(TrackdirToTrack(res_dest.trackdir));
 		}
 
-		/* Get next order with destination. */
-		if (orders.SwitchToNextOrder(true)) {
+		/* Get next order with destination.
+		 *
+		 * R3R（第 536 轮, KI-719, R-536-A）：**非车库型挂接订单不许在这里推进订单。**
+		 *
+		 * 这个循环的用途是"把预留延伸到安全等待位"，对普通订单是对的：订单 A 的路走完，
+		 * 就接着按订单 B 铺，这样预留跨过订单边界、列车进站出站都不用急刹。
+		 * `SwitchToNextOrder(true)` 的 `skip_first` 会**跳过当前订单**，取下一条件并根据
+		 * 它的目的地更新 `dest_tile`（train_cmd.cpp:15007、:15023-15033）。
+		 *
+		 * 但挂接订单不一样：
+		 *  ① 挂接的**真正目标（等待车底）根本不在订单系统里**，订单只记"去哪个车站挂"，
+		 *    具体挂哪列车靠配对锁去算；
+		 *  ② 挂接**成功之后编组就变了**，下一条订单是"挂上之后"才执行的事，
+		 *    现在照着它铺路毫无意义。
+		 *
+		 * 现场（玩家 2026-12-01，订单 = 尽头式路点换向 → 前往车站挂接）：
+		 *   换完 movingfront 后铺出一条十几格的长预留，方向大致朝车底所在的后方，
+		 *   却在岔道处分错股道、走到**另一个铁轨尽头**；速度归零那一刻它被清掉、
+		 *   只剩脚下。玩家原话：「延伸到轨道物理尽头」「车底站台和那个尽头不是一条路」。
+		 *
+		 * 成因：掉头后当前订单已是 `OT_GOTO_COUPLE`，`skip_first` 跳过它，
+		 * 拿到的正是**挂接的下一条订单**；`UpdateOrderDest()` 把 `dest_tile` 换成那条
+		 * 订单的目的地，随后 `DoTrainPathfind()` 朝那里算路并被 `res_dest = cur_dest`
+		 * 采纳 ⇒ 预留被"下一条订单"劫持。
+		 *
+		 * 修法：挂接订单在这个循环里**只判安全位，不换目的地**。
+		 * `res_dest` 保持挂接寻路给出的落点（会合点/站台附近）。
+		 * 作用域与 :16324、:16455 同口径：仅 `OT_GOTO_COUPLE && !GetCoupleIsDepot()`，
+		 * 普通订单与车库型挂接逐字不变。 */
+		const bool r3r_couple_keep_dest = consist->current_order.IsType(OT_GOTO_COUPLE) && !r3r_couple_depot;
+		if (!r3r_couple_keep_dest && orders.SwitchToNextOrder(true)) {
 			PBSTileInfo cur_dest;
 			bool path_found;
 			DoTrainPathfind(consist, next_tile, exitdir, reachable, path_found, true, &cur_dest, nullptr);
@@ -16506,6 +16618,23 @@ const Track r3r_same_tile = FindFirstTrack(tracks);
 				break;
 			}
 		}
+		/* R3R（第 536 轮, KI-719, R-536-A）：挂接订单在这里**直接结束循环**。
+		 *
+		 * 上面已禁止它推进订单，若继续往下就会落到 `TryReserveSafeTrack()`
+		 * （= "找不到安全位就随便找个最近的安全格"），而那正是玩家看到的
+		 * 「预留延伸到最近铁轨尽头」的另一条来路 —— 只堵一处等于没堵。
+		 *
+		 * 挂接订单要的就停在 `res_dest`（会合点/站台附近）：
+		 *   - 修法 C 已经保证预留边界 = min(安全位, 会合点)，中段与原生 PBS 同构；
+		 *   - 会合点按定义可能就是站台格、不是"安全等待位"，继续延伸只会把它推离目标，
+		 *     而且会跨过等待车底自己的整格预留，把路铺到别的支线上去。
+		 * `r3r_unsafe_tail` 照常置位（它只是诊断标记，表示"末端不是安全位"）。
+		 * 普通订单与车库型挂接逐字不变。 */
+		if (r3r_couple_keep_dest) {
+			r3r_unsafe_tail = true;
+			break;
+		}
+
 		/* R3R (第 354 轮 V-2, 只读): the loop gave up without finding a safe
 		 * waiting position, so the "try any position" fallback below books a
 		 * reservation whose end is NOT safe -- on a junction that means the train

@@ -408,11 +408,31 @@ public:
 		snap_car_only = R3RIsCarOnlyFormation(t);
 		/* R3R（第 503 轮, S5, KI-676）：会合点 = 近端（离机车那一端）预留边界格再往外一格。
 		 * 近端由曼哈顿距离判定，与回溯阶段的口径一致；两端同格或近端不在站台时
-		 * R3RComputeMeetTile() 返回 INVALID_TILE，终点退回「同排」口径。 */
+		 * R3RComputeMeetTile() 返回 INVALID_TILE，终点退回「同排」口径。
+		 *
+		 * R3R（第 534 轮, KI-719, R-534-A1）：距离基准必须是**行进前端**，不是链头 v。
+		 *
+		 * 现场（玩家 2026-12-01，订单 = 尽头式路点掉头 → 前往车站挂接）：
+		 *   「机车调头之后，不铺设连续的预留，而是边走边铺预留，并且最后走上了错误的道岔」。
+		 *
+		 * 根因：`v` 是持 FrontEngine 的链头（原机车）。`train_flip_reverse_allowed = none`
+		 * 时 ReverseTrainDirection() 只翻 DrivingBackwards、不重排链（train_cmd.cpp:5425），
+		 * 也不动 FrontEngine ⇒ 掉头后 v->tile 是列车的**尾部**，而列车正朝反方向走。
+		 * 拿 v->tile 当基准判"车底哪一端离我近"就会选反 ⇒ 会合点算在车底的**另一侧**。
+		 *
+		 * 会合点同时是三样东西的锚：①PfDetectDestination 的唯一接受格、
+		 * ②A* 的启发锚（SetDestination 里 dest_tile 被钉到它）、
+		 * ③修法 C 的预留截断点。它指错方向，A* 就朝错的一侧铺、且每 tick 只能铺很近的一段
+		 * ⇒ 正是"边走边铺 + 最后走错道岔"。
+		 *
+		 * 与 R-533-A 同一口径（那次改的是 A* 起点，这次是目的地基准），两者必须一致，
+		 * 否则起点与终点会指向相反的两端。未掉头时 GetMovingFront() == v ⇒ 逐字等价。 */
 		{
+			const Train *const r3r_mf = v->GetMovingFront();
+			const TileIndex r3r_from = (r3r_mf != nullptr) ? r3r_mf->tile : v->tile;
 			const TileIndex cons_head = t->tile;
 			const TileIndex cons_tail = t->Last()->tile;
-			const bool head_is_near = DistanceManhattan(v->tile, cons_head) <= DistanceManhattan(v->tile, cons_tail);
+			const bool head_is_near = DistanceManhattan(r3r_from, cons_head) <= DistanceManhattan(r3r_from, cons_tail);
 			snap_meet_tile = R3RComputeMeetTile(head_is_near ? cons_head : cons_tail,
 					head_is_near ? cons_tail : cons_head);
 		}

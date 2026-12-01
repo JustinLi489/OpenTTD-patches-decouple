@@ -1961,8 +1961,34 @@ public:
 			 * Depot-type coupling (GetCoupleIsDepot()) must NOT take this shortcut:
 			 * it drives to a depot exactly like OT_GOTO_DEPOT, and pinning the origin
 			 * to the vehicle's own tile (which is the depot tile when parked inside)
-			 * makes the safe-position back-walk fail, so no reservation is ever made. */
-			origin = PBSTileInfo(v->tile, v->GetVehicleTrackdir(), false);
+			 * makes the safe-position back-walk fail, so no reservation is ever made.
+			 *
+			 * R3R（第 533 轮, KI-719, R-533-A）：起点必须是**行进前端**，不是链头机车。
+			 *
+			 * 现场（玩家 2026-12-01）：「前往路点（尽头式，列车在此转换 movingfront）
+			 * → 前往车站挂接」这个订单结构下，列车执行完路点命令之后**调头时总会**
+			 * 出现预留紊乱。
+			 *
+			 * 根因：`v` 是链头（机车），而"行进前端"按 vehicle_base.h:543 是
+			 *   GetMovingFront() = IsDrivingBackwards() ? Last() : First()
+			 * 单端牵引的编组在尽头路点掉头后 DrivingBackwards 为真 ⇒ 行进前端变成
+			 * Last()（原来的尾车），而 `v->tile` 仍在机车所在格 —— 此刻那是**车尾**。
+			 * 于是 A* 从车尾出发、沿整个车身往车头方向算路，而调用方
+			 * ChooseTrainTrack(consist, tile, enterdir, tracks) 问的是"行进前端下一格
+			 * 该走哪条轨" ⇒ 两个坐标系错位 ⇒ 预留围着车身乱铺 = 玩家看到的预留紊乱。
+			 *
+			 * 为什么平时看不出来：不掉头时 mf == First() == v，两种写法逐字等价；
+			 * 掉头是唯一会分叉的时机，所以症状表现为"调头时总是出现"。
+			 *
+			 * 原生对照：pbs.cpp:1435-1438 的 FollowTrainReservation() 起点用的正是
+			 * GetMovingFront() 的 tile/trackdir。本条改成同一口径，等于把当初为
+			 * "别顺着车底的站台预留走到站台远端"而加的偏移，修正成不影响方向语义的形式。
+			 *
+			 * 保留 v->tile 作为 mf 为空时的兜底（正常链不会为空，与 pbs.cpp 同构）。 */
+			const Train *const r3r_moving_front = v->GetMovingFront();
+			origin = (r3r_moving_front != nullptr)
+					? PBSTileInfo(r3r_moving_front->tile, r3r_moving_front->GetVehicleTrackdir(), false)
+					: PBSTileInfo(v->tile, v->GetVehicleTrackdir(), false);
 		} else {
 			origin = FollowTrainReservation(v, nullptr, FollowTrainReservationFlag::OkayUnused);
 		}

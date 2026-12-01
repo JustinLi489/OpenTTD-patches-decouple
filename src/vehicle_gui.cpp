@@ -3390,6 +3390,7 @@ struct VehicleDetailsWindow : Window {
 	bool vehicle_speed_restriction_line_shown = false;
 	bool vehicle_speed_adaptation_line_shown = false;
 	bool vehicle_couple_group_line_shown = false; ///< R3R: the "couple group" line is shown.
+	bool vehicle_couple_partner_line_shown = false; ///< R3R: the "paired with" line is shown.
 	bool vehicle_schedule_owner_line_shown = false; ///< R3R: the "schedule owner" line is shown.
 
 	enum DropDownAction {
@@ -3520,6 +3521,35 @@ struct VehicleDetailsWindow : Window {
 	}
 
 	/**
+	 * R3R (第 537 轮, 玩家 2026-12-01 需求): "正与 <链名字> 配对" —— 配对锁的可见化。
+	 *
+	 * 起因：排查 KI-719（路点换向后挂接预留紊乱）时，玩家原话「我压根无法得知列车的
+	 * 配对情况」，而配对锁是否成立正是那条链路上最关键的一个前置（R3RHasCouplePair()
+	 * 参与 ChooseTrainTrack 的多处决策）。玩家同时指出这对普通玩家也有价值：
+	 * 一眼能看出这列车底已经被谁锁定，或这台机车已经锁定了谁。
+	 *
+	 * 注意语义：本行反映的是**配对锁**（双向互指），不是"物理上已经挂上了"。
+	 * 锁建立 → 显示；Couple() 成功合链时锁被清除 → 消失。排查时这两者的区分很关键。
+	 *
+	 * 只在**双向配对真正成立**时显示（R3RGetCouplePairPartner() 返回非空）：
+	 * 单向的残留锁（只有 target 没有 requester，或反过来）不算配对，显示了反而误导。
+	 * 该函数内部已做双向校验，见 couple_group.cpp:501。
+	 */
+	bool ShouldShowCouplePartnerLine(const Vehicle *v) const
+	{
+		if (v->type != VehicleType::Train) return false;
+		return R3RGetCouplePairPartner(Train::From(v)) != nullptr;
+	}
+
+	/** R3R: name of the paired chain, for the "paired with" line above. */
+	std::string GetPartnerDisplayName(const Vehicle *v) const
+	{
+		const Train *partner = (v->type == VehicleType::Train) ? R3RGetCouplePairPartner(Train::From(v)) : nullptr;
+		if (partner == nullptr) return "";
+		return GetString(STR_VEHICLE_NAME, partner->index.base());
+	}
+
+	/**
 	 * R3R: "segment k of N" only carries information when the chain really has
 	 * more than one segment; for a single segment it would always read "1 of 1".
 	 */
@@ -3567,6 +3597,7 @@ struct VehicleDetailsWindow : Window {
 				this->vehicle_speed_restriction_line_shown = ShouldShowSpeedRestrictionLine(v);
 				this->vehicle_speed_adaptation_line_shown = ShouldShowSpeedAdaptationLine(v);
 				this->vehicle_couple_group_line_shown = ShouldShowCoupleGroupLine(v);
+				this->vehicle_couple_partner_line_shown = ShouldShowCouplePartnerLine(v);
 				this->vehicle_schedule_owner_line_shown = ShouldShowScheduleOwnerLine(v);
 				int lines = 4;
 				if (this->vehicle_group_line_shown) lines++;
@@ -3575,6 +3606,7 @@ struct VehicleDetailsWindow : Window {
 				if (this->vehicle_speed_restriction_line_shown) lines++;
 				if (this->vehicle_speed_adaptation_line_shown) lines++;
 				if (this->vehicle_couple_group_line_shown) lines++;
+				if (this->vehicle_couple_partner_line_shown) lines++;
 				if (this->vehicle_schedule_owner_line_shown) lines++;
 				size.height = lines * GetCharacterHeight(FontSize::Normal) + padding.height;
 
@@ -3613,6 +3645,10 @@ struct VehicleDetailsWindow : Window {
 				if (this->vehicle_couple_group_line_shown) {
 					/* R3R: the width is taken from the actual name, like the vehicle group line above. */
 					process(STR_VEHICLE_INFO_COUPLE_GROUP, GetCoupleGroupDisplayName(v));
+				}
+				if (this->vehicle_couple_partner_line_shown) {
+					/* R3R（第 537 轮）：宽度取实际链名，与上面的分组行同法。 */
+					process(STR_VEHICLE_INFO_COUPLE_PARTNER, GetPartnerDisplayName(v));
 				}
 				if (this->vehicle_schedule_owner_line_shown) {
 					process(STR_VEHICLE_INFO_SCHEDULE_OWNER, max_value_i16, max_value_i16);
@@ -3858,6 +3894,12 @@ struct VehicleDetailsWindow : Window {
 					tr.top += GetCharacterHeight(FontSize::Normal);
 				}
 
+				bool should_show_couple_partner = this->ShouldShowCouplePartnerLine(v);
+				if (should_show_couple_partner) {
+					DrawString(tr, GetString(STR_VEHICLE_INFO_COUPLE_PARTNER, GetPartnerDisplayName(v)));
+					tr.top += GetCharacterHeight(FontSize::Normal);
+				}
+
 				bool should_show_schedule_owner = this->ShouldShowScheduleOwnerLine(v);
 				if (should_show_schedule_owner) {
 					const Train *owner = nullptr;
@@ -3915,6 +3957,7 @@ struct VehicleDetailsWindow : Window {
 						this->vehicle_speed_restriction_line_shown != should_show_speed_restriction ||
 						this->vehicle_speed_adaptation_line_shown != should_show_speed_adaptation ||
 						this->vehicle_couple_group_line_shown != should_show_couple_group ||
+						this->vehicle_couple_partner_line_shown != should_show_couple_partner ||
 						this->vehicle_schedule_owner_line_shown != should_show_schedule_owner) {
 					const_cast<VehicleDetailsWindow *>(this)->ReInit();
 				}

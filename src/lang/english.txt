@@ -6382,3 +6382,4 @@ STR_COUPLE_GROUP_CROSS_COMPANY_TOOLTIP                          :{BLACK}With thi
 STR_COUPLE_GROUP_SHARED                                         :{BLACK}Allow other companies to join
 STR_COUPLE_GROUP_SHARED_TOOLTIP                                 :{BLACK}With this enabled every other company may assign its own segments to this couple group, and the group is listed for them. Turning it off takes the segments of other companies back out of the group; it never changes who owns a vehicle and never separates a chain which is already coupled. To actually couple across companies, 'Allow cross-company coupling' must be enabled as well.
 STR_COUPLE_GROUP_LIST_SHARED                                    : (shared)
+STR_VEHICLE_INFO_COUPLE_PARTNER                                 :{BLACK}Paired with: {LTBLUE}{RAW_STRING}

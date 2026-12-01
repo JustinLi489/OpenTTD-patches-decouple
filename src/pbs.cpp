@@ -2731,7 +2731,40 @@ bool IsWaitingPositionFree(const Train *v, TileIndex tile, Trackdir trackdir, bo
 	ft.new_td_bits &= DiagdirReachesTrackdirs(ft.exitdir);
 	if (Rail90DegTurnDisallowedTilesFromTrackdir(ft.old_tile, ft.new_tile, ft.old_td, forbid_90deg)) ft.new_td_bits &= ~TrackdirCrossesTrackdirs(trackdir);
 
-	if (HasReservedTracks(ft.new_tile, TrackdirBitsToTrackBits(ft.new_td_bits))) return false;
+	/* R3R（第 544 轮, KI-719, R-543-A）：**下一格若是本车的挂接伙伴，不算挡路。**
+	 *
+	 * 这一段的原意是"停在这里不能堵住后方"：下一格若已被预留，说明有人要经过它，
+	 * 我们停在这里就会挡住。对普通订单这个判断是对的。
+	 *
+	 * 但挂接场景下它是自相矛盾的：
+	 *   挂接的终点（会合点）**按定义就紧贴车底**，而等待车底必然给自己压着的站台
+	 *   下**整格预留**（不订着就会被别人抢）。于是"会合点的下一格"永远是车底的整格预订
+	 *   ⇒ 这段检查必然为真 ⇒ `IsWaitingPositionFree()` 恒返回 false
+	 *   ⇒ `TryReservePath()` 在入口就 `return false`，一格都订不上。
+	 *
+	 * 现场（玩家 2026-12-01，三组对照实验）：
+	 *   失败组：会合点 2279,1884，下一格 2280,1884 = 车底压着的站台末端
+	 *           ⇒ own_empty=1（一格没订）、spd 只有 5、永久"等待空余轨道"；
+	 *   对照组：会合点 1457,1874，下一格 1458,1874 = PBS 信号灯（未占）
+	 *           ⇒ own_empty=0、正常加速到 160；
+	 *   改造组：在失败组里加一个信号灯后，会合点被截断到 2274,1888（灯前安全位）
+	 *           ⇒ 立刻变成 own_empty=0 成功；走过该位后又指向车底 ⇒ 再度失败。
+	 *   **同一序列里 tgt 是"信号灯"就成功、是"车底"就失败**，因果确定。
+	 *
+	 * 判据复用与上面第一段检查（`:2682`，第 503 轮引入）完全相同的
+	 * `R3RReservationHeldByCouplePartner()`：它要求
+	 *   ① 预留记录的本车就是当前寻路的车（r3r_resv_actor）
+	 *   ② 该车订单是 OT_GOTO_COUPLE
+	 *   ③ 双向配对锁成立（R3RGetCouplePairPartner 非空）
+	 *   ④ **该格的预留确实全部归属那个伙伴**（按轨道/站台/道口/隧道逐类校验，
+	 *      隧道内部格故意保持冲突）
+	 * 因此普通订单、非配对车辆、被别人占用的格**一律不受影响**；
+	 * 只有"下一格正是我要挂上去的那列车底"这一种情形被放行。
+	 *
+	 * 安全性：`TryReservePath()` 的节点迭代从 `res_dest_node` 向起点回溯，
+	 * 普通轨上节点是单格 ⇒ **只订到会合点为止，不会去订车底那一格**。 */
+	if (HasReservedTracks(ft.new_tile, TrackdirBitsToTrackBits(ft.new_td_bits)) &&
+			!R3RReservationHeldByCouplePartner(ft.new_tile)) return false;
 
 	if (ft.new_td_bits != TRACKDIR_BIT_NONE && KillFirstBit(ft.new_td_bits) == TRACKDIR_BIT_NONE) {
 		Trackdir td = FindFirstTrackdir(ft.new_td_bits);

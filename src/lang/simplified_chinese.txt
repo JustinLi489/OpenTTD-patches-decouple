@@ -6363,3 +6363,4 @@ STR_COUPLE_GROUP_CROSS_COMPANY_TOOLTIP                          :{BLACK}勾选�
 STR_COUPLE_GROUP_SHARED                                         :{BLACK}允许他公司加入
 STR_COUPLE_GROUP_SHARED_TOOLTIP                                 :{BLACK}勾选后，其他公司可以把自己的段指派到本挂接分组，并且能在列表里看到本组。取消勾选会把其他公司的段从本组移出；不改变任何车辆的所有权，已经挂好的列车也不会被解开。要真正挂上，还需要同时勾选“允许跨公司挂接”
 STR_COUPLE_GROUP_LIST_SHARED                                    :（已共享）
+STR_VEHICLE_INFO_COUPLE_PARTNER                                 :{BLACK}正与 {LTBLUE}{RAW_STRING}{BLACK} 配对

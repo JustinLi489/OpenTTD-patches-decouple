@@ -27922,3 +27922,174 @@ if (moving_front->track == TRACK_BIT_DEPOT) {
 **收敛优先级**：① A-6 采纳门补预留一致性（低风险、消除最后一条口子）；② A-1 起点改回预留末端（中风险，需解决"路径伸出站台远端"）；③ A-4 换回原生语义（高风险，会重犯 KI-359）。
 - **另**：同场 `resvEnd == front`（零预留）仍出现 3 次（`:132/:136/:144`），KI-713 未终结，见 REG-531-11-B。
 - **文档**：`R3R_couple_wander_plan_round530_memo.md` §29（§29.7 为订正）。
+
+---
+
+## 第 532 轮（2026-12-01）：KI-717 「前往车站 + 下一条解挂」= 到站停稳即解挂，不等装卸
+
+### KI-717｜解挂闸门只看「停稳 + real 索引在 DECOUPLE」，不校验装卸是否真的完成（待玩家确认现象细节）
+
+- **玩家报告（原话）**：「假设列车 A 正执行『前往车站 1』，但下一条命令是解挂，那么列车 A 到站之后只要停稳，就会立刻解挂，而不是完成装卸再执行解挂。」
+- **代码事实（已核）**：
+  - 解挂闸门 = `src\train_cmd.cpp:21037` 的 lambda `r3r_try_decouple_arrival()`，在 `TrainLocoHandler` 内 `consist->HandleLoading(mode)`（`:21227`）之后调用（`:21236`）。
+  - 闸门判据三条：`cur_speed == 0`（`:21038`）、`GetOrder(cur_real_order_index)` 是 `OT_DECOUPLE`（`:21052/:21065`）、位置合法（库内或链中有一节在站台 tile，`:21066-21069`）。
+  - 装卸期间的唯一保护是 `:21230` `if (consist->current_order.IsType(OT_LOADING)) return true;` —— **只认 `OT_LOADING`**，不认 `OT_LOADING_ADVANCE`（超长列车分段装载）、`OT_WAITING`。
+  - 索引推进点：`Vehicle::HandleLoading()`（`src\vehicle.cpp:3932`）在 `LoadingFinished` 且等待时间满足时 `LeaveStation()`（`:3952`）+ `IncrementImplicitOrderIndex()`（`:3969`），后者在 `cur_implicit == cur_real` 时同步推进 real（`vehicle_base.h:1158-1161`）⇒ 同一 tick 内 real 索引就压在 DECOUPLE 上。
+  - `OT_DECOUPLE` 在 `ProcessOrders()`（`src\order_cmd.cpp:5807`）里直接 `return false`，不解挂、不推进 ⇒ **解挂只有闸门这一个出口**（原生路径不会自己解）。
+  - `TrainEnterStation()`（`src\train_cmd.cpp:17643`）在 `BeginLoading()`（`:17761`）之前复位 `LoadingFinished`（经 `PrepareUnload`，`economy.cpp:1641`），因此「到站首 tick 就 finished」在原生路径上不成立。
+- **候选根因（全部待验证，未改码）**：
+  - **G-A（索引提前）**：列车停稳时 `current_order` 尚未是 `OT_LOADING`（例如超长列车分段装载 `OT_LOADING_ADVANCE`、或到站判定尚未触发），而 `cur_real` 已被推到 DECOUPLE ⇒ `:21230` 不拦，闸门立即开火。
+  - **G-B（装卸瞬间完成）**：站台无匹配货 / 订单设了「不装载不卸载」/ 检修所 tile（`economy.cpp:2075-2080` 直接置 `LoadingFinished`）⇒ 装卸 1 tick 完成，玩家观感就是「停稳即解挂」。这属原版行为，不是 R3R 引入，但闸门无法区分。
+  - **G-C（属性路径）**：订单勾了 KI-648「到达车站后停止」`HasR3RStopAtStation()`，`TrainEnterStation` 在 `:17744-17758` 直接清速 + `IncrementRealOrderIndex()` 推进索引（不装卸），下一 tick 闸门必然开火。
+- **待玩家确认的三点**（决定修法）：①解挂那一刻装卸是否已开始/是否看到货量变化；②该「前往车站 1」订单是否勾了满载等待 / 到达车站后停止 / 等待调度；③车长是否超过站台长度。
+- **拟定修法（确认后落地）**：闸门增加「上一条到站订单的装卸流程确实结束」的前置条件（要求 `current_order` 为 `OT_LEAVESTATION` / `OT_DECOUPLE`，或同时满足 `LoadingFinished` 且不在任何 loading/waiting 态）；`OT_LOADING_ADVANCE` 必须与 `OT_LOADING` 同样拦住。若确认是 G-B/G-C（配置行为），则改为在 UI/文档说明，不动闸门。
+- **状态**：**第 532 轮＝已复测（玩家现场日志已判读），探针已按玩家要求撤回，源码回到 HEAD `f264b614b0`，干净二进制 `build\openttd.exe` 2026-12-01 01:22 / 53 267 456 B。待玩家回答 Q-1/Q-2 后落地修法。** 备忘：`R3R_decouple_before_loading_round532_memo.md`。
+- **复测读数（`DEC-STN`/`DEC-GATE`，veh=17，tile 2294,1884）**：
+  - `tick=232`（`BeginLoading()` 之前）：`curType=1`(GOTO_STATION)、`real=10`(GOTO_STATION)、`nextType=15`(DECOUPLE)、`spd=5`、`cot=373`。
+  - `tick=233`：`curType=4`(OT_LEAVESTATION)、`real=11`(DECOUPLE)、`spd=0`、`lf=1`、`cot=0`。
+- **判读（撤回原假设）**：**闸门并不是"只认停稳"** —— `real` 从 10 跳到 11 只能由 `HandleLoading()→LeaveStation()→IncrementImplicitOrderIndex()`（`vehicle.cpp:3952/3969`）推动，DEC-GATE 那刻 `curType=OT_LEAVESTATION` + `lf=1` 就是"装卸已收尾"。⇒ 索引到不了解挂，除非装卸流程已走完。**真正的异常是"装卸 1 tick 零动作完成"**（232→233 差 1 tick，什么都没运）。
+- **三条可产生"零动作完成"的静态路径**（按可疑度）：**P-1** `economy.cpp:2075-2080` 检修所 tile **无条件**跳过装卸（`R3RIsWorkshopTile()` = 该 tile 所属场/整站被标记为检修所；不校验订单是否真来检修）→ `LoadingFinished=1`、`ticks=1`、直接 return；**P-2** `economy.cpp:2146-2151` "站内掉头"兜底（station_tile 非本站 tile）同样置位；**P-3** `economy.cpp:~2478-2519` 站台无可装可卸（原生空站台不逗留）。
+- **待玩家确认**：Q-1 该站是否划了检修所、停车位是否落在检修所 tile；Q-2 当时站台是否**有**这车能装的货。Q-1=是 ⇒ P-1 成立，修法=检修所豁免收紧为"订单目的场就是该检修所"（判据已在 `TrainEnterStation():17717-17726`）；Q-1=否且 Q-2=有货 ⇒ 转 P-2/跟随表；Q-1=否且 Q-2=无货 ⇒ P-3 原生，闸门不动，另定义"完成"口径。
+- **结案（2026-12-01，玩家自行复核，原话）**：「啊，似乎可以结案了，这是我傻瓜的观察，不是游戏本身的问题：当事车站是第一次来车，压根没产生客货流。列车第一次到站理所当然不装卸。」⇒ **KI-717 = 非缺陷，关闭**。当事车站（2294,1884，站 id=5）首次通车、站台无货，列车也空载（`cargo=0 cap=0`）⇒ **P-3**：无可装可卸 ⇒ `LoadUnloadVehicle` 直接 `finished_loading=true` ⇒ `LoadingFinished` ⇒ 下一 tick `LeaveStation()` ⇒ 索引落到 `OT_DECOUPLE` ⇒ 闸门开火，全程 1 tick，看起来像"停稳即解挂"。
+- **留给后续轮次的定论（勿再怀疑）**：①解挂闸门确实在装卸之后，`real` 只由 `HandleLoading()→LeaveStation()→IncrementImplicitOrderIndex()` 推进（`train_cmd.cpp:21037-21052`），不存在"不等装卸"的旁路（唯一例外是 KI-648「到达车站后停止」属性，其设计本身就是停稳即停、不装卸）；②"没装卸就解挂"≠跳过装卸 —— `OT_LOADING` 存在过（`cot` 由 373 归 0 即 `MakeLoading` 复位），只是无货可运，判定 1 tick 即 complete；有货时会进 `anything_loaded || anything_unloaded` 分支给 `new_load_unload_ticks`（列车 10 tick/片）；③要"解挂前必须等货/等时刻"用订单属性（满载等待 / 时刻表等待 / 条件订单），不必改闸门。
+- **REG-532-10-A（新登记，未复现未修）**：`economy.cpp:2075-2080` 的检修所豁免**无条件** —— 列车装载车所在 tile 属检修所场即判 `LoadingFinished` 并 1 tick 离站，不校验订单目的场是否真是该检修所；而 `TrainEnterStation():17717-17726` 判"是否进厂检修"用的是三合一严格判据。两处口径不一致 ⇒ 检修所 tile 上的**普通到站订单**会被顺带吞掉装卸。后续若有玩家报告"停在检修所线上却不装货"，先查这里；收紧只需改 `economy.cpp` 这处判据，不碰解挂闸门。
+- **收尾**：`src\train_cmd.cpp`、`src\economy.cpp` 已 `git checkout` 还原至 HEAD `f264b614b0`（探针 0 残留）；`build\openttd.exe` 2026-12-01 01:22 / 53 267 456 B（exe 内 `DEC-GATE`/`R3R_decouple_trace` 命中 0）；临时产物 `build\R3R_decouple_trace.log`、`build\_probe_check.txt` 已删。
+
+## 第 533 轮（2026-12-01）：KI-719 挂接寻路疑似缺 lookahead —— 尽头式路点掉头后预留紊乱
+
+- **玩家原话**：「我发现了问题，且和预留有关：挂接寻路可能存在缺失lookahead的问题，因为我注意到在”前往路点（尽头式，列车在此转换movingfront）-前往车站挂接“的这么一个命令结构下，列车执行完前往路点命令之后，调头时总是会出现预留紊乱」
+- **订单结构**：`GOTO_WAYPOINT`（尽头式，列车在此处换 `movingfront`）→ `GOTO_COUPLE`（去车站挂接）；症状在**执行完路点命令的调头瞬间**稳定出现。
+- **玩家猜测根因**：挂接寻路缺 lookahead。**状态：待验证。**
+- **机械化解释（假设）**：`lookahead` 只在 `TBM_REALISTIC` 下创建/填充，而 `FollowTrainReservation()` 默认会读它（`pbs.cpp:1423`）当作「预留末端」。调头时预留被整条释放、`movingfront` 换端，若 lookahead 没有同步失效/重建，后续寻路起点就落在**旧方向**的坐标上 ⇒ 预留紊乱。树里已有同型注释（`!res_dest.okay` 挂接分支自陈「returns before the lookahead is rebuilt … keeps braking against a stale lookahead」）⇒ 玩家报的可能是同一缺口的另一个出口。
+- **最高优先级怀疑路径**：KI-718 把 `no_lookahead` 收紧为 `TBM_REALISTIC && lookahead == nullptr`。若玩家开着真实制动，**调头后 lookahead 为空是常态** ⇒ 该豁免逐 tick 为真 ⇒ 每 tick 绕去 A\* ⇒ 正是「预留紊乱」。先确认 `U-533-1`（玩家制动模型）。
+- **待验证**：U-533-1 制动模型；U-533-2 调头时 `lookahead.reset()` 是否存在；U-533-3 挂接分支三个出口谁重建 lookahead；U-533-4 调头后 A\* 起点 `v->tile` 与 `movingfront` 是否同一端；U-533-5 尽头式路点的「到达→掉头」是否走既有反向提交点。
+- **取证障碍**：`build\R3R_debug.log` 不存在，源码探针已在 `f264b614b0` 物理删除 ⇒ 需玩家拍板是否临时恢复探针版（`git checkout r3r-pre-probe-strip-2026-11-30 -- src/`）。
+- **备忘**：`R3R_couple_lookahead_reversal_round533_memo.md`（含 C-533-A 待拍板）。
+- **【已定位，2026-12-01】根因 = 挂接 A\* 的起点在掉头后指向车尾，不是 lookahead 缺失**：
+  - `openttd.cfg:244 train_braking_model = 1` + `vehicle_type.h:105-108` ⇒ 玩家**开着真实制动**，lookahead 生效（U-533-1 已答）。
+  - 「调头后 lookahead 残留」**证伪**：`train_cmd.cpp:5394-5398` 调头走 `FreeTrainTrackReservation(consist)`（origin 默认 `INVALID_TILE`），而 `:14335` 明确 `if (origin == INVALID_TILE) consist->lookahead.reset();` ⇒ lookahead 必被清。
+  - **真根因**：`yapf_rail.cpp:1956-1968` 挂接特判 `origin = PBSTileInfo(v->tile, v->GetVehicleTrackdir(), false)`；`v` 是链头机车。而「行进前端」= `vehicle_base.h:543 GetMovingFront() = IsDrivingBackwards() ? Last() : First()`。**掉头后 `DrivingBackwards` 为真 ⇒ 行进前端变成 `Last()`，而 `v->tile` 仍是机车（此时在车尾）** ⇒ A\* 从车尾沿车身往车头方向算路，与调用方「行进前端下一格」的坐标系错位 ⇒ 预留围车身乱铺 = 玩家看到的「预留紊乱」。未掉头时两者恒等，所以平时不显 ⇒ 与「执行完路点命令后调头时**总是**出现」完全吻合。
+  - **原生对照**：`pbs.cpp:1435-1438` 的 `FollowTrainReservation` 起点用的正是 `v->GetMovingFront()` 的 tile/trackdir ⇒ 挂接特判把「行进前端」语义换掉了。
+  - **同一假设第二处**：`yapf_destrail.hpp` 的 `R3RTakeStaticTargetSnapshot()` 用 `DistanceManhattan(v->tile, ...)` 选近端；掉头后同样基于车尾 ⇒ 会合点会算在车底另一侧，修起点时必须同步核对。
+  - **放大器（非根因）**：调头 tick `lookahead` 被清 + `cur_speed == 0` ⇒ `no_lookahead`（KI-718 后 = `TBM_REALISTIC && lookahead == nullptr`）与 `stuck_retry` 同时为真 ⇒ 必走 A\*；而 `:21627` 的 lookahead 重建带 `cur_speed > 0` 前置，停车期间不重建 ⇒ 持续走 A\*。
+  - **修法 R-533-A（已落地，2026-12-01）**：`src\pathfinder\yapf\yapf_rail.cpp` 的 `CYapfFollowCoupleRail::ChooseRailTrack()` 起点改为
+    ```cpp
+    const Train *const r3r_moving_front = v->GetMovingFront();
+    origin = (r3r_moving_front != nullptr)
+            ? PBSTileInfo(r3r_moving_front->tile, r3r_moving_front->GetVehicleTrackdir(), false)
+            : PBSTileInfo(v->tile, v->GetVehicleTrackdir(), false);
+    ```
+    未掉头时 `mf == First() == v` ⇒ 与改动前**逐字等价**；只改变掉头后的行为。`nullptr` 兜底保留旧行为（与 `pbs.cpp:1435-1438` 同构）。只改一个 TU 的一个分支，不动任何 `.h`。
+  - **玩家拍板（原话）**：「我认可R-533-A，其它的就不用做了」⇒ **明确不做**：会合点快照近端基准（`R3RTakeStaticTargetSnapshot()` 仍用 `v->tile` 算曼哈顿距离）、`train_cmd.cpp:21627` 的 `cur_speed > 0` 放宽、以及任何新增探针。
+  - **自检**：`cl /Zs` 校验该 TU **EXIT=0 / 0 error / 0 warning**；行尾保持 CRLF；**未编译 exe**（沙箱缺 SDK）。
+  - **状态**：**已实现，待玩家编译 + 实机复测**。
+  - **发布影响**：`R3R-1130-test.zip`（17 547 455 B / sha256 `ada59857…`）**不含本修复** —— 打包之后才改的，要发给朋友需重新编译发布树并重打包。
+  - **未覆盖风险**：若复测仍见「掉头后前往车站的错的一侧」，下一个嫌疑点就是会合点快照的近端基准（同样基于 `v->tile`）。
+
+### KI-719 续（第 534 轮，2026-12-01）：R-533-A **复测无效**，主嫌疑转为会合点快照近端基准
+
+- **玩家原话**：「我注意到即便你做了修复，在路点调头去挂车但预留紊乱的问题依然存在，请你对此作出分析」
+- **构建已确认**：`build\R3R_incbuild.log` 2026-12-01 02:10:27 / `EXIT_CODE=0`，含
+  `[4/5] Building CXX object ...\yapf_rail.cpp.obj` → `[5/5] Linking`；`build\openttd.exe` = 02:09:47。
+  ⇒ **R-533-A 确实编进去了，不是"没编译"**。
+- **`§10.1「改到死代码」证伪**：`yapf_rail.cpp:1876` 起才是 `CYapfFollowRailT`，`:1950` 的 `ChooseRailTrack` 在其中；
+  `:2168-2169` 的 `CYapfCoupleRail` / `CYapfCoupleRailNo90` 的 `TfollowT` 正是 `CYapfFollowRailT` ⇒ 改动**在调用链上**。
+- **掉头分支已确认**：玩家 `openttd.cfg:112 train_flip_reverse_allowed = none` ⇒ `train_cmd.cpp:5425` 走 **back up 分支**
+  （只 `Flip(DrivingBackwards)`，不重排链）；且 `ReverseTrainDirection` / `ReverseTrainSwapVehicles` 里**没有 `SetFrontEngine()`**
+  ⇒ 掉头后 `v`（FrontEngine）仍在**机车**（`First()`），而 `GetMovingFront()` = `Last()`（尾车）。
+  ⇒ 两者确实不一致，**R-533-A 的方向判断是对的**。
+- **⇒ 矛盾指向：起点对了，但目的地错了。** 主嫌疑 **H-534-G**：
+  `yapf_destrail.hpp` 的 `R3RTakeStaticTargetSnapshot()` 用 `DistanceManhattan(v->tile, cons_head/cons_tail)` 选近端 ——
+  **同一个 `v->tile` 毛病**：倒车时 `v->tile` 是列车**尾部**，近端可能选反，会合点算在车底**另一侧**。
+  而会合点同时是 ①A\* 接受判据 ②启发锚 ③预留截断点（修法 C）⇒ 它错了，A\* 就朝错的一侧铺，**起点修对也救不了**。
+- **修法建议 R-534-A1**：`const TileIndex r3r_from = (v->GetMovingFront() != nullptr) ? v->GetMovingFront()->tile : v->tile;`
+  再算两处 `DistanceManhattan(r3r_from, ...)`。未倒车时 `GetMovingFront() == v` ⇒ 逐字等价，只在倒车时生效。
+- **待玩家确认（零成本）**：实测用的哪个 exe —— `build\openttd.exe`（02:09:47，含 R-533-A）／`build-release\openttd.exe`（11-30 21:12，**不含**）／`R3R-1130-test.zip`（**不含**）。若为后两者，本轮"无效"的观察不成立。
+- **状态**：R-533-A 保留（方向正确、无回归）；**R-534-A1 待拍板**。
+- **备忘**：同文件 §11（§11.1 证伪死代码假设、§11.2 掉头分支取证、§11.6 构建证据、§11.7 H-534-G、§11.8 修法）。
+
+### KI-719 三续（第 534 轮，2026-12-01）：症状形态确认 + R-534-A1 落地
+
+- **玩家确认**：「我测试的是build文件夹内的exe」（= 02:09:47，**含 R-533-A**）⇒ **E-534-1 排除，E-534-2 成立**：R-533-A 确实生效但不够。
+- **玩家描述的确切形态（原话）**：「紊乱指的是**机车调头之后，不铺设连续的预留，而是边走边铺预留，并且最后走上了错误的道岔**」
+  ⇒ 拆成两个症状：**①边走边铺（每 tick 1~2 格）**；**②最后走错道岔**。
+- **玩家批准 R-534-A1，已落地**（`src\pathfinder\yapf\yapf_destrail.hpp` 的 `R3RTakeStaticTargetSnapshot()`）：
+  ```cpp
+  const Train *const r3r_mf = v->GetMovingFront();
+  const TileIndex r3r_from = (r3r_mf != nullptr) ? r3r_mf->tile : v->tile;
+  const bool head_is_near = DistanceManhattan(r3r_from, cons_head) <= DistanceManhattan(r3r_from, cons_tail);
+  ```
+  提交 `a45cfe4046`；`cl /Zs` 经 `yapf_rail.cpp` 校验 **exit 0 / 0 error / 0 warning**；行尾保持 CRLF。
+- **为什么它能同时解释两个症状**：会合点是三样东西的共同锚 —— ①`PfDetectDestination` 唯一接受格、②A\* 启发锚（`dest_tile` 被钉到它）、③修法 C 的预留截断点。
+  锚落在车底**错误的一端**时，KI-687 的 `meet_unreachable_in_platform` 又对**整排**站台放行（`yapf_destrail.hpp:683-688`）⇒ A\* 可以在这一排"就近到达" ⇒ 每次只铺很近一段 = **①**；目标在反方向又让岔道选择失准 = **②**。**两个症状同源。**
+- **本轮排除的两个假设（勿重走）**：
+  1. 「截断循环 `i=0` 检查到了起点自己 ⇒ `resize(1)` 只铺一格」**证伪** —— `r3r_resv_path` 的 push 带 `cur != st || depth != 0`（`:1581`/`:1590`），**起点格从不入列**；原生 `safe_position_nodes` 同样不含起点节点 ⇒ 两者一致。
+  2. 「`IsSafeWaitingPosition` 的尽头规则恒真」**不成立** —— 掉头后 trackdir 已反向，下一格有轨，不会命中 `TRACKDIR_BIT_NONE` 分支。
+- **纪律**：§8.3、§10.1、§12.6 两条，**本轮已四次推断/撤回**。若 R-534-A1 复测后①仍在，**必须加探针**（至少需 `r3r_resv_path.size()`、截断是否发生、`resvEnd` 每 tick 推进量），不再靠读代码推。
+- **编译**：触及 `.h` ⇒ 护栏判"不安全" ⇒ **全量重编**（16~20 分钟）。沙箱缺 SDK，**由玩家执行**：`R3R_fullbuild.cmd`（或 `inc`，护栏会自行升级为全量）。
+- **复测判据**：①预留应一次铺出十余格而非每 tick 1~2 格；②岔道应沿会合点方向；③会合点落在车底**靠近行进前端**的那一端；④未掉头的挂接逐字不变；⑤普通列车不受影响。
+
+### KI-719 四续（第 535 轮，2026-12-01）：**根因定位** —— 那条长预留是「迷路去最近安全格」的兜底
+
+- **玩家关键线索（原话）**：「那条长预留的尽头，插向了最近的铁路尽头，像极了列车普通找不到路时候的情景：找不到路，就尝试去最近的地方换向。」
+- **对应代码**：`train_cmd.cpp:16430-16449`
+  ```cpp
+  /* No possible reservation target found, we are probably lost. */
+  if (res_dest.tile == INVALID_TILE) {
+      /* Try to find any safe destination. */
+      PBSTileInfo path_end = FollowTrainReservation(consist, nullptr, FollowTrainReservationFlag::OkayUnused);
+      if (TryReserveSafeTrack(consist, path_end.tile, path_end.trackdir, false)) {   // ← 找最近安全格
+          ...
+          best_track = FindFirstTrack(res);
+          result_flags |= CTTRF_RESERVATION_MADE;
+  ```
+  `TryReserveSafeTrack`（`:14925`）→ `YapfTrainFindNearestSafeTile`（`yapf_rail.cpp:2372`）→ `CYapfAnySafeTileRail::stFindNearestSafeTile` = **「找最近的安全格」**。
+- **可达性已用括号配对确认（非推测）**：
+  - 挂接分支 `:16010` 起，**实际在 `:16322` 结束**（`:16428` 关的是 `:16324` 那个 `if`，此前误读）；
+  - `:16324` 的条件是 `!OT_GOTO_COUPLE || r3r_couple_depot` ⇒ **挂接订单跳过这一段**；
+  - `:16430` 只看 `res_dest.tile == INVALID_TILE` ⇒ **挂接订单同样会走到**。
+  ⇒ 挂接分支 return 之后，流程**继续下落到 `:16430` 的「迷路」兜底**。
+- **完整因果链**：换向 → `ExtendTrainReservation(dry_run)` 返回 `INVALID_TILE` → `:15903` 的失败早退被 `r3r_couple_stuck_retry`（`cur_speed==0`）放行、不 return → 挂接分支 `:16010-16322` 跑完并 return → **但 `res_dest.tile` 仍是 `INVALID_TILE`，于是 `:16430` 命中** → `TryReserveSafeTrack` 铺出**通往最近安全格/铁路尽头**的长预留并覆盖 `best_track` → 下一 tick 挂接流程重算，这条错预留被清掉 ⇒「只剩脚下」。
+- **同时解释「没走几格就没了」**：最近尽头就在附近 ⇒ 预留短；下一 tick 即被正确预留替换。
+- **同时解释两种 Reverse 设置**：有 Reverse 走上述链路；无 Reverse 时 `res_dest` 同样常为 `INVALID_TILE`（目标=已到达的路点），**同样落进 `:16430`**，只能订到"最近安全格" ⇒ 一格一格蹭。**同一个漏洞，两种表现。**
+- **⇒ 这解释了为什么 R-533-A / R-534-A1 全部无效**：病因根本不在寻路起点/会合点，而在挂接分支之后的「迷路兜底」覆盖了结果。
+- **修法 R-535-A（待拍板）**：`:16431` 条件补上「排除非车库型挂接订单」，与 `:16324` 口径对齐：
+  ```cpp
+  if (res_dest.tile == INVALID_TILE && (!consist->current_order.IsType(OT_GOTO_COUPLE) || r3r_couple_depot)) {
+  ```
+  挂接订单的目的地是等待车底、不是「任一安全格」；排除后它会落到函数末尾返回挂接分支的 `best_track`（或按 KI-316 停住），不再产生朝尽头的假预留。**仅改 `train_cmd.cpp` 一行，增量编译，普通订单与车库挂接逐字不变。**
+- **状态**：根因已定位并验证可达性；**代码未改**，等玩家拍板 C-535-A。
+
+### KI-719 五续（第 535 轮，2026-12-01）：为什么 `dry_run` 会返回 `INVALID_TILE`
+
+- **玩家问题**：「为什么dry_run会返回res_dest.tile == INVALID_TILE，因为从地图几何上来说机车完全能铺设一条合法的路径到达等挂列车所在站台的每一格。」
+- **先排除 `dry_run`**：它只跳过自己的订轨写动作（`:14846` `if (!dry_run && !TryReserveRailTrackdir(...))`、`:14807`），**不影响"能否看见别人的预留"** ⇒ 与本次失败无关。
+- **真正原因**：`train_cmd.cpp:14684`
+  ```cpp
+  if (HasReservedTracks(ft.new_tile, TrackdirBitsToTrackBits(TrackdirReachesTrackdirs(ft.old_td)))) {
+      r3r_backout_reason = "choice-reserved";
+      ...
+      } else { break; }        // :14759 → 回退 → :14912 return PBSTileInfo() = INVALID_TILE
+  ```
+  `HasReservedTracks`（`pbs.h:351`）= `GetReservedTrackbits(tile) & tracks`。
+  **占位者是等待车底自己**：停驻车底对**站台整格**下单 bit 预留（`SetRailStationReservation` 一格一位；waiter 保护见 `:20816-20830`）。
+  ⇒ **几何可达、预留不可过**，这正是"地图能铺、代码判失败"的根源。
+- **原生本有豁免，但要求配对锁成立**（`REG-405-A`，`:14718-14760`）：站台格 + `OT_GOTO_COUPLE` + **存在双向配对锁** + 整格主人是伙伴 ⇒ 当作普通 choice 交棒（返回 `okay=false` 的有效格）；否则 `break` ⇒ `INVALID_TILE`。
+- **为什么掉头那一 tick 恰好没有锁（推断，待确认）**：`:20928` 的 `R3REnsureCouplePair(consist)` 运行时订单**仍是 `OT_GOTO_WAYPOINT`**（订单推进发生在 `:21195` 的 `ProcessOrders`），挂接配对扫描（`OT_GOTO_COUPLE` 门控）不会跑；随后同一 tick 内订单才推进并立刻 `ReverseTrainDirection` → 订路时**锁尚未建立** ⇒ 豁免失效 ⇒ `INVALID_TILE`。
+- 该机制同时解释：①预留朝**最近尽头**（`:16430` 迷路兜底）；②只活 **1 tick**（下一 tick 锁建立、挂接寻路成功并替换）；③**两种 Reverse 都中招**（无 Reverse 时同样无锁、同样 `INVALID_TILE`）。
+- **R-535-A 依然正确**：`:16430` 本身没错（普通订单的合理兜底），错在**挂接分支 `:16010-16322` 已给出结论后，`:16430` 又执行一次并用"最近安全格"覆盖它**。
+- **可选更根本的修法（暂不做）**：让 `:14742` 的豁免不依赖配对锁（挂接订单 + 整格主人是合法候选即交棒），但会放宽"谁是伙伴"判定，风险更高。**建议先做 R-535-A。**
+
+### KI-719 六续（第 535 轮，2026-12-01）：**R-535-A 已落地**
+
+- **玩家拍板（原话）**：「那就按R-535-A修复吧」
+- **改动**（`src\train_cmd.cpp`，「迷路」兜底一行条件）：
+  ```cpp
+  if (res_dest.tile == INVALID_TILE && (!consist->current_order.IsType(OT_GOTO_COUPLE) || r3r_couple_depot)) {
+  ```
+  口径与 `:16324` 对齐：**非车库型挂接订单不执行「迷路 ⇒ 最近安全格」兜底**。
+- **安全性核对（实测非推断）**：括号配对确认新 `if` 块 `:16430` 起、`:16474` 闭合，与原块一致；排除后挂接订单顺序落到函数末尾 `:16612 return { best_track, result_flags }`，`best_track` 由挂接分支 `:16321` 赋值；挂接失败时 `:16425-16427` 已提前 return，不存在未赋值风险。普通订单与车库型挂接**逐字不变**。
+- **语法**：`cl /Zs` 校验 `train_cmd.cpp` **EXIT=0 / 0 error / 0 warning**；未触碰 `.h` ⇒ 增量编译。
+- **预期**：掉头后那条「插向最近尽头」的长预留不再出现；预留方向来自挂接分支的 `best_track`（朝车底）。
+- **本次未动**（留待观察）：`:14742` 的配对锁豁免、`:21627` 的 `cur_speed > 0`、会合点快照。若方向对了但仍"一格一格"，下一个嫌疑点是配对锁豁免。
+- **状态**：**已实现，待玩家编译 + 实机复测**。发布包 `R3R-1130-test.zip` 不含本修复。
