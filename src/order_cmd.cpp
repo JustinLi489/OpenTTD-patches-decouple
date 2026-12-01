@@ -89,11 +89,27 @@ static CommandCost CmdInsertOrderIntl(DoCommandFlags flags, Vehicle *v, VehicleO
 void IntialiseOrderDestinationRefcountMap()
 {
 	ClearOrderDestinationRefcountMap();
-	for (const Vehicle *v : Vehicle::IterateFrontOnly()) {
-		if (v != v->FirstShared()) continue;
-		for (const Order *order : v->Orders()) {
+	/* R3R (第 536 轮, KI-721): 按**表**重建，而不是按"车辆实际在跑的表"。
+	 *
+	 * 增量侧（RegisterOrderDestination / UnregisterOrderDestination）永远拿
+	 * OrderList::GetFirstSharedVehicle() 的 owner/type 作键、每张表只登记一次，
+	 * 所以重建必须用同一口径。原先按车辆遍历（v->Orders() 会走 GetEffectiveOrders()）
+	 * 有两个方向相反的偏差：
+	 *  - 跟随者（r3r_follow_orders，KI-465 修法 D）与它的主人各数同一张表一遍
+	 *    ⇒ 重建 > 增量；
+	 *  - 停在 Vehicle::orders_backup 里的停放表（由 OrderList::Create(..., v) 的
+	 *    Initialize(v) 登记过）与只被段身份表指着的表，重建都数不到 ⇒ 增量 > 重建。
+	 * 两种都会让 CheckCaches 在每次 desync 报告里喊
+	 * "Order destination refcount map mismatch"，把真正的诊断信息埋掉
+	 * （2026-11-28 的三份服务端日志两端全中）。
+	 *
+	 * 无主排程（Initialize(nullptr)：first_shared == nullptr）从未登记过，跳过。 */
+	for (const OrderList *ol : OrderList::Iterate()) {
+		const Vehicle *const first_shared = ol->GetFirstSharedVehicle();
+		if (first_shared == nullptr) continue;
+		for (const Order *order : ol->Orders()) {
 			if (order->IsType(OT_GOTO_STATION) || order->IsType(OT_GOTO_WAYPOINT) || order->IsType(OT_IMPLICIT)) {
-				_order_destination_refcount_map[OrderDestinationRefcountMapKey(order->GetDestination().ToStationID(), v->owner, order->GetType(), v->type)]++;
+				_order_destination_refcount_map[OrderDestinationRefcountMapKey(order->GetDestination().ToStationID(), first_shared->owner, order->GetType(), first_shared->type)]++;
 			}
 		}
 	}
@@ -665,6 +681,17 @@ static Vehicle *R3RFindOrderListReferrer(const OrderList *ol, const Vehicle *exc
 }
 
 /**
+ * R3R (第 536 轮, KI-720): 一张订单表即将被销毁时，摘掉所有指向它的 R3R 侧引用。
+ *
+ * 定义在 src\couple_group.cpp —— 段身份表 `_r3r_segments` 在那里。这里只做前置声明
+ * 而不写进头文件：唯一的调用点就是下面的 OrderList::FreeChain()，而改 `src\*.h`
+ * 会强制一次全量重编。
+ *
+ * @param ol 即将销毁的订单表；nullptr 直接返回。
+ */
+void R3RForgetOrderList(const OrderList *ol);
+
+/**
  * Free a complete order chain.
  * @param keep_orderlist If this is true only delete the orders, otherwise also delete the OrderList.
  * @note do not use on "current_order" vehicle orders!
@@ -738,6 +765,17 @@ void OrderList::FreeChain(bool keep_orderlist)
 		this->timetable_duration = 0;
 		this->total_duration = 0;
 	} else {
+		/* R3R (第 536 轮, KI-720): 上面那套"还有谁在用"只问了车辆
+		 * (R3RFindOrderListReferrer() 扫 orders / orders_backup / r3r_follow_orders)。
+		 * 段身份表的 R3RSegmentRecord::orders 与 Vehicle::r3r_pool_orders 不在它的视线里，
+		 * 所以"只被段行指着的表"会走到这里被销毁，段行随即变成悬空指针。
+		 *
+		 * 那不会崩，但会让 R3RUpdateStateChecksum() 去读已 free 内存里的 index：
+		 * 两端堆残留不同 ⇒ 凭空报一次 desync 并把客户端踢掉。2026-11-28 的三份服务端
+		 * 日志就是这个形态（同一行 seg id=1：服务端 orders=93、客户端 orders=65257，
+		 * 而 OrderList 池编号上限是 64000）。销毁前把 R3R 侧的引用全部摘掉，
+		 * 让"这段没有自己的表"成为一个确定的状态。 */
+		if (!CleaningPool()) R3RForgetOrderList(this);
 		delete this;
 	}
 }

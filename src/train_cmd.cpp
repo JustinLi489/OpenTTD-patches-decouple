@@ -18351,6 +18351,41 @@ void Load_R3DS()
 }
 
 /**
+ * R3R (第 536 轮, KI-720): 收集当前订单池里存活表的指针，按地址升序。
+ *
+ * 供 R3ROrderListIndexOrZero() 做存活判定。OrderList 的数量很小（几十到几百），
+ * 一次排序 + 每次二分，比逐个指针线性扫描池便宜，也足够校验和每 tick 的预算。
+ *
+ * @param live 输出：存活表指针（升序）。
+ */
+static void R3RCollectLiveOrderLists(std::vector<const OrderList *> &live)
+{
+	live.clear();
+	for (const OrderList *ol : OrderList::Iterate()) live.push_back(ol);
+	std::sort(live.begin(), live.end());
+}
+
+/**
+ * R3R (第 536 轮, KI-720): 把 R3R 侧的订单表指针换成"池编号 + 1"，已失效记 0。
+ *
+ * 段身份表的 `orders` 与 `Vehicle::r3r_pool_orders` 曾经可能留下悬空指针
+ * （OrderList::FreeChain() 只看车辆引用；第 536 轮起由 R3RForgetOrderList() 在销毁前
+ * 摘掉，但旧存档、旧构建写出的悬空指针仍可能出现）。**绝不能**直接读 `ptr->index`：
+ * 那是已 free 内存里的残留字节，两端的堆内容不同 ⇒ 校验和凭空分叉 ⇒ 假 desync。
+ *
+ * 这不掩盖真分叉：一端存活（编号 93）另一端已死（0）仍然算不同。
+ *
+ * @param ol   订单表指针，可为 nullptr。
+ * @param live R3RCollectLiveOrderLists() 收集的存活表（升序）。
+ * @return 池编号 + 1；指针为空或已失效时为 0。
+ */
+static uint64_t R3ROrderListIndexOrZero(const OrderList *ol, const std::vector<const OrderList *> &live)
+{
+	if (ol == nullptr || !std::binary_search(live.begin(), live.end(), ol)) return 0;
+	return (uint64_t)ol->index.base() + 1;
+}
+
+/**
  * R3R (第 526 轮, KI-697): 把 R3R 的同步状态并入原生的 `_state_checksum`。
  *
  * 为什么必须这样做：原生的联机不同步检测只有两条判据 —— `_random.state[0]` 和
@@ -18369,13 +18404,17 @@ void Load_R3DS()
  * ⇒ 走原生的 `DesyncCrashLog()` 流程 ⇒ `Documents\OpenTTD\desync-client-<时间>.log`
  * 照常产出（该文件里还有 CheckCaches 的 R3R 摘要，见 src\cachecheck.cpp）。
  *
- * 实现约束（三条，缺一就会把正常游戏判成 desync）：
+ * 实现约束（四条，缺一就会把正常游戏判成 desync）：
  *  1. **顺序必须确定**：`Vehicle::Iterate()` 与 `_r3r_segments` 按索引升序，
  *     `btree_*` 天然有序，`unordered_*` 一律先收集 key 排序再遍历。
  *  2. **只收同步数据**：日志节流字段（reported / logged / last_sig / last_log_age /
  *     candidates）与纯探针表一律不参与，它们允许两端不同。
  *  3. **指针只取池索引**：`r3r_follow_orders` 等是内存地址，两端必然不同；只有它指向
  *     的那张表在订单池里的编号才是同步量。
+ *  4. **只读存活对象**（第 536 轮, KI-720）：段身份表的 `orders` 与
+ *     `Vehicle::r3r_pool_orders` 曾经可能留成悬空指针，`ptr->index` 于是读到已 free
+ *     内存的残留字节 —— 两端堆内容不同，校验和凭空分叉。凡是取值前必须先用
+ *     R3ROrderListIndexOrZero() 验存活。
  *
  * 调用点：src\openttd.cpp 的 `if (_networking)` 段（与日期/公司块同一位置），
  * 两端在同一 tick 走同一序列，因此累计值可比。
@@ -18385,6 +18424,10 @@ void R3RUpdateStateChecksum()
 #if !defined(DEDICATED)
 	if (!_networking) return;
 #endif
+
+	/* R3R (第 536 轮, KI-720): 指针只在确认存活后才换成编号，见 R3ROrderListIndexOrZero()。 */
+	std::vector<const OrderList *> r3r_live_orders;
+	R3RCollectLiveOrderLists(r3r_live_orders);
 
 	/* 车辆上的 R3R 字段。按 `index` 打散，避免两列不同车互相抵消。 */
 	for (const Vehicle *v : Vehicle::Iterate()) {
@@ -18401,9 +18444,9 @@ void R3RUpdateStateChecksum()
 				(uint64_t)v->orders_backup_timetable_index);
 
 		/* 借用关系：只取被引用表/车的编号（指针本身两端必然不同）。 */
-		const uint64_t follow_orders = (v->r3r_follow_orders != nullptr) ? (uint64_t)v->r3r_follow_orders->index.base() + 1 : 0;
-		const uint64_t backup_orders = (v->orders_backup != nullptr) ? (uint64_t)v->orders_backup->index.base() + 1 : 0;
-		const uint64_t pool_orders   = (v->r3r_pool_orders != nullptr) ? (uint64_t)v->r3r_pool_orders->index.base() + 1 : 0;
+		const uint64_t follow_orders = R3ROrderListIndexOrZero(v->r3r_follow_orders, r3r_live_orders);
+		const uint64_t backup_orders = R3ROrderListIndexOrZero(v->orders_backup, r3r_live_orders);
+		const uint64_t pool_orders   = R3ROrderListIndexOrZero(v->r3r_pool_orders, r3r_live_orders);
 		UpdateStateChecksum((idx << 40) ^ (follow_orders << 20) ^ backup_orders ^ (pool_orders << 8));
 		UpdateStateChecksum((idx << 40) ^ ((uint64_t)v->r3r_follow_owner.base()) ^
 				((uint64_t)v->unitnumber_backup << 16) ^
@@ -18415,7 +18458,7 @@ void R3RUpdateStateChecksum()
 	for (size_t id = 1; id < R3RSegmentPoolSize(); id++) {
 		const R3RSegmentRecord *rec = R3RSegmentGet((uint16_t)id);
 		if (rec == nullptr) continue;
-		const uint64_t orders = (rec->orders != nullptr) ? (uint64_t)rec->orders->index.base() + 1 : 0;
+		const uint64_t orders = R3ROrderListIndexOrZero(rec->orders, r3r_live_orders);
 		UpdateStateChecksum(((uint64_t)id << 48) ^ (orders << 24) ^
 				((uint64_t)rec->real_index << 8) ^ (uint64_t)rec->implicit_index);
 		UpdateStateChecksum(((uint64_t)id << 48) ^ ((uint64_t)rec->timetable_index << 32) ^
@@ -18556,6 +18599,12 @@ void R3RWriteDesyncSummary(std::string &out)
 {
 	static const size_t MAX_ROWS = 60;
 
+	/* R3R (第 536 轮, KI-720): 与校验和同一条防线 —— 悬空指针不能解引用，
+	 * 否则日志里打印的"编号"其实是已 free 内存的残留字节（例如 65257，
+	 * 而 OrderList 池上限是 64000），读日志的人只会被它带偏。 */
+	std::vector<const OrderList *> r3r_live_orders;
+	R3RCollectLiveOrderLists(r3r_live_orders);
+
 	out.append("R3R state:\n");
 
 	/* 1. 带 R3R 状态的车辆：只列非默认值的，否则每辆车都占一行。 */
@@ -18566,9 +18615,9 @@ void R3RWriteDesyncSummary(std::string &out)
 			if (!R3RVehicleHasSyncState(v)) continue;
 			++total;
 			if (rows >= MAX_ROWS) continue;
-			const uint64_t follow = (v->r3r_follow_orders != nullptr) ? (uint64_t)v->r3r_follow_orders->index.base() + 1 : 0;
-			const uint64_t backup = (v->orders_backup != nullptr) ? (uint64_t)v->orders_backup->index.base() + 1 : 0;
-			const uint64_t pool   = (v->r3r_pool_orders != nullptr) ? (uint64_t)v->r3r_pool_orders->index.base() + 1 : 0;
+			const uint64_t follow = R3ROrderListIndexOrZero(v->r3r_follow_orders, r3r_live_orders);
+			const uint64_t backup = R3ROrderListIndexOrZero(v->orders_backup, r3r_live_orders);
+			const uint64_t pool   = R3ROrderListIndexOrZero(v->r3r_pool_orders, r3r_live_orders);
 			fmt::format_to(std::back_inserter(out),
 					"  veh={} seg={} pri={} fol={} bak={} bkr={} bki={} bkt={} pool={} own={} grp={} num={} borrowed={}\n",
 					v->index.base(), v->r3r_segment_id, v->r3r_priority, follow, backup,
@@ -18589,7 +18638,7 @@ void R3RWriteDesyncSummary(std::string &out)
 			if (rec == nullptr) continue;
 			++total;
 			if (rows >= MAX_ROWS) continue;
-			const uint64_t orders = (rec->orders != nullptr) ? (uint64_t)rec->orders->index.base() + 1 : 0;
+			const uint64_t orders = R3ROrderListIndexOrZero(rec->orders, r3r_live_orders);
 			fmt::format_to(std::back_inserter(out),
 					"  seg id={} orders={} real={} impl={} tt={} num={} grp={} borrowed={}\n",
 					id, orders, (uint32_t)rec->real_index, (uint32_t)rec->implicit_index,

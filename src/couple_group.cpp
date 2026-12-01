@@ -1013,6 +1013,52 @@ void R3RSegmentTableReset()
 }
 
 /**
+ * R3R (第 536 轮, KI-720): 一张订单表即将被销毁时，摘掉所有指向它的 R3R 侧引用。
+ *
+ * 为什么需要：OrderList::FreeChain() 判断"还有谁在用"时只问车辆
+ * (R3RFindOrderListReferrer() 扫 orders / orders_backup / r3r_follow_orders)。
+ * 段身份表的 #R3RSegmentRecord::orders 与 #Vehicle::r3r_pool_orders 不在它的视线里，
+ * 于是"只被段行指着的表"会被 delete，段行随即留下悬空指针。
+ *
+ * 后果不是崩溃而是**假 desync**：R3RUpdateStateChecksum() 会读
+ * `rec->orders->index.base()`，那是已 free 内存里的残留字节，两端堆内容不同
+ * （客户端后加入，分配历史不同）⇒ 校验和分叉 ⇒ 原生判定"不同步"并把客户端踢掉。
+ * 2026-11-28 的三份服务端日志正是这个形态：同一段行 `seg id=1`
+ * 服务端 orders=93、客户端 orders=65257，而 OrderList 池编号上限是 64000
+ * （src\order_type.h 的 PoolIDTraits<uint16_t, 64000, 0xFFFF>）。
+ *
+ * 处理口径与 KI-647（Save_R3SG 的死指针清空）一致：只被段行指着的表已经没有任何
+ * 车辆在跑，它的日程本来就不可恢复；把它从行里摘掉，让"这段没有自己的表"成为一个
+ * 确定的状态。跟随指针摘除时一并清掉借用标记，与 Save_R3VP() 的清理同构。
+ *
+ * @param ol 即将销毁的订单表；nullptr 直接返回。
+ */
+void R3RForgetOrderList(const OrderList *ol)
+{
+	if (ol == nullptr) return;
+
+	/* 段身份表：行不拥有日程，只借一个指针。 */
+	for (size_t id = 1; id < _r3r_segments.size(); id++) {
+		R3RSegmentRecord &rec = _r3r_segments[id];
+		if (rec.orders == ol) rec.orders = nullptr;
+	}
+
+	/* 车辆上的三个挂起槽。走到这里时 orders / orders_backup / r3r_follow_orders
+	 * 通常已经没有任何车辆引用（FreeChain 之前会先做交接），这里兜住
+	 * r3r_pool_orders 与旧存档/旧构建留下的陈旧指针。 */
+	for (Vehicle *v : Vehicle::Iterate()) {
+		if (v->orders_backup == ol) v->orders_backup = nullptr;
+		if (v->r3r_pool_orders == ol) v->r3r_pool_orders = nullptr;
+		if (v->r3r_follow_orders == ol) {
+			v->r3r_follow_orders = nullptr;
+			v->r3r_follow_owner = VehicleID::Invalid();
+			v->r3r_follow_pool = false;
+			v->r3r_orders_borrowed = false;
+		}
+	}
+}
+
+/**
  * R3R（第 159 轮 / q-0=贰乙 玩家口径）：「控制段」= 命令所有者段。
  *
  * 第 159 轮把口径从**链头所在段**（P1-甲）改成**命令所有者段** —— 也就是

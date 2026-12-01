@@ -28093,3 +28093,59 @@ if (moving_front->track == TRACK_BIT_DEPOT) {
 - **预期**：掉头后那条「插向最近尽头」的长预留不再出现；预留方向来自挂接分支的 `best_track`（朝车底）。
 - **本次未动**（留待观察）：`:14742` 的配对锁豁免、`:21627` 的 `cur_speed > 0`、会合点快照。若方向对了但仍"一格一格"，下一个嫌疑点是配对锁豁免。
 - **状态**：**已实现，待玩家编译 + 实机复测**。发布包 `R3R-1130-test.zip` 不含本修复。
+
+---
+
+## 第 536 轮（2026-12-02）：三份联机 desync 日志的根因与修复（KI-720 / KI-721）
+
+- **触发**：玩家给出 `Documents\OpenTTD\desync-server-20261128T{193504,193955,194137}Z.log`
+  三份服务端 desync 报告（v1.0.7 发行版，`Build date: Nov 27 2026 23:53:26`），要求"检查它们，并修复对应的问题"。
+- **三份的共同形态**：`FRAME_DONE, state checksum` 不符（`_random` 一致）；两端 CheckCaches 都报
+  `Order destination refcount map mismatch`（日志 1 `:665`/`:1335`、日志 2 `:670`/`:1163`、日志 3 `:672`/`:1133`）。
+- **决定性证据**：日志 1 同一条段行两端打印不同编号 ——
+  服务端 `:671 seg id=1 orders=93`，客户端 `:1341 seg id=1 orders=65257`。
+  `orders=` 的口径是 `rec->orders->index.base() + 1`（`train_cmd.cpp:18592`），
+  而 OrderList 池编号上限是 64000（`order_type.h:23` 的 `PoolIDTraits<uint16_t, 64000, 0xFFFF>`，
+  `pool_type.hpp:119 MAX_SIZE`）⇒ **65256 不可能是存活表的编号**，客户端那条段行指向已 `free()` 的内存。
+- **⇒ 根因（KI-720）**：`OrderList::FreeChain()` 用 `R3RFindOrderListReferrer()`（`order_cmd.cpp:651`）
+  判断"还有谁在用"，而它只扫车辆的 `orders / orders_backup / r3r_follow_orders`，
+  **不扫 `R3RSegmentRecord::orders` 与 `Vehicle::r3r_pool_orders`**。表被销毁后这两个指针悬空，
+  而 `R3RUpdateStateChecksum()`（`train_cmd.cpp:18404-18418`）与 `R3RWriteDesyncSummary()`（`:18569-18592`）
+  **无条件 `->index.base()`** ⇒ 把两端不同的堆残留字节掺进校验和 ⇒ **假 desync**（把客户端踢掉）。
+  旁证：日志 1 客户端最后一条命令在帧 `000161CA`（`:893`），失配帧 `00016570`，中间 900+ 帧无命令。
+- **修法（已落地，见备忘 §5）**：
+  1. `couple_group.cpp` 新增 `R3RForgetOrderList(const OrderList *)`；`OrderList::FreeChain()` 在
+     `delete this` 前调用（`if (!CleaningPool())`），把段行与车辆挂起/跟随/池指针里指向该表的全部摘掉
+     （跟随指针摘除时同步清 `r3r_follow_owner / r3r_follow_pool / r3r_orders_borrowed`，与 `Save_R3VP()` 同构）。
+     语义选"清引用"不选"让行续命"：只被段行指着的表已无任何车在跑，日程本来就不可恢复（同 KI-647 口径）。
+  2. `train_cmd.cpp` 新增 `R3RCollectLiveOrderLists()` / `R3ROrderListIndexOrZero()`：校验和与摘要
+     先按索引收集池内存活表再 `binary_search`，只有存活才取编号，已死一律记 0。
+     **不是掩盖分叉**：一端存活(93)、一端已死(0) 仍然算不同；只有"两端都死、只剩堆残留不同"被忽略。
+- **KI-721（中，已修）**：`IntialiseOrderDestinationRefcountMap()`（`order_cmd.cpp:89`）按
+  "车辆的**有效**表"重建（`Vehicle::Orders()` 走 `GetEffectiveOrders()`），而增量登记
+  （`RegisterOrderDestination` / `UnregisterOrderDestination`）是**按表**计一次：
+  跟随者把同一张表又数一遍（重建 > 增量）；`orders_backup` 停放表由 `OrderList::Create(...,d)`
+  的 `Initialize(d)` 登记过、重建却数不到；只被段行指着的表同样只登记不重建（增量 > 重建）。
+  ⇒ 每次 desync 报告都带一句误导性的 `Order destination refcount map mismatch`。
+  **修法**：重建改为遍历 `OrderList::Iterate()`，跳过 `GetFirstSharedVehicle() == nullptr` 的无主排程，
+  其余每张表用 `first_shared` 的 `owner/type` 计一次 —— 与增量口径逐字一致。
+- **只改 `.cpp`**：`src\order_cmd.cpp`、`src\couple_group.cpp`、`src\train_cmd.cpp`；未碰任何 `src\*.h`。
+- **复测判据**：①不再出现新的假 `desync-*.log`；②新日志里 `seg id=… orders=N` 必须 `N == 0 || N <= 64000`；
+  ③CheckCaches 不再报 refcount mismatch；④耦合/解挂/车库拖拽后段行仍带表，仅真正无人持有时归 0。
+- **未确认**：U-536-1 日志 2/3 的 `veh=17 borrowed` 差异可能是两端各晚 6 帧写报告的正常过渡，本轮未当缺陷；
+  U-536-2 日志 1 是"两端都悬空"还是"仅客户端销毁"无法从日志区分（R-536-B 对两种都安全）。
+- **备忘**：`R3R_mp_desync_round536_memo.md`。
+- **构建自证（已编译，内测树）**：只改 `.cpp` ⇒ 增量安全。沙箱内 `vcvars64.bat` 仍被拦
+  （`reg.exe`），按既有口径手动设 `INCLUDE/LIB/PATH` 后直调 ninja：
+  `[4/7] couple_group.cpp.obj` → `[5/7] order_cmd.cpp.obj` → `[6/7] train_cmd.cpp.obj`
+  → `[7/7] Linking CXX executable openttd.exe`，`RC=0`，`warning C`/`error C` **0**；
+  三个 `.obj` 02:45、`build\openttd.exe` **02:46**（53 268 480 B），均晚于源码 02:43；
+  `ReadLints` 0 条。注意 `build\R3R_incbuild.done` 仍是 02:44 那次（vcvars 失败）
+  的 `EXIT_CODE=5`，本轮成功以 `build\_r3r_manual.log` 的 rc=0 + `[7/7] Linking` 为准。
+- **运行期 A/B 未完成（诚实记录）**：原计划用旧 `build-release\openttd.exe`（f264b614b0）
+  与新 `build\openttd.exe` 各跑同一份 desync 存档，靠 `-d desync=1` 的周期 CheckCaches
+  在 `save\autosave\commands-out.log` 里对账。实测**卡在"读档恢复暂停"**：
+  `cmd: 055 <0100> (CmdPause)` 后 `_state_ticks` 不再前进，周期检查永不触发；
+  已排除 `min_active_clients=0`、`pause_on_newgame=false`（改写临时配置后仍暂停），
+  无头模式也拿不到控制台去 `unpause`（dedicated 的 stdin 是真实控制台句柄，管道无效）。
+  ⇒ 运行期确认留给玩家，判据见备忘 §六。
