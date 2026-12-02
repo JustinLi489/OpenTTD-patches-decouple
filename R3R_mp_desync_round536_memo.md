@@ -280,3 +280,49 @@ for (const Vehicle *v : Vehicle::IterateFrontOnly()) {
 - 内测树 `build\openttd.exe` 本轮**未重编**（源码在 commit 前已编过，字节同源）；
   它带的是内测版版本串，与发行包无关。
 - 未做：`git push`（含 tag）、GitHub release 资产替换，等玩家确认。
+
+## 十四、打包事故与修正（语言包版本不匹配）
+
+- **玩家报告（原话）**：「我注意到发行版的exe点开还是会跳"no available language packs(invalid versions?)"，你会不会是用的新版的exe和旧版的lang文件？」
+  ⇒ **判断完全正确，是我的打包错误。**
+- **机制**：`LanguagePackHeader::IsValid()`（`src\strings.cpp:2602`）要求
+  `.lng` 头里的 `version` 严格等于编译进 exe 的 `LANGUAGE_PACK_VERSION`
+  （该常量由 `src\strgen\strgen.cpp:378` 写入 `generated\table\strings.h`，
+  取值为字符串表数据的哈希）。不等即整份语言包被丢弃；全部丢弃后
+  `InitializeLanguagePacks()`（`src\strings.cpp:2847`）走
+  `UserError("No available language packs (invalid versions?)")` ⇒ `_exit(1)`。
+- **为什么版本变了**：`src\lang\english.txt` 最近一次改动是第 535 轮的
+  `dceb999381`（"let a couple reservation end next to its own waiting consist"），
+  字符串表哈希随之从 `0x1B9ECBB6`（v1.0.7 时期）变成 **`0x35CE8996`**。
+  v1.0.7 包里那 66 个 `.lng` 是 `0x1B9ECBB6`，与新 exe 不匹配。
+- **我错在哪**：打包沿用"以旧包为基底、只换 openttd.exe"的口径，而这条口径的
+  前提是"其余文件与本次构建逐字一致"——对 `lang/` 不成立。**v1.0.7 的 lang 对
+  v1.0.7 的 exe 是对的，对本轮 exe 就是错的。**
+- **修正**：把包内 `lang\*.lng` 全部替换为本次构建产物
+  `build-release\lang\*.lng`（66 个，`%08X` 版本全部为 `0x35CE8996`）。
+  文件名集合与包内完全一致（66↔66，无增减），`baseset\` 经 sha256 逐文件比对与
+  `build-release\baseset\` **完全相同**（23/23），无需处理。
+- **验证（两条独立证据）**：
+  1. **静态判据**：按 `IsValid()` 的逻辑（ident `0x474E414C` + version）扫描——
+     新包 66/66 通过，旧包 66/66 被拒。
+  2. **运行对照**：把两个包各解压到独立目录，用独立配置目录跑
+     `openttd.exe -D -c <临时cfg>`——新包正常运行（15 秒后被我 `timeout` 杀掉，
+     rc=124，输出停在 `Starting dedicated server, version R3R-v1.0.8`）；
+     旧包在打印同一行后**立即 `_exit(1)`**（rc=1，两次复现），
+     正是 `UserError()` 的路径（`src\openttd.cpp:167`，GUI 下弹的即是那句话）。
+- **包信息（修正后）**：
+  | 项 | 值 |
+  | --- | --- |
+  | 文件 | `R3R-v1.0.8-win64-2026-12-02.zip` |
+  | 大小 | **17 402 002 B** |
+  | SHA-256 | `c3567a6380e1d65a311d9d8199406ada4fca1646cd1fe73f0151df6b5295f892` |
+  | 条目 | 142（`testzip()` = None） |
+  | 顶层目录 | `OpenTTD-R3R-v1.0.8\`（磁盘上的包在 03:33 被重命名过，本轮按现状保留） |
+  | exe | 未变，`88971c1699…` / 23 950 336 B |
+  | 错版备份 | `build-release\R3R-v1.0.8-win64-2026-12-02.stale-lang.zip`（17 406 121 B） |
+- **不受影响的部分**：`openttd.exe` 一个字节没动 ⇒ 标签 `R3R-v1.0.8` 与二进制的对应
+  关系仍然成立，**不需要重编、不需要移动标签**。
+- **教训（写进流程）**：以旧包为基底重打包时，凡"由构建生成的资源"都必须从本次
+  构建树取，不能沿用旧包——目前确认属于这一类的是 `lang\*.lng` 与 `baseset\` 下的
+  生成物（本局 baseset 恰好一致，但下次不一定）。只读的手写资源（`README.md`、
+  `changelog.md`、`scripts\`、玩家自备的 `R3R教程.pptx`）才可以沿用。

@@ -28163,3 +28163,28 @@ if (moving_front->track == TRACK_BIT_DEPOT) {
   旧包备份 `build-release\R3R-v1.0.7-win64-2026-11-27.prev.zip`。
   标签不再移动（数字回填在其后的 docs 提交里完成，故 HEAD 领先标签一个提交，属正常）。
   未做：`git push`（含 tag）、GitHub release 资产替换。
+- **KI-722（打包事故，已修）：`R3R-v1.0.8` 包内语言包版本过期 ⇒ 启动即 `No available language packs (invalid versions?)`**
+  - **玩家原话**：「我注意到发行版的exe点开还是会跳"no available language packs(invalid versions?)"，你会不会是用的新版的exe和旧版的lang文件？」→ **正确，是我的错**。
+  - **判据**：`LanguagePackHeader::IsValid()`（`src\strings.cpp:2602`）要求 `.lng` 头的
+    `version == LANGUAGE_PACK_VERSION`（`src\strgen\strgen.cpp:378` 写进
+    `generated\table\strings.h` 的字符串表哈希）。本轮 exe 的常量是 **`0x35CE8996`**
+    （`build-release\generated\table\strings.h:7206`），而包内 66 个 `.lng` 仍是
+    v1.0.7 时期的 **`0x1B9ECBB6`** ⇒ 全部被判无效 ⇒ `InitializeLanguagePacks()`
+    （`src\strings.cpp:2847`）走 `UserError()` ⇒ `_exit(1)`（`src\openttd.cpp:167`），
+    GUI 下就是玩家看到的那句弹窗。
+  - **版本为何变**：第 535 轮 `dceb999381` 改动了 `src\lang\english.txt`，
+    字符串表哈希随之从 `1B9ECBB6` 变为 `35CE8996`。
+  - **根因（流程）**：重打包沿用"以旧包为基底、只替换 `openttd.exe`"。该口径对
+    *手写* 资源成立，对 *构建生成* 的 `lang\*.lng` 不成立。
+  - **修正**：包内 `lang\*.lng` 全部替换为 `build-release\lang\*.lng`（66 个，全部
+    `0x35CE8996`）；文件名集合 66↔66 完全一致。`baseset\` 经 sha256 逐文件比对与
+    构建树 **23/23 相同**，未动。
+  - **验证**：①按 `IsValid()` 逻辑静态扫描——新包 66/66 通过、旧包 66/66 被拒；
+    ②解压后各跑 `openttd.exe -D -c <临时cfg>`——新包正常运行，旧包打印版本行后
+    立即 rc=1（两次复现）。
+  - **修正后包**：`R3R-v1.0.8-win64-2026-12-02.zip` **17 402 002 B /
+    sha256 `c3567a6380e1d65a311d9d8199406ada4fca1646cd1fe73f0151df6b5295f892`**，
+    142 条目、`testzip()`=None、顶层目录 `OpenTTD-R3R-v1.0.8\`（磁盘上被重命名过，按现状保留）；
+    exe 未变（`88971c1699…` / 23 950 336 B）⇒ **不重编、不移动标签**。
+    错版备份 `build-release\R3R-v1.0.8-win64-2026-12-02.stale-lang.zip`。
+  - **今后口径**：以旧包为基底时，`lang\*.lng` 与 `baseset\` 生成物一律从本次构建树取。
