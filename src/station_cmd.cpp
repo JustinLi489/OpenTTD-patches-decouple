@@ -2359,6 +2359,57 @@ uint16_t Station::R3RDispatchPoolCount(uint16_t yard) const
 	return n;
 }
 
+/**
+ * R3R (第 537 轮, L-6): 读档后把「没有记录排程」的旧池条目一次性烧上排程。
+ *
+ * 历史：第 428 轮（KI-621）才给池条目加了 `schedule` 字段。之前的存档只有
+ * `host`（模板车的 VehicleID），判定时靠 `R3RDispatchEntryScheduleIndex()`
+ * 现问 `host->orders` 反推。
+ *
+ * 问题：`VehicleID` 是全代码库唯一没有"世代"概念的裸池编号。这条链会坏事：
+ *   1. 旧条目靠 host 反推排程；
+ *   2. host 那列车被卖掉 ⇒ `Vehicle::IsValidID()` 变 false ⇒ 条目不可用，被
+ *      `R3RDispatchPoolPrune()` 清掉（这一支是正确的）；
+ *   3. **但车辆池索引一旦被复用到一列新车**，`IsValidID()` 为真、`Vehicle::Get()`
+ *      返回**另一列车** ⇒ 旧条目静默绑定到新车的排程，既不会被 prune 掉，
+ *      还会让不相关的列车领到它。
+ *
+ * 修法不去发明世代号（那要动 `station_base.h` ⇒ 全量重编，且与上游语义冲突），
+ * 而是**在载入时把排程烧进条目**，从此判定彻底不依赖 host：
+ *   - 反推成功 ⇒ 写入 `e.schedule`；
+ *   - 反推失败（车没了 / 没表 / 表为空）⇒ 丢弃该条目，等价于 prune 的结论，
+ *     而不是留一个"可能被 ID 复用唤醒"的悬空条目。
+ *
+ * `e.host` 保持原值不动：烧完排程后它只剩"界面显示模板车名"一个用途
+ * （`station_gui.cpp` / `r3r_dispatch_program_gui.cpp` 都用 `GetIfValid()` 兜底），
+ * 且它是随存档写入的确定值，不影响判定与校验和的两端一致性。
+ *
+ * 调用点：`afterload.cpp` 的 `AfterLoadVehiclesPhase2(true)` 之后 —— 此刻车辆与
+ * 订单表都已解析完成，而两端（服务端读档 / 客户端加入时读同一份档）跑的是同一段
+ * 确定性逻辑，因此迁移结果逐字相同。
+ */
+void R3RDispatchPoolMigrateLegacyEntries()
+{
+	for (Station *st : Station::Iterate()) {
+		auto migrate = [](std::vector<Station::R3RStationYard::R3RDispatchPoolEntry> &pool) {
+			pool.erase(std::remove_if(pool.begin(), pool.end(),
+					[](Station::R3RStationYard::R3RDispatchPoolEntry &e) {
+						/* 已经有排程：新格式条目，判定本来就不看 host，原样保留。 */
+						if (e.schedule != Station::R3R_DISPATCH_NO_SCHEDULE) return false;
+						/* 旧格式：把 host 手上的排程烧进来，之后永久不再依赖它。 */
+						if (!Vehicle::IsValidID(e.host)) return true;
+						const Vehicle *const v = Vehicle::Get(e.host);
+						if (v == nullptr || v->orders == nullptr) return true;
+						e.schedule = v->orders->index.base();
+						return false;
+					}), pool.end());
+		};
+		migrate(st->r3r_whole_pool);
+		for (Station::R3RStationYard &yard : st->r3r_yards) migrate(yard.pool);
+	}
+}
+
+
 int Station::R3RDispatchPoolAdd(uint16_t yard, uint32_t schedule, uint16_t limit)
 {
 	std::vector<R3RStationYard::R3RDispatchPoolEntry> *const pool_ptr = this->R3RDispatchPoolRef(yard);

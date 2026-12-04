@@ -28188,3 +28188,477 @@ if (moving_front->track == TRACK_BIT_DEPOT) {
     exe 未变（`88971c1699…` / 23 950 336 B）⇒ **不重编、不移动标签**。
     错版备份 `build-release\R3R-v1.0.8-win64-2026-12-02.stale-lang.zip`。
   - **今后口径**：以旧包为基底时，`lang\*.lng` 与 `baseset\` 生成物一律从本次构建树取。
+
+## 第 537 轮（2026-12-03/04）：v1.0.8 联机 desync 复发（KI-723 / KI-724 / KI-725 / KI-726）
+
+- **触发**：玩家原话「我注意到openttd R3R补丁包出现了许多联机不同步问题，崩溃日志在C盘Docs文件夹内的OpenTTD文件夹目录下，全部都是R3R的联机不同步日志与崩溃日志」，
+  随后追问「你确认了每一份日志吗」。
+- **实际位置** `C:/Users/冯洁敏/Documents/OpenTTD`（`C:/Docs` 不存在，同第 536 轮口径）。
+- **完整输入清单（25 份日志）**：12 份 `desync-server-20261203T*Z.log` + 1 份 `crash-20261203T172153Z.log`
+  + 12 份 `inconsistency-*`（Dec 3 有 10 份，另有 2026-04-24、2026-06-27 两份旧会话）
+  + 11 份同名 `.sav`（`165206`/`170230` 无 `.sav`）+ `crash.dmp`/`.png`。
+  版本段全部 `R3R-v1.0.8`、`Build date: Dec 2 2026 03:10:34`（已含第 536 轮 KI-720/KI-721）。
+- **形态**：12 份全部 `state checksum` 不符（无 `seed`）；服务端自 15:43:08 起未重启。
+- **12 份 inconsistency 全是 desync 的副产品**：每份的 `Within context` 都是
+  `CheckCaches` + `DoCommandP ... cmd: 0xED CmdDesyncCheck`，时间比同刻 desync 晚约 1 秒；
+  触发链 = 客户端判定 desync → 服务端 `ReceiveClientError` → 发 `CmdDesyncCheck`
+  （`network_server.cpp:1401`）→ `CheckCaches()` 报错 → 写 inconsistency 报告。
+  ⇒ **不是独立故障**，排查时可忽略（但其中的缓存错见 KI-726）。
+- **12 份 desync 分两个区段（决定性读数 `Game loaded at ... (N state ticks ago)`）**：
+  - A 段 6 份（16:08、16:49、16:50、16:52×2、17:01:23）：客户端载入后已跑
+    **2 931 ~ 89 902** state tick 才失配 ⇒ 运行中途分叉，**不是**读档即分叉。
+  - B 段 6 份（17:01:46、17:02:05、17:02:29、17:02:30、17:03:01、17:03:42）：客户端载入后
+    **5 ~ 15** tick 就失配 ⇒ 每次加入必炸，读档恢复出的状态与服务器内存不一致。
+- **KI-723（中，已修）：`_r3r_loop_memo` 未入档（真实缺口，但不足以解释本轮 desync）**
+  - **事实**：`_r3r_loop_memo`（`src\train_cmd.cpp:14590`，60 tick 窗）是第 526 轮 KI-694
+    之后唯一没进 `R3DS`、却会改变模拟结果的会话态：命中时在 `ExtendTrainReservation()`
+    开头直接回放"闭环绕回起点"的失败结论（`:14633-14647`，并写回 `new_tracks`/`enterdir`），
+    `R3RSessionStateReset()`（`:18125`）读档时清空它。
+  - **修法（已落地）**：新增 `R3RDSK_LOOP_MEMO = 16` 写进 `R3DS` 稀疏块
+    （`key`+`a` = 完整 64 位键高/低 32 位，`b` = 备忘终点格，
+    `tile` = 终点轨向 8b|新轨道位 16b|进入方向 8b，`tick` = 记录时刻；
+    旧档无该 kind 由 `default:` 忽略，不升 SLV）。
+  - **顺带修掉键碰撞**：原键 `(vehicle << 29) | (tile << 4) | td` 注释称 tile 占 25 bit，
+    但 **8192×8192 地图的 TileIndex 是 26 bit**，与 vehicle 最低位重叠
+    ⇒ `(车 v, 格 T≥2^25)` 与 `(车 v+1, 格 T−2^25)` 同键，远端半张图的车会回放别的车
+    的失败结论。改为 `(vehicle << 30) | (tile << 4) | td`（16/26/4 = 46 bit）。
+  - **⚠ 降级说明（首轮结论过强，此处更正）**：它只能解释"**载入后 60 tick 内**"的失配，
+    且要求服务端恰在最近 60 tick 内记录过闭合环失败；A 段那 6 份客户端已同步
+    2 931~89 902 tick，**结构上不可能**由它造成。首轮把它写成"根因"是错的。
+- **KI-725（高，已修·已实证）：读档路径"规范化"R3R 状态，客户端与服务端从读档那一刻分叉**
+  - **实证方式（2026-12-04）**：玩家用 `desync-server-20261203T170342Z.sav` 做"读档→立刻另存"
+    得到 `compare.sav`；字节级解析（存档数值为**大端**）：
+    | 块 | 原档 | 读档再存 |
+    |---|---|---|
+    | `R3SG` | **2 行**（id=1 `orders=8` unit=9；id=2 `orders=0` unit=10） | **0 行** |
+    | `R3VP` | **22 行** | **16 行**（veh=283/284/285/355/372/373 六行消失） |
+    | `DATE` | 182611968 | 182611968（同一游戏日，"不是跑了很久"） |
+  - **现场读数（内测版专用服务器加载同一存档，入口/出口快照）**：
+    `LOAD-IN head=283: veh=283 seg=2 pri=2 star=1 …` → `LOAD-3: veh=283 seg=0 pri=1`。
+  - **机理**：服务器内存里存在"单段链仍带段 ID 与段行"的状态
+    （`[283,284,285]` 全 `seg=2`、★ 在链头、⊗ 在链尾；`[355,372,373]` 全 `seg=1`）。
+    客户端读档 → `AfterLoadVehiclesPhase2()` → `R3RRebuildCouplePriorities()`
+    → `R3RSettleChainSegments(chain,"load")` → `R3RSyncSegmentIds()`：
+    `R3RGetSegmentHeads()` 只把链头**之后**的 ★ 算作新段首 ⇒ `segs.size()==1`
+    ⇒ 走"单段"分支 ⇒ **清空全部段 ID 并 `R3RSegmentFree()` 所有行**。
+    同时读档分支还重排 `r3r_priority`、把 `orders_backup_real_index/implicit_index`
+    清成 INVALID（现场 `veh=355 bkr 0→65535`）—— 这三项**都在**
+    `R3RUpdateStateChecksum()` 里 ⇒ `state checksum` 必然失配。
+    服务端不重读存档 ⇒ 两端永久不一致 ⇒ 每个加入者都会炸（B 段 6 份 5~15 tick 内失配）。
+  - **修法（已落地，只改 `src\train_cmd.cpp`）**：读档是**状态还原**不是规范化。
+    `R3RRebuildCouplePriorities()` 开头用 `R3RVehicleHasSyncState()`（与 `R3VP` 写入判据
+    `R3RHasParkState()` 同源）判断"这条链的状态是否已随存档写入"；为真时
+    跳过 `R3RRenumberPriorities()`、跳过优先级重排、跳过 settle（含 SyncSegmentIds）、
+    不再清调用标志与两条书签。旧存档（R3VP 之前）读回全默认 ⇒ 判据为假 ⇒ 原路径不变。
+    规范化只留在提交点（耦合/解挂/车库编辑），命令驱动 ⇒ 两端同时收敛。
+  - **验证**：同一份存档重跑，19 条链读档前后逐字段对比 `chains=19 comparisons=19 diffs=0`
+    （修复前至少 6 条链被改写）。
+  - **复测判据（玩家侧）**：①同版本服务端 + 陆续加入的客户端连跑 ≥30 分钟不再产出
+    `desync-server-*.log`；②该 `.sav` "载入→立刻另存"后 `R3SG` 仍 2 行、`R3VP` 仍 22 行。
+  - **U-537-5（未定位）**：单段链为何带段 ID 与段行（服务端状态异常）。本轮修复后它不再造成
+    desync（下次提交点两端同时规范化），但应另开一轮找出漏掉提交点的那条拆分路径。
+- **KI-724（高，已修）：`NormalizeTrainVehInDepot()` 清 `orders` 未先离开共享环**
+  - `crash-20261203T172153Z.log:11`：`Assertion failed at line 1073 of src\order_cmd.cpp: v->orders == this`，
+    参数 `0x0, 0x2985dadb460` ⇒ 某张订单表的共享环里有一辆 `orders == nullptr` 的车。
+  - 调用链：`ReceiveClientError` → `DesyncCrashLog` → `MakeDesyncCrashLog` → `FillDesyncCrashLog`
+    → `CheckCaches`（`cachecheck.cpp:620`）→ `OrderList::DebugCheckSanity`（`order_cmd.cpp:1073`）。
+    即：**desync 只是触发器**，真正的破环是服务端内存里既有的不一致。
+  - 根因：`NormalizeTrainVehInDepot()`（`src\train_cmd.cpp:2186`）吸收免费车厢后，于
+    `:2253-2259` 直接 `v->orders = nullptr`；`ArrangeTrains()` 不动
+    `next_shared`/`previous_shared`，若 v 原先与别的车共享排程，它仍留在旧表的环上。
+  - 修法（已落地）：置空前，若 `v->PreviousShared() != nullptr || v->NextShared() != nullptr`
+    先 `v->RemoveFromShared()`（修正 `first_shared`/`num_vehicles` 并清环链接）；
+    单独持表的车行为不变。
+- **KI-726（中，两端同错、不直接造成 desync）：`ConsistBreakdown` 标志没跟着换头**
+  - 12 份日志两端 `CheckCaches` 逐字相同地报
+    `VehicleRailFlag::ConsistBreakdown incorrectly not set: ... vehicle 115 (60) ... wagon 23`
+    （`cachecheck.cpp:410-411`：某节车 `breakdown_ctr != 0`，链头的标志位没置）。
+  - 该标志只在故障发生那一刻打到**当时的链头**（`vehicle.cpp:2413`、`train_cmd.cpp:22801/22822`），
+    R3R 耦合/解挂换头后新链头不会补位 ⇒ 该列车不进故障限速/停车分支
+    （`train_cmd.cpp:20912`）。**两端一致，所以不是 desync 源**，属功能缺陷。
+- **未确认**：U-537-1（KI-725 已实证为 B 段根因；A 段 6 份是否同源仍未定）、
+  U-537-2（`_r3r_loop_memo` 是否曾在任何一次失配里起作用）、
+  U-537-3（KI-724 的破环是否与 KI-725 同一次换头动作）、
+  U-537-4（首份 `160820` 时两端都没有段，`VEH_TRAIN` 失配的诱因仍未知）、
+  U-537-5（单段链为何带段 ID 与段行 = 哪条拆分路径漏了提交点）。
+- **复测判据**：①双端同版本，客户端加入后连续跑 ≥ 30 分钟不再产出新的 `desync-server-*.log`；
+  ②不再出现 `v->orders == this` 断言崩溃；
+  ③该 `.sav` "载入→立刻另存"后 `R3SG` 仍 **2 行**、`R3VP` 仍 **22 行**（修复前是 0 / 16）；
+  ④若仍 desync，先看 `R3R state:` 里 `seg=` / `pri=` 是否两端一致。
+- **构建自证（内测树）**：只改 `src\train_cmd.cpp`；手动 `INCLUDE/LIB/PATH` 后直调 ninja：
+  `[2/3] train_cmd.cpp.obj` → `[3/3] Linking CXX executable openttd.exe`，`RC=0`，
+  `warning C`/`error C` 0；源码 02:05:38 → obj 02:06:12 → `build\openttd.exe` 02:06:17
+  （53 296 128 B）；`ReadLints` 0。**发布树未编**。
+  ⟶ **KI-725 落地后重编**（03:30:40，53 296 128 B，同样 `RC=0`、`error C|warning C` 0）；
+  诊断用的临时探针（`R3RLoadDump`）已在验证后删除，源码内不留探针。
+  运行期验证方式：`openttd.exe -D -g <sav> -c <临时cfg>` 加载同一存档，19 条链入口/出口快照
+  `diffs=0`（修复前至少 6 条被改写）；8192² 图约 90 秒。
+- **备忘**：`R3R_mp_desync_round537_memo.md`（§九 是完整清点与更正）。
+
+### 第 537 轮续（2026-12-04）：其它 desync 隐患审计（只读，未改码）
+
+- **触发**：玩家原话「目前我仍在思考有无其它不同步的隐患，你觉得有吗」。
+- 完整分级见 `R3R_mp_desync_round537_memo.md` §十一。
+- **KI-727（中，已修）：调度池与分配规则程序未进 `R3RUpdateStateChecksum()`**
+  - 池条目 `host` / `limit` / `issued` / `schedule` / 规则三元组，以及
+    `R3RDispatchInstruction` 程序，全部是硬模拟量（`issued` 决定能否领取、
+    `schedule` 决定领哪张表、程序决定领表资格），却**一个都没**进校验和
+    （`src/train_cmd.cpp` 的 `R3RUpdateStateChecksum()` 只覆盖车字段、段表、会话表、孤儿表）。
+  - 后果形态 = **真分叉但不报 desync**：`R3RDispatchPoolAcquire()` 领取失败时列车原地等待、
+    不消耗随机数 ⇒ 其他坐标/资金/日期/随机数可以逐字相同，原生判据看不出，日志也不产出。
+  - **修法（已落地，只改 `src\train_cmd.cpp`）**：`R3RUpdateStateChecksum()` 末尾新增
+    `Station::Iterate()` 遍历（跳过四种池/程序/检修所全空的站）：整站池与各场池逐条收
+    `schedule/issued/limit/host/rule_var/rule_op`，场级收 `shared_with`/`is_workshop`，
+    程序逐条收 `kind/var/op/result/value/extra`。顺序确定（Station 按池索引、场/池/程序按 vector 序）。
+    `R3RWriteDesyncSummary()` 新增 `pool st=… yard=… sched=… issued=… limit=… host=… rule=…` 段，
+    让分叉"看得见哪里不一样"。
+  - **更正一条首轮推断**：曾担心 `R3RUnpackPool()` 的 `issued = min(iss, limit)` 会把 5/3 读成 3/3 ——
+    **不成立**。`r3r_dispatch_pool_capacity` 上限就是 256（`src/table/settings/game_settings.ini:119-120`），
+    `R3RDispatchPoolSetLimit()`（`station_cmd.cpp:2406-2407`）在命令路径已把 `issued` 压到 `limit`
+    ⇒ 内存里恒有 `issued <= limit <= 256`，读档钳制对合法存档无损，保留作损坏存档防御。
+  - **验证**：编译 `RC=0`、`error C|warning C` 0；内测版专用服务器加载 8192² 存档（站点数千）
+    运行 95 秒不崩、无新 desync/crash 日志。**双端 A/B 未做**（沙箱起不了第二实例 + 客户端）。
+  - 复测判据：①正常联机 ≥30 分钟不出现由池引起的假 `sync_err`（若出现，按日志 `pool st=` 行回退该项）；
+    ②人为只改一端某场的 `issued`/规则，应在下一帧失配且日志出现对应 `pool st=` 行。
+- **REG-537-6（中，已修）：`R3RDispatchPoolEntry::host` 是裸 `VehicleID`，无 generation**
+  - **先更正上一轮的判断**：原写"车卖掉后 ID 被复用 ⇒ 池条目把**已发给某车**算到新车头上，
+    `issued` 少还/多还"——**这条是错的**。`R3RDispatchPoolAcquire()`（`station_cmd.cpp:2681-2689`）
+    与 `Release()`（`:2701-2709`）都按 `R3RDispatchEntryScheduleIndex(e)` 匹配条目后直接
+    `e.issued++/--`，**只看排程，与"哪辆车"无关**；`issued` 属于池条目，不记在 host 头上。
+  - **真实问题（范围窄但成立）**：`host` 只在
+    `R3RDispatchEntryScheduleIndex()`（`:2282-2289`）里作为**旧格式条目的排程兜底**——
+    `e.schedule == R3R_DISPATCH_NO_SCHEDULE` 时用 `host->orders` 反推。
+    `R3RDispatchPoolAdd()`（`:2376-2382`）**总是**写 `e.schedule`（入参先经
+    `R3RDispatchScheduleUsable()` 校验）⇒ 只有第 428 轮（KI-621）之前的存档条目会走兜底。
+    失效链：host 车被卖掉 ⇒ `IsValidID()` 为 false ⇒ 条目不可用、被 prune（正确）；
+    **但池索引被复用到新车时**，`IsValidID()` 为真、`Vehicle::Get()` 返回另一列车
+    ⇒ 旧条目**静默绑定到新车的排程**，既不被 prune 掉，还会让不相关的列车领到它。
+  - **为什么不引入 generation**：`VehicleID` 是 `PoolIDTraits<uint16_t,...>`，全库没有世代概念；
+    给单字段加世代要动 `station_base.h`（全量重编）且与上游语义冲突。
+  - **修法（已落地）**：`station_cmd.cpp` 新增
+    `R3RDispatchPoolMigrateLegacyEntries()`：读档后对每个池条目，
+    `schedule == NO_SCHEDULE` 时用 host 反推并**烧进 `e.schedule`**；反推失败则**丢弃条目**
+    （等价于 prune，而不是留一个会被 ID 复用唤醒的悬空条目）。`e.host` 保持原值
+    （只剩显示用途，两端取值相同，不影响校验和）。
+    调用点：`sl/afterload.cpp` 的 `AfterLoadVehiclesPhase2(true)` 之后
+    （此刻车辆与订单表都已解析；用 extern 声明避免改 `src\*.h`）。
+  - **验证**：`[2/3] station_cmd.cpp.obj` → `[3/3] Linking`，`RC=0`、`error C|warning C` 0；
+    专用服务器加载 8192² 存档跑 95 秒不崩、`Documents\OpenTTD` 无新日志。
+    **诚实记录**：该存档由 v1.0.8 写出、条目已带 `schedule` ⇒ 迁移在其上是空操作，
+    **未取得"迁移确实改了数据"的运行期证据**（需要第 428 轮之前的存档才能复现）。
+  - **复测判据**：①老档（或把某条目 `schedule` 改成 `NO_SCHEDULE`）载入后另存，
+    该条目 `schedule` 应变成具体值；②先卖掉 host 车再存档，该条目应消失而非留着等复用。
+- **REG-537-7（流程，建议，未落地）：R3R 会话态"默认不入档"是系统性风险**
+  - 第 526 轮补 11 张表、第 537 轮补 `_r3r_loop_memo`，说明每次新增状态都默认 NOSAVE。
+  - 两个方向都会漏：①漏入档 ⇒ 加入者与服务端分叉（有声）；②漏进校验和 ⇒ 分叉无声。
+  - 建议（需玩家拍板）：在 `ResetSaveloadData()` 建立"R3R 会话态清单"，新增 static 容器必须登记，
+    `R3RUpdateStateChecksum()` 用同一张清单驱动；漏登记变成启动期显式失败而非线上 desync。
+- **KI-728（中，已修）：`CmdMakeSegment` / `CmdDemoteSegment` 改 ★ 但不进提交点（= L-8 根因）**
+  - **取证（11 份存档时间序列，见备忘 §13.5）**：
+    `160820` R3SG 0 行 → `164903` 2 行 → `170123` 4 行 → `170342` 2 行；
+    且**每条链在存档里只有一个 `seg` 值**（111..280=4、266..268=3、283..285=2、355..373=1）
+    ⇒ 4 条链全部是"单段却带 ID 与段行"，属**系统性**异常（设计规定单段应为
+    `R3R_SEGMENT_NONE` 且不建行）。
+  - **关键推论**：`R3RSegmentAlloc()` 的唯一调用点是 `R3RSyncSegmentIds()`（`train_cmd.cpp:6293`），
+    且只在 `segs.size() >= 2` 时 alloc ⇒ 这 4 条链**都曾有过第二个 ★**；
+    之后 ★ 消失却**没有 settle**，所以单段清理分支（`segs.size()<2` ⇒ 清 ID + `R3RSegmentFree()`）
+    永不触发。
+  - **已排除**：couple / decouple-v / decouple-u / depot-edit（对 src_head+dst_head 两条）/ sell /
+    clone / load / 模板替换 —— 全部调用 `R3RSettleChainSegments()`（grep 调用点 + 逐一核对作用域）。
+  - **⇒ 根因**：`CmdMakeSegment`（`vehicle_cmd.cpp:686`）与 `CmdDemoteSegment`
+    （`:770`、`:834`）是**唯一**直接增删 ★ 却不进提交点的命令族。
+  - **修法（已落地）**：`train_cmd.cpp` 新增非 static
+    `R3RSettleAfterSegmentMarkerEdit(Train *)` → `R3RSettleChainSegments(chain, "segment-edit")`；
+    `vehicle_cmd.cpp` 顶部手写 extern 声明，三处 Execute 分支末尾各补一次调用。
+    只改 `.cpp`，未碰 `src\*.h`（避免 KI-183 全量重编）。
+  - **验证**：`[2/4] vehicle_cmd.cpp.obj` → `[3/4] train_cmd.cpp.obj` → `[4/4] Linking`，
+    `RC=0`、`error C|warning C` 0；`findstr /m /c:segment-edit build\openttd.exe` **命中**；
+    专用服务器加载该 L-8 现场存档跑 95 秒不崩、无新 desync/crash 日志。
+    **GUI 复现未做**（沙箱无法操作界面）。
+  - **复测判据**：①对带 L-8 残留的链点一次「取消段」再存档 ⇒ 对应 `R3SG` 行消失、
+    `segment_id` 归 0；②「设为段」→「取消段」→ 存档，`R3SG` 不残留行。
+  - **注意**：本修法只保证"今后不再产生"L-8 形态；**存量**残留（旧存档里的 4 行）
+    仍由下次 settle 或读档（KI-725 的 `keep_saved_segment_state` 会原样保留！）
+    处理 —— 即旧档里的异常行会继续留着，直到该链再经历一次命令提交点。
+    这是有意为之：读档不改状态是 KI-725 的要求。
+- **KI-729（中，已修）：`_r3r_loop_memo` 存了档却没进 `R3RUpdateStateChecksum()`（= L-13）**
+  - **性质**：与 KI-727 同一类漏洞的重复 —— KI-723 做了"入档"那一半，"可检出"那一半没做。
+    该表命中时 `ExtendTrainReservation()` 直接回放失败结论并写回 `new_tracks`/`enterdir`，
+    **改变模拟结果**；两端在此分叉时坐标/资金/随机数仍可逐字相同 ⇒ **无声分叉**。
+  - **修法（已落地，只改 `src\train_cmd.cpp`）**：`R3RUpdateStateChecksum()` 末尾追加该表
+    （`unordered_map` 先取键排序；收键 + 终点格/轨向/进入方向/新轨道位 + tick，标记 0x27/0x28/0x29）。
+    键是确定的 64 位值、值是同步量 ⇒ 同状态必得同内容，不会产生假 desync。
+  - **验证**：`[2/3] train_cmd.cpp.obj` → `[3/3] Linking`，`RC=0`、`error C|warning C` 0；
+    `src\train_cmd.cpp` 05:04:54 → `build\openttd.exe` **05:06:48**。
+- **REG-537-8（已修）：desync 摘要对 10 张表只给规模、不给行（= L-14）**
+  - **原状**：`R3RWriteDesyncSummary()` 逐行打印的只有 `seam`/`commit_fail`/`wait_heals`/
+    `couple_enter`/`pool`；其余 10 张**只有计数** ⇒ 若 desync 落在其上，
+    日志只能说"数量不同"，指不出哪个 key。
+  - **修法（已落地，只改 `src\train_cmd.cpp`）**：
+    ①10 张会话表全部改为逐行（`waiter_purged`/`force_replan`/`just_reversed`/`autoreserve`/
+    `no_target`/`wbar`/`pair_scan`/`pair_verdict`/`depot_self_release`/`partial_reserve`/
+    `orphan_seen`）；②**车辆行追加原生状态** `spd/ord/dest/real/impl/tt/tile/st`
+    —— 针对 `160820`/`170123` 那种"两端 R3R 摘要逐行相同、却在 VEH_TRAIN 子帧失配"的情况，
+    此前一个字都没打。
+    四张 `unordered_map` 先排序再打印 ⇒ 两端输出可直接逐行 diff；各表共用
+    `MAX_ROWS=60` 预算并打 `... N more <表名>`，报告体积有界。纯只读格式化，
+    不进 tick、不改判定。
+  - **必须先实测的理由**：`fmt::format_to` 参数匹配不是编译期检查；若不符，
+    崩溃会发生在**写 desync 报告的那一刻**（用户真遇到不同步时连日志都没有）。
+    因此加了临时验证钩子实测 `165205` 存档，确认 57 行输出格式全对、
+    会话表行数与计数吻合后**已删除钩子**（`grep` = 0），重编并复测无残留写出。
+  - **验证**：`[3/4] train_cmd.cpp.obj` → `[4/4] Linking`，`RC=0`、`error C|warning C` 0；
+    `build\openttd.exe` **06:54:08**（53 335 040 B）；`ReadLints` 0；
+    加载 `165205` 存档 95 秒不崩、无新日志。
+  - **边界**：本轮**没有**让 3 份未结案日志变清楚（它们是过去产生的，重跑不重现），
+    价值在下一次复现。摘要仍不覆盖：地图预留位图、信号状态、
+    `OrderList::num_vehicles`（KI-732 嫌疑量）、段行 `name`。
+- **KI-730（中，已修）：四处「时间窗字段」随存档写入、决定分支，却不进校验和（= L-15）**
+  - 系统性排查（四个入档入口 `R3VP`/`R3SG`/`R3DS`/`SYRD` 逐字段对照，见备忘 §十六）
+    发现 L-5、L-13 之外的**同一类**遗漏，共四处：
+    | 表 | tick 决定的分支 | 位置 |
+    |---|---|---|
+    | `_r3r_pair_verdict[k].tick` | `r3r_verdict_fresh`：过期就重扫、弃用缓存结论 | `train_cmd.cpp:16969-16971` |
+    | `_r3r_depot_self_release[k].tick` | 256 tick 窗过后，自己的库格预留不再当免障碍 | `:13918` |
+    | `_r3r_couple_partial_reserve[k].tick` | 512 tick 窗，决定这份"部分预留"还认不认 | `:13959`/`:13971` |
+    | `r3r_orphan_seen[key].tick` | `_tick_counter - tick < 2` ⇒ 本轮跳过（要求上一 tick 也无主） | `pbs.cpp:655` |
+  - **为什么是遗漏而非设计**：同一个函数里 `_r3r_pair_scan_tick[k]` 与
+    `_r3r_decomp_seams` 的 tick 都早就收进来了，只有这四处漏掉。
+  - **修法（已落地，只改 `src\train_cmd.cpp`）**：四处各补一行 `UpdateStateChecksum`，
+    独立标记 0x2A/0x2B/0x2C/0x2D 避免位重叠。四点都是 `_tick_counter` 派生的同步量
+    ⇒ 同状态必得同值，不会产生假 desync。
+  - **验证**：`[2/3] train_cmd.cpp.obj` → `[3/3] Linking`，`RC=0`、`error C|warning C` 0；
+    三件套源码 05:21:06 → obj 05:21:24 → exe **05:21:28**（53 301 760 B）；
+    专用服务器加载 8192² 存档 95 秒不崩、无新日志。
+- **L-16（已修）：`R3RWaitBarrierState::released` 是死字段**
+  - `grep` 全 `train_cmd.cpp`：只有结构声明与 R3DS 的存/取三处，**没有任何读点** ⇒
+    恒 false，不影响判定、不影响校验和。
+  - **修法（已落地）**：删字段；R3DS 写入端去掉 `| (bs.released ? 4u : 0u)`
+    （bit 2 保留为 0 以维持位布局）；读档端去掉 `(rec.b & 4u) != 0`；摘要去掉 `rel=`；
+    连带修正 `_r3r_wbar_state.emplace(...)` 的初始化列表（四处 → 三处）。
+  - **不升 SLV**：那一位写出去本来就是 0，旧档残留也只被忽略。
+- **KI-735（中，已修）：`ConsistBreakdown` 不跟换头（L-9）+ 死字段清理（L-16）+ 3 张链头列表残留（L-17）**
+  - **L-9**：该标志只在故障发生那一刻打到**当时的链头**（`vehicle.cpp:2413` 的 `First()`、
+    `train_cmd.cpp:23416/23437`）。R3R 换头后新链头不补 ⇒ `cachecheck.cpp:410-411`
+    每次 CheckCaches 都报错（12 份 desync 日志两端都出现，故不产生 desync），
+    且 `HandlePossibleBreakdowns()`（`:21527`）永不被调用、该列车不进故障限速。
+    **修法**：`Train::ConsistChanged()` 主循环收尾处扫描全链，任一节 `breakdown_ctr != 0`
+    ⇒ 给链头置位。**只置位不清除** —— 置位来源不止引擎故障
+    （`vehicle.cpp:2413` 对任意车都 `First()->flags.Set`），按 cachecheck 的窄口径清除会误清。
+  - **L-17（后 3 张）**：`waiter_purged` / `just_reversed` / `couple_autoreserve` 的
+    insert/erase 全在 `TrainLocoHandler()`（只对链头跑），残留行 key 不再是链头就永不消费、
+    永不清除。逐表判断后**只清这三张**（危害分别是：跳过首次停驻清理致 stray 预留、
+    吃掉掉头保护、不该预留时强行预留）；`force_replan`/`commit_fail`/`no_target`/`wait_heals`
+    属"重试计数"，残留无害，**有意保留**。
+  - **L-16**：删除死字段 `released`（见上）。
+  - **验证**：三项一次编译 `[2/3] train_cmd.cpp.obj` → `[3/3] Linking`，`RC=0`、
+    `error C|warning C` 0（中途一次 C2440：`R3RWaitBarrierState{order_index,false,false,false}`
+    多一个初始值，已修）；`src\train_cmd.cpp` 17:56:57 → obj 17:57:12 →
+    `build\openttd.exe` **18:00:18**；分别加载 `crash-20261203T172153Z.sav` 与
+    `desync-server-20261203T170342Z.sav` 各 100 秒不崩、无新增日志；`ReadLints` 0。
+  - **边界**：L-9 只补"新链头"，**未清理旧链头上的残留位**（旧链头若仍带该位，
+    它那段会被 `ConsistNeedsRepair()` 误判）——已知的更小瑕疵，本轮未动。三项均未双端实测。
+- **KI-731（流程，已部分落地）：`R3DS` 的"入档"与"进校验和"两处登记会不同步（= L-11）**
+  - **问题**：L-5（调度池）、L-13（闭合环备忘）、L-15（四处 tick）是同一个漏法 ——
+    新增状态时写了 `R3DS` 却忘了 `R3RUpdateStateChecksum()`，于是两端分叉**无声**。
+    三次都是偶然撞见，说明需要机制而不是记性。
+  - **为什么做不到全自动**：C++ 无反射，23 个文件级 static 容器分散在
+    `train_cmd.cpp`(22) 与 `pbs.cpp`(1)，编译器无法枚举"所有 R3R 会话态"。
+  - **能做的一半（已落地）**：三个静态位集 + 一次体检 ——
+    `_r3r_saved_kinds`（`R3RAppendDesyncRow()` 置位）、
+    `_r3r_checksum_kinds`（`R3RUpdateStateChecksum()` 开头显式登记 16 个 kind）、
+    `_r3r_coverage_missing = saved & ~checksum`（`Save_R3DS()` 末尾，仅联机）。
+    非 0 时 `R3RWriteDesyncSummary()` 打印
+    `coverage: MISSING from checksum, kind=N`。
+    **服务端每次自动存档都会重算** ⇒ 等于给联机会话装了周期性体检。
+  - **只查一个方向的原因**：`saved & ~checksum` = "入了档却检不出"（危险）；
+    反方向多为误报（如 `r3r_parked` 本就不该入档），危害小。
+  - **抓不到的**：**既没入档、也没进校验和**的新表 ⇒ 只能靠清单纪律：
+    ①`R3RDesyncStateKind` 枚举处注明；②`R3RUpdateStateChecksum()` 开头的覆盖位集清单
+    （注释写明"不要补位而不写实际遍历"）；③`R3RSessionStateReset()` 的 20 个 `clear()`。
+  - **验证**：`[2/3] train_cmd.cpp.obj` → `[3/3] Linking`，`RC=0`、`error C|warning C` 0；
+    三件套 05:28:11 → 05:28:33 → exe **05:28:36**；
+    `findstr /m /c:coverage: build\openttd.exe` 命中；专用服务器加载 8192² 存档 95 秒不崩。
+  - **未做**：故意漏登记一个 kind 的负向实验（需临时改码再回滚，且沙箱无法触发联机存档）。
+- **KI-732（已证伪）：`OrderList::num_vehicles` 漂移 ⇒ `IsShared()` 分叉**
+  - **证伪（2026-12-04，静态排查，见备忘 §23）**：
+    `num_vehicles` 的全部写入点已穷举（`AddVehicle()` 唯一增点，只由
+    `Vehicle::AddToShared()` 调用；`RemoveVehicle()` 唯一减点；
+    `Initialize()` 重算；`CopyOrderListContents()` 复制；`FreeChain()` 移交时置 1），
+    而 `OrderList::DebugCheckSanity()`（`order_cmd.cpp:1052-1075`）**每轮 CheckCaches
+    都同时校验 `first_shared` 环与 `num_vehicles`**。
+    若它真在服务端漂移，**下一次 CheckCaches 就会断言**；但 12 份 desync 日志里
+    只有 crash 那一份触发断言，其余 11 份的 CheckCaches 都正常
+    （只报 `ConsistBreakdown`）⇒ 165205 那一刻服务端 `num_vehicles` **是自洽的**，
+    `IsShared()` 不会因漂移而与客户端不同。
+  - ⇒ **165205 的根因仍未定位**，本条不再是候选。
+  - **状态降级说明（2026-12-04 晚）**：原列为"U-537-4 首个强候选"，但玩家现场回忆表明
+    165040 与 165205 是**两次不同操作**的结果，不是同一次"控制段翻转"的两端；
+    165040 已由 **KI-733** 解释。本条现在只针对 **165205**（玩家原话：
+    「我把268拖到111前面来合链，然后除了服务端（本机，同时也是host，非dedicated）
+    之外的所有客户端都同步错误了」）。
+  - **日志佐证**：`165205` → 客户端 #5「冻鱼」；`165206` → 客户端 #9「套局赣段」
+    ⇒ **至少两个不同客户端都报**，与玩家回忆吻合；两份日志的 server 段一致。
+  - **触发**：玩家 2026-12-04「那六份"运行半小时才炸"的日志你可以研读，但我目前不太想加探针，
+    而更希望你描述现象加我回忆现场的形式推导出问题」。
+  - **决定性读数（165205 / 165206）**：两份日志 `Command Log` 前两条**逐字相同** ——
+    `1924-07-14, 5, 1, 00024E2E | ----m--n-- | client: 0 | cmd: 02F CmdMoveRailVehicle | 111, 268, 1`，
+    **失配帧 `00024E2E` 上就压着这条命令**；`165206` 只多一条 `CmdDesyncCheck`。
+    两端摘要：服务端 `veh=111 pri=1` / `veh=266 pri=2 fol=4 own=111 borrowed=1` /
+    `seg1 orders=0, seg2 orders=4`；客户端 `veh=111 pri=2` / `veh=266 pri=1` 无借用 /
+    `seg1 orders=5, seg2 orders=0` —— **完全相反**。
+    而这是两个**不同客户端**（#5 冻鱼、#9 套局赣段），彼此一致、都与服务器相反。
+  - **⇒ 推理支点**：命令流相同、链结构相同、随机数相同，两个独立客户端却与服务端相反
+    ⇒ 分叉不在"哪个客户端算错"，而在**执行该命令时读到了服务端与客户端不同的输入**。
+  - **机制（H-537-D，静态已确认三处）**：
+    1. `R3ROrderListOwnedInChain()`（`train_cmd.cpp:7463-7480`）对"借用态但无跟随指针"的判据读
+       `ol->IsShared()`；
+    2. `IsShared()` 就是 `num_vehicles > 1`（`order_base.h:1852`），而
+       **`num_vehicles` 是 `NOSAVE`**（`order_base.h:1692`）——
+       服务端靠 `AddVehicle`/`RemoveVehicle` **增量**维护（`order_cmd.cpp:1015`），
+       客户端读档时由 `OrderList::Initialize()` **沿共享环重算**；
+    3. `OrderList::FreeChain()` 的**移交正常分支不修正 `num_vehicles`**：
+       `DeleteVehicleOrders()` 里 `v->orders = nullptr`（不调 `RemoveVehicle`）+
+       `FreeChain()` 发现还有别的车在用时直接 `return`，只在"跟随者接管"那一支才置 1
+       ⇒ 服务端**多算 1 且永不回正**。
+    ⇒ 服务端 `IsShared()` 恒 true ⇒ 判"仍有人拥有" ⇒ **继续借用**；
+    客户端重算得正确值 ⇒ 判"孤儿" ⇒ **归还**。**客户端永远对、服务端永远错**。
+  - **为什么能解释"跑半小时才炸"**：漂移**累积**，每次卖车/拖拽 +1，
+    直到某张表跨过 `num_vehicles > 1` 的判据边界，行为才翻转；
+    之前几十万 tick 里该差异**不改变任何判定** ⇒ 校验和一直相同。
+  - **为什么躲过了本轮所有修复**：它是**上游 `OrderList` 的派生量**，不是 R3R 状态 ⇒
+    §十七 的"逐字段对照 R3VP/R3SG/R3DS/SYRD"扫不到；也不在 `R3RUpdateStateChecksum()` 视野里；
+    更不是读档丢失（客户端读档反而被修正），所以 KI-725 也不涉及。
+  - **同时解释 170123**：两端 `R3R state:` 摘要**逐行相同**却 `VEH_TRAIN` 失配 ——
+    `num_vehicles` 既不在摘要也不在校验和里，两端 R3R 字段一样但 `IsShared()` 不同
+    ⇒ 该 tick 借用/归还分支不同 ⇒ 车辆 tick 即分叉。
+  - **状态**：**待验证**。不加探针的验证路径见备忘 §18.7/§18.8
+    （静态列全"直接改 orders 指针"的位置 + 玩家回忆现场）。
+  - **修法方向（未落地）**：①让 `FreeChain()` 移交分支修正 `num_vehicles`（治本）；
+    ②R3R 判据**不再依赖派生量 `IsShared()`**，改为直接扫链上持有者（与
+    `R3ROrderListOwnedInChain` 已有的扫描同源）。
+- **KI-733（高，已修）：入档的挂接流程会话表「服务端会 erase、客户端不会」⇒ 陈旧记录永久残留（= U-537-4 的 A 段根因）**
+  - **触发**：玩家 2026-12-04 现场回忆 ——「165040 的失同步后果是我读档的时候眼前立刻给我
+    摆上一个只有一份"参考结束"命令的蒸汽机车（不是268或111，而是 veh44-46）」。
+    （"参考结束"= `STR_ORDER_R3R_COUPLE_END`，即 `OT_COUPLE_END`。）
+  - **决定性读数**（同一批车 veh=44）：
+    | 日志 | 服务端 | 客户端 |
+    |---|---|---|
+    | `164903` 16:49:03 | `couple_enter=1 pair_scan=1 pair_verdict=1` + `veh=44 tick=121192` | **完全相同** |
+    | `165040` 16:50:40 | `couple_enter=0 pair_scan=0 pair_verdict=0` | `couple_enter=1 pair_scan=1 pair_verdict=1` + `veh=44 tick=121192` |
+    ⇒ 16:49:03→16:50:40 之间**服务端把三条记录清掉了，客户端一条没清**。
+    而两端 `veh=44` 的 R3R 字段（`seg/pri/fol/bak/bkr/bki/borrowed`）**逐字相同**
+    ⇒ 差异不在车辆状态，在**会话表**。
+  - **机理**：这三张表（`R3RDSK_COUPLE_ENTER/PAIR_SCAN/PAIR_VERDICT`）只在
+    "这列车正在去挂接 / 正在被挂接"时有意义；服务端的 erase 全在流程结束处 ——
+    `DecoupleTrain()`（`train_cmd.cpp:9795`）、耦合路径（`:11761`/`:12639`）、
+    `R3RUnpairCoupleTargets()`（`:12840`）。而配对锁
+    `r3r_couple_target`/`r3r_couple_requester` **不入档** ⇒ 读档后
+    `R3RHasCouplePair()` 恒 false ⇒ 客户端连 `R3RUnpairCoupleTargets()` 都无法触发
+    ⇒ 记录**永久残留**（`veh=44` 带着 18 500 tick 前的陈旧戳）。
+  - **后果**：`_r3r_couple_enter_tick` 的 tick 决定挂接优先权
+    （`R3RGetCoupleEnterStamp()`）⇒ 两端对"谁该等"判断不同；且三张表都在
+    `R3RUpdateStateChecksum()` 里 ⇒ 失配被报出。玩家看到的"命令被抹除"是表象：
+    那列车实际停在 `OT_COUPLE_END` 上（`R3RIsCoupleAirOrder()` 对 COUPLE_END 自身返回
+    true，`R3RSkipCoupleAirRanges()` 在表只剩这一条时无处可推）。
+  - **修法（已落地，只改 `.cpp`）**：`train_cmd.cpp` 新增
+    `R3RPruneStaleCoupleSessionRows()`，读档后（`afterload.cpp` 的
+    `AfterLoadVehiclesPhase2(true)` 之后）对三张表逐 key 过滤：
+    车不存在 或 `current_order` 不是 `OT_GOTO_COUPLE` ⇒ **erase**；
+    仍在挂接中的保留（tick 与存档一致，两端相同）。
+  - **验证**：`[3/4] train_cmd.cpp.obj` → `[4/4] Linking`，`RC=0`、`error C|warning C` 0；
+    源码 06:17:06/06:17:14 → obj 06:18:19 → exe **06:20:35**；
+    专用服务器加载 **`165040` 现场存档本体**跑 95 秒不崩、无新日志。
+    **双端 A/B 未做**（沙箱限制）。
+  - **复测判据**：①用新 exe 做服务端加载 `165040` 存档、客户端加入后，
+    两端 `session:` 的 `couple_enter` 应相同（不再"客户端 1 / 服务端 0"）；
+    ②`veh=44` 不应只剩一条（参考结束）而停住。
+- **L-17（中，静态已判定为真实风险，未修）：另外 6 张会话表同样"服务端清、客户端不清"**
+  - 表：`_r3r_waiter_purged` / `_r3r_just_reversed` / `_r3r_couple_autoreserve` /
+    `_r3r_couple_commit_fail` / `_r3r_couple_no_target` / `_r3r_couple_wait_heals`。
+  - **静态判定（2026-12-04，见备忘 §22）**：它们的 insert/erase 全在
+    `TrainLocoHandler`（`train_cmd.cpp:21447`）与 `TrainCoupleHandler` 里，
+    而这两个函数**只对链头跑**，判据一律用 `consist->index` 去 find/erase。
+    ⇒ **残留行的 key 一旦不再是链头（被并入别的链/成了链中段），
+    那行既不消费也不清除 ⇒ 永久残留**；服务端在它还是链头时就已经 erase 过。
+    与 KI-733 **完全同构**，只是触发条件从"流程已结束"变成"已不是链头"。
+  - **不修的原因**：套用 KI-733 的过滤需要**逐表定判据** ——
+    `commit_fail`/`no_target`/`wait_heals` 是失败计数，清掉可能让该车重试次数重置
+    （可能好也可能让它多绕圈）；`autoreserve` 清掉会让它不再自动预留。
+    不能一刀切，需单独判断语义后再改。
+- **更正 §18 的 H-537-D**：`num_vehicles` 漂移的推断**证据不足**（165040 已由 KI-733
+  解释；165205 仍是独立问题，见下）。
+- **第 537 轮 · 全部日志结案状态（2026-12-04，回答"是否都有明确根因"）**
+  - **结论：没有全部结案。** 完整表见 `R3R_mp_desync_round537_memo.md` §二十。
+  - **已证根因（7 份 desync）**：
+    - `165040` → **KI-733**（唯一一份 session 表两端不同：`couple_enter` 服务端 0 / 客户端 1）；
+    - `170146`/`170205`/`170229`/`170230`/`170301`/`170342` → **KI-725**
+      （客户端载入后 5~15 tick 即失配，`R3SG` 服务端 4/2 行 vs 客户端 2/0 行；
+      已用 `compare.sav` 实测"读档把 2 行清成 0 行"）。
+  - **有候选待验证（2 份）**：`165205`/`165206` → **KI-732**
+    （合链命令当场执行、控制段相反、两个不同客户端 #5/#9 同时报）。
+  - **未定（3 份）**：
+    - `160820`（16:08，`VEH_TRAIN`，52258 tick）—— 当时**还没有任何段**，
+      两端 `R3R state:` 只有 session 两行且**完全相同** ⇒ 分叉在 R3R 可见状态之外；
+    - `164903`（16:49，`FRAME_DONE`，60624 tick）—— 形态像 KI-725，但客户端已跑 6 万 tick，
+      无法从日志判断段是在客户端载入（16:21:14）之前还是之后创建的 ⇒ 不能简单归因；
+    - `170123`（17:01，`VEH_TRAIN`，17858 tick）—— 两端 `R3R state:` **逐行相同**却失配。
+  - **崩溃 1 份**：`crash-20261203T172153Z` → **KI-724 已修，但属推断非证实** ——
+    日志只有 `v->orders == this`、参数 `0x0, 0x2985dadb460`，**没有车辆号/表号**，
+    无法确定是 `NormalizeTrainVehInDepot()` 还是 `DeleteVehicleOrders()` /
+    `R3RReturnBorrowedOrders()` 中的某一处。
+  - **inconsistency 12 份**：10 份是 Dec 3 desync 的副产品（根因跟随对应 desync）；
+    2 份旧会话（2026-04-24 / 2026-06-27）是 `GrfID was already added` 的 gamelog 重复登记，
+    **与 R3R 无关**。
+  - **3 份未定的共同线索**：2 份是 `VEH_TRAIN` 子帧（车辆 tick 内部就分叉）
+    且摘要相同 ⇒ 分叉在原生车辆状态或 R3R 未纳入摘要的量里，**尚无一条已证**。
+- **KI-734（高，已修）：KI-724 的修复条件不全 —— `NormalizeTrainVehInDepot()` 仍会留下悬空 `first_shared`**
+  - **来源**：KI-732 静态排查的副产品（见备忘 §23.2）。
+  - **问题**：上一轮加的守卫是
+    `if (v->PreviousShared() != nullptr || v->NextShared() != nullptr) v->RemoveFromShared();`
+    —— 只看"环上有没有邻居"，**漏了最常见的一支**：
+    `num_vehicles == 1 && first_shared == v && Previous/NextShared 都为 nullptr`
+    （单成员表的主人）。此时守卫为假 ⇒ `v->orders = nullptr` 照常执行 ⇒
+    `first_shared` 仍指着 v 而 v->orders 已是 0 ⇒ `DebugCheckSanity()` 在
+    `assert(v->orders == this)` 处失败，参数正是 **`0x0, <表指针>`** ——
+    与 `crash-20261203T172153Z.log` 的 `0x0, 0x2985dadb460` **逐字同形**。
+  - **第二处**：`u->orders = orders_to_move;` 是**直接赋值**，绕过 `AddToShared()`；
+    v 被摘下来后那张表可能变成"无主"（`first_shared == nullptr`）或"u 引用但不在环上"。
+  - **修法（已落地，只改 `src\train_cmd.cpp`）**：
+    ①守卫加上第三个条件 `v->orders->GetFirstSharedVehicle() == v`；
+    ②补齐接管后的自洽 —— 无主表调 `moved->Initialize(u)`（与
+    `CmdR3RAssignSchedule()` 采纳无主表同口径，不会重复登记目的地）；
+    仍有其他成员则 `u->AddToShared(moved->GetFirstSharedVehicle())` 入环。
+    `first_shared`/`num_vehicles` 在 `order_base.h` 里是 **private**，所以全部走公开 API。
+  - **验证**：`[2/3] train_cmd.cpp.obj` → `[3/3] Linking`，`RC=0`、`error C|warning C` 0；
+    `src\train_cmd.cpp` 17:47:09 → `build\openttd.exe` **17:49:57**；
+    专用服务器加载 **`crash-20261203T172153Z.sav`（崩溃现场本体）** 跑 100 秒不崩，
+    `Documents\OpenTTD` 无新增 crash/desync 日志；`ReadLints` 0。
+  - **边界**：仍不是对崩溃根因的"证实"，而是"把静态上唯一还能违反该不变式的两条路径都堵上"。
+    日志没有车辆号/表号，无法回头确认当时走的是哪一支。**未新增探针**。
+- **重申未修**：U-537-5 的"哪一次具体操作"未 100% 复现（机理已收窄到唯一命令族）、
+  KI-726（`ConsistBreakdown` 不跟换头，两端同错、不 desync）、
+  REG-537-8 / L-14（摘要只给规模不给行，可诊断性）。
+- **潜藏问题总清单 L-1 ~ L-12**（玩家 2026-12-04 要求"这些怀疑项都要落盘"）：
+  完整表格在 `R3R_mp_desync_round537_memo.md` §11.7，此处只留索引与状态，避免两处分叉：
+  | 编号 | 状态 | 一句话 |
+  |---|---|---|
+  | L-1 | 已修 | 读档规范化段状态（KI-725） |
+  | L-2 | 已修 | 清 `orders` 前未离开共享环（KI-724） |
+  | L-3 | 已修 | `_r3r_loop_memo` 未入档（KI-723） |
+  | L-4 | 已修 | 备忘键与 26 bit TileIndex 重叠（KI-723 附带） |
+  | L-5 | 已修 | 调度池与规则程序未进校验和（KI-727，本轮） |
+  | L-6 | **已修（第 537 轮续）** | 池条目 `host` 无 generation（REG-537-6）——读档时把排程烧进条目 |
+  | L-7 | 经核对无害 | 池读档钳制（cap≤256 + SetLimit 已保证 `issued<=limit`） |
+  | L-8 | **已修（第 537 轮续）** | 单段链仍带段 ID/段行（U-537-5）——`CmdMakeSegment`/`CmdDemoteSegment` 改 ★ 不 settle |
+  | L-9 | **已修（第 537 轮续）** | `ConsistBreakdown` 不跟换头（KI-726）——`ConsistChanged()` 收尾处补位 |
+  | L-10 | 未修 | 车辆 `cur_speed`/`current_order` 未进校验和（原生判据粒度） |
+  | L-11 | 建议 | 新增 R3R 状态默认 NOSAVE（REG-537-7） |
+  | L-12 | 低风险 | `r3r_parked` 入档但不进校验和（第 529 轮起不参与判定） |
+  | L-13 | **已修（第 537 轮续）** | `_r3r_loop_memo` 存了档却没进校验和（与 L-5 同类） |
+  | L-14 | **已修（第 537 轮续）** | desync 摘要：10 张会话表改为逐行 + 车辆行追加原生状态（速度/命令/索引/坐标/vehstatus） |
+  | L-15 | **已修（第 537 轮续）** | 四处「时间窗字段」漏收 tick（pair_verdict / depot_self_release / partial_reserve / orphan_seen） |
+  | L-17 | **已修（第 537 轮续）** | 入档会话表"服务端会 erase、客户端不会" ⇒ 陈旧记录残留（KI-733 修 3 张挂接流程表 + 本轮再修 3 张链头列表；后 4 张经判断无害、有意保留） |
+  | L-16 | **已修（第 537 轮续）** | `R3RWaitBarrierState::released` 是死字段（从未被读，恒 false）——已删除 |
+  | L-11 | **部分落地（第 537 轮续）** | 新增 R3R 状态默认 NOSAVE：已加覆盖率自检（能抓"入了档漏校验和"）+ 清单纪律；"既不入档也不进校验和"无法自动发现（C++ 无反射） |
+  优先级：L-5 ≫ L-8 > L-6 > L-10 > L-11 > 其余（L-5 是唯一"完全无声"的一类，已闭）。

@@ -57,6 +57,22 @@
  */
 void R3RSettleClonedChain(Train *chain);
 
+/**
+ * R3R (第 537 轮, L-8): commit point for the two commands which add/remove the ★
+ * marker themselves (`CmdMakeSegment` / `CmdDemoteSegment`). Defined in
+ * train_cmd.cpp next to R3RSettleClonedChain, declared by hand for the same
+ * reason: the machinery is file-static and this change stays .cpp-only.
+ *
+ * Why it is needed: every other path which changes the segment boundaries
+ * (couple / decouple / depot drag / sell / clone / load) ends in
+ * R3RSettleChainSegments(), whose R3RSyncSegmentIds() clears the segment IDs and
+ * frees the rows of a chain that has become single-segment. Without this call
+ * the two marker commands leave a chain that R3R treats as single-segment while
+ * still carrying the old segment ID and row -- the shape found in the
+ * 2026-12-03 savegames (4 chains, R3SG 4 rows, one seg value per chain).
+ */
+void R3RSettleAfterSegmentMarkerEdit(Train *chain);
+
 #include "safeguards.h"
 
 /**
@@ -695,6 +711,10 @@ CommandCost CmdMakeSegment(DoCommandFlags flags, TileIndex tile, VehicleID veh_i
 		 * segment must read at least 1 hp, exactly like one upgraded without a
 		 * ctrl-click de-articulation. */
 		
+		/* R3R (第 537 轮, L-8): ★ 变了就必须以一次 settle 收口 —— 否则
+		 * R3RSyncSegmentIds() 的单段清理永不触发，链会带着旧段 ID 与旧段行
+		 * 继续跑。见本文件顶部 R3RSettleAfterSegmentMarkerEdit() 的说明。 */
+		R3RSettleAfterSegmentMarkerEdit(t);
 		
 		InvalidateWindowData(WindowClass::VehicleDepot, tile.base());
 	}
@@ -803,6 +823,8 @@ CommandCost CmdDemoteSegment(DoCommandFlags flags, TileIndex tile, VehicleID veh
 				seg->ConsistChanged(CCF_ARRANGE);
 				InvalidateVehicleListWindows(VehicleType::Train);
 			}
+			/* R3R (第 537 轮, L-8): ★ 被清掉 ⇒ 必须 settle（同上）。 */
+			R3RSettleAfterSegmentMarkerEdit(seg);
 			InvalidateWindowData(WindowClass::VehicleDepot, tile.base());
 		}
 		return CommandCost();
@@ -834,6 +856,8 @@ CommandCost CmdDemoteSegment(DoCommandFlags flags, TileIndex tile, VehicleID veh
 		front->ClearSegmentFront();
 		R3RDestroyCarOnlyFormation(front);
 		UpdateTrainGroupID(front);
+		/* R3R (第 537 轮, L-8): 解散只装车厢的编组同样清掉了 ★ ⇒ 必须 settle（同上）。 */
+		R3RSettleAfterSegmentMarkerEdit(front);
 		InvalidateVehicleListWindows(VehicleType::Train);
 		InvalidateWindowData(WindowClass::VehicleDepot, tile.base());
 	}

@@ -3553,6 +3553,23 @@ bool AfterLoadGame()
 	/* Update all vehicles: Phase 2 */
 	AfterLoadVehiclesPhase2(true);
 
+	/* R3R (第 537 轮, L-6): 站场调度池里「没有记录排程」的旧条目（第 428 轮之前的
+	 * 存档格式）在这一刻把排程烧进去，从此判定不再依赖裸 VehicleID 的 host 字段 ——
+	 * 否则该车被卖掉、池索引又被复用到新车时，旧条目会静默绑定到另一条排程上。
+	 * 放在这里是因为车辆与订单表都已解析完成；两端（服务端读档 / 客户端加入）跑同一段
+	 * 确定性逻辑，结果逐字相同。声明只写在这里，避免动 src/*.h 触发全量重编。 */
+	extern void R3RDispatchPoolMigrateLegacyEntries();
+	R3RDispatchPoolMigrateLegacyEntries();
+
+	/* R3R (第 537 轮续, KI-733): 丢掉"服务端已经结束的挂接流程"留下的会话记录。
+	 * 这三张表（couple_enter / pair_scan / pair_verdict）只在车辆仍执行
+	 * OT_GOTO_COUPLE 时有意义；而它们的 erase 全在耦合/解挂/解除配对路径上，
+	 * 读档来的客户端已经不在那些流程里，记录会永久残留 ⇒ 两端校验和不同
+	 * （165040 现场：服务端 0、客户端 1，veh=44 带 18 500 tick 前的陈旧戳）。
+	 * 同样用 extern 声明，避免动 src/*.h。 */
+	extern void R3RPruneStaleCoupleSessionRows();
+	R3RPruneStaleCoupleSessionRows();
+
 	/* The center of train vehicles was changed, fix up spacing. */
 	if (IsSavegameVersionBefore(SLV_164)) FixupTrainLengths();
 

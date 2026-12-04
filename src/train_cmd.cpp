@@ -679,6 +679,29 @@ void Train::ConsistChanged(ConsistChangeFlags allowed_changes)
 		}
 	}
 
+	/* R3R (第 537 轮续, L-9): `VehicleRailFlag::ConsistBreakdown` 必须跟着**当前链头**。
+	 *
+	 * 该标志的语义是"本编组里有车在故障中"，而它只在故障发生那一刻打到
+	 * **当时的链头**上（`vehicle.cpp:2413` 的 `First()`、`train_cmd.cpp:23416/23437`
+	 * 的撞车/过热故障）。R3R 的耦合/解挂/车库拖拽会换链头，新链头不会补这一位
+	 * ⇒ `cachecheck.cpp:410-411` 每次 CheckCaches 都报
+	 * `VehicleRailFlag::ConsistBreakdown incorrectly not set`（12 份 desync 日志里都出现，
+	 * 两端一致，所以它不产生 desync，但该列车不会进入故障限速/停车分支，
+	 * `train_cmd.cpp:21527` 的 `HandlePossibleBreakdowns` 也永远不会被调用）。
+	 *
+	 * 这里是所有换头路径的公共收尾（`ConsistChanged()`），所以补位放在这里。
+	 * **只置位、不清除**：置位来源不止"引擎故障"一种（`vehicle.cpp:2413` 对任意车都会
+	 * 调 `First()->flags.Set(...)`），按 `cachecheck` 的"只查引擎/多机头"口径去清除
+	 * 会误清合法状态。置位是幂等的，重复执行无副作用。 */
+	if (this->IsFrontEngine()) {
+		for (const Train *u = this; u != nullptr; u = u->Next()) {
+			if (u->breakdown_ctr != 0) {
+				this->flags.Set(VehicleRailFlag::ConsistBreakdown);
+				break;
+			}
+		}
+	}
+
 	this->UpdateAcceleration();
 	if (this->IsFrontEngine()) {
 		if (!HasBit(this->subtype, GVSF_VIRTUAL)) SetWindowDirty(WindowClass::VehicleDetails, this->index);
@@ -2246,6 +2269,32 @@ void NormalizeTrainVehInDepot(const Train *u, bool include_front_wagon)
 				const_cast<Train *>(u)->r3r_follow_owner = VehicleID::Invalid();
 				const_cast<Train *>(u)->r3r_orders_borrowed = false;
 			}
+			/* R3R (第 537 轮, KI-724): 清 `orders` 之前必须先离开共享环。
+			 *
+			 * `ArrangeTrains()` 只是把 v 的链拼到 u 后面，**不会**动共享排程的环
+			 * （`next_shared` / `previous_shared`）。若 v 原先与别的车共享排程，下面把
+			 * `orders` 置空后，旧表的环上就留下一辆 `orders == nullptr` 的车 ——
+			 * `OrderList::DebugCheckSanity()`（order_cmd.cpp:1071-1073）在
+			 * `v->orders == this` 处断言失败，正是 crash-20261203T172153Z.log 的形态
+			 * （参数 0x0, 0x2985dadb460）。不清环还会让 `num_vehicles` 少记一辆，
+			 * 之后 `IsOrderListShared()` / `RemoveVehicle()` 都按错的数量记账。
+			 *
+			 * 只在 v 真的挂在环上时调用：单独持表的车没有环链接，仍走原来的置空 +
+			 * FreeChain 路径。 */
+			/* R3R (第 537 轮续, KI-734): 判据必须包含"**我是这张表的 first_shared**"。
+			 *
+			 * 上一轮的写法只看环上有没有邻居，漏掉了最常见的一支：
+			 * `num_vehicles == 1 && first_shared == v && Previous/NextShared 都为 nullptr`
+			 * ——单成员表的主人。此时守卫为假，下面的 `v->orders = nullptr` 照常执行，
+			 * 于是 `first_shared` 仍然指着 v，而 v->orders 已是 0 ⇒
+			 * `OrderList::DebugCheckSanity()` 在 `assert(v->orders == this)` 处失败，
+			 * 参数正是 **`0x0, <表指针>`**，与 crash-20261203T172153Z.log 的
+			 * `0x0, 0x2985dadb460` 逐字同形。 */
+			if (v->orders != nullptr &&
+					(v->PreviousShared() != nullptr || v->NextShared() != nullptr ||
+					 v->orders->GetFirstSharedVehicle() == v)) {
+				v->RemoveFromShared();
+			}
 			/* R3R (KI-465 修法 D): a follower still keeps its own (idle) table on `orders`;
 			 * this is the last time it holds it, so actually release it. Otherwise the
 			 * absorbed car leaves an owner-less OrderList behind (ORDL saves it, but no
@@ -2260,6 +2309,25 @@ void NormalizeTrainVehInDepot(const Train *u, bool include_front_wagon)
 			v->r3r_follow_orders = nullptr;
 			v->r3r_follow_owner = VehicleID::Invalid();
 			v->r3r_orders_borrowed = false;
+			/* R3R (第 537 轮续, KI-734): `u->orders` 是**直接赋值**的（没走
+			 * `AddToShared()`），所以上面把 v 从表上摘下来之后，那张表可能有两种
+			 * 不自洽的形态，这里各补一次：
+			 *  - **无主**（`first_shared == nullptr`）：v 原本是唯一成员。u 现在确实
+			 *    在执行这张表，按 `CmdR3RAssignSchedule()` 采纳无主表的同一口径调
+			 *    `Initialize(u)` —— 它会设 `first_shared = u`、`num_vehicles = 1`
+			 *    并补登记订单目的地（无主表本来就没登记过，所以不会重复计数）。
+			 *  - **仍有其他成员**：u 引用了这张表却不在共享环上，靠 `AddToShared()`
+			 *    入环，让 `num_vehicles` 与环成员数继续一致（`DebugCheckSanity()`
+			 *    每次 CheckCaches 都在核对这一条）。 */
+			if (const_cast<Train *>(u)->orders != nullptr) {
+				OrderList *const moved = const_cast<Train *>(u)->orders;
+				if (moved->GetFirstSharedVehicle() == nullptr) {
+					moved->Initialize(const_cast<Train *>(u));
+				} else if (const_cast<Train *>(u)->PreviousShared() == nullptr &&
+						const_cast<Train *>(u)->NextShared() == nullptr) {
+					const_cast<Train *>(u)->AddToShared(moved->GetFirstSharedVehicle());
+				}
+			}
 			/* R3R (KI-525, 第 352 轮): 硬清 0 会让接过跟随关系的新链头从表头重跑，
 			 * 表现就是「命令跳回第一条」。它接过的是 v 正在跑的那张表（可能挂在
 			 * v 的跟随指针后面），进度必须接着 v 走；只有 u 自持一张全新的表时
@@ -7044,6 +7112,30 @@ void R3RSettleClonedChain(Train *chain)
 }
 
 /**
+ * R3R (第 537 轮, L-8): 段标记被用户命令改动之后的提交点。
+ *
+ * 「设为段」/「取消段」（`CmdMakeSegment` / `CmdDemoteSegment`）是**唯一**两个
+ * 直接增删 ★ 却不进提交点的命令族 —— 其余所有改 ★ 的路径（耦合 / 解挂 /
+ * 车库拖拽 / 卖车 / 克隆 / 读档）都以 `R3RSettleChainSegments()` 收口。
+ *
+ * 后果是「改 ★ 不 settle」存在一条真实通路：`R3RSyncSegmentIds()` 的单段清理
+ * 分支（`segs.size() < 2` ⇒ 清空 `r3r_segment_id` 并 `R3RSegmentFree()` 所有行）
+ * 永不触发，于是链在 R3R 眼里已是单段，却一直带着旧 ID 与旧段行。
+ * 2026-12-03 的存档里 4 条链全部是这个形态（`R3SG` 4 行 / 每条链只有一个 seg 值，
+ * 见 `R3R_mp_desync_round537_memo.md` §13.5）。
+ *
+ * 定义在这里而不是新开头文件：`R3RSettleChainSegments()` 是本文件的 static，
+ * 而 `src\*.h` 的改动会强制一次全量重编（KI-183），所以 vehicle_cmd.cpp 那边
+ * 用手写 extern 声明引用本函数。
+ *
+ * @param chain 受影响的链表头；nullptr 是空操作。
+ */
+void R3RSettleAfterSegmentMarkerEdit(Train *chain)
+{
+	R3RSettleChainSegments(chain, "segment-edit");
+}
+
+/**
  * R3R (KI-215b, 2026-09-26): push the driven position back onto the command owner.
  *
  * During a borrow only the chain head is ticked, so the position it reaches lives
@@ -7223,9 +7315,36 @@ static void R3RBorrowControlTraitsLive(Train *chain, const char *tag);
  * state at all, and there the relation is derived from the order pointers.
  *
  * @param chain Head of the consist.
- */void R3RRebuildCouplePriorities(Train *chain)
+ */
+/* R3R (第 537 轮, KI-725): 定义在文件后部（desync 摘要用），此处前向声明即可。 */
+static bool R3RVehicleHasSyncState(const Vehicle *v);
+
+void R3RRebuildCouplePriorities(Train *chain)
 {
 	if (chain == nullptr) return;
+
+	/* R3R (第 537 轮, KI-725): 读档是"状态还原"，不是"状态规范化"。
+	 *
+	 * 存档里带着段 ID 的链，必须原样保留段 ID、优先级与段行。原因是联机语义：
+	 * 服务端**不会**重读这份存档，而每个中途加入的客户端都要读。只要读档路径顺手
+	 * 把状态"修整"成另一套（清 ID、重排行号、改写段行），服务端与客户端从那一刻
+	 * 起就不同 ⇒ `r3r_segment_id` / `r3r_priority` / 段行都在
+	 * R3RUpdateStateChecksum() 里，立刻 `state checksum` 失配。
+	 *
+	 * 2026-12-03 的 12 份 desync 就是此形态（实测：读档前 veh=283/284/285 全是
+	 * seg=2、读档后全部 seg=0，段行从 2 行变 0 行；详见备忘 §十）。
+	 *
+	 * 规范化本身没有错，错在"在读档时做"：真正的删除点应当是**提交点**（耦合/解挂/
+	 * 车库编辑），它们由命令驱动，两端执行同一条命令流，因此同时规范化、同时收敛。
+	 *
+	 * 判据：链上任何一节车带着 R3R 的同步状态（段 ID、优先级、借用/停表指针、
+	 * 三条书签、停放的号/名/组），就认为这份存档已经带有完整状态（R3VP 只写这类车），
+	 * 读档阶段不再改动它。旧存档（第 152 轮之前、R3VP 之前）读回来全是默认值，仍走
+	 * 原来的重建路径，行为不变 —— 那时重建本来就是空操作。 */
+	bool keep_saved_segment_state = false;
+	for (const Train *w = chain; w != nullptr; w = w->Next()) {
+		if (R3RVehicleHasSyncState(w)) { keep_saved_segment_state = true; break; }
+	}
 
 	/* R3R (第 301 轮 / KI-475 P2): 清掉旧版 exe 留在"非段车"身上的幽灵车号。
 	 * 现场档里 3、4 号在**读档那一刻**就已经停在 unitnumber_backup（日志
@@ -7267,10 +7386,10 @@ static void R3RBorrowControlTraitsLive(Train *chain, const char *tag);
 	 * vehicle come back as "no schedule" after a save/load. */
 	if (chain->orders_backup != nullptr) {
 		chain->r3r_orders_borrowed = true;
-		R3RRenumberPriorities(chain);
+		if (!keep_saved_segment_state) R3RRenumberPriorities(chain);
 		/* R3R (KI-263): see the note at the end of this function. */
 		R3RBorrowControlTraitsLive(chain, "load");
-		R3RSettleChainSegments(chain, "load");
+		if (!keep_saved_segment_state) R3RSettleChainSegments(chain, "load");
 		return;
 	}
 
@@ -7293,29 +7412,33 @@ static void R3RBorrowControlTraitsLive(Train *chain, const char *tag);
 				}
 			}
 		}
-		uint16_t follow_next = 1;
-		if (follow_owner != nullptr) follow_owner->r3r_priority = follow_next++;
-		for (Train *s : follow_segs) {
-			if (s != follow_owner) s->r3r_priority = follow_next++;
+		if (!keep_saved_segment_state) {
+			uint16_t follow_next = 1;
+			if (follow_owner != nullptr) follow_owner->r3r_priority = follow_next++;
+			for (Train *s : follow_segs) {
+				if (s != follow_owner) s->r3r_priority = follow_next++;
+			}
 		}
 		R3RBorrowControlTraitsLive(chain, "load");
-		R3RSettleChainSegments(chain, "load");
+		if (!keep_saved_segment_state) R3RSettleChainSegments(chain, "load");
 		return;
 	}
 
 	std::vector<Train *> segs = R3RGetSegmentHeads(chain);
 
-	Train *owner = chain;
-	if (chain->orders != nullptr) {
-		for (Train *s : segs) {
-			if (s != chain && s->orders == chain->orders) { owner = s; break; }
+	if (!keep_saved_segment_state) {
+		Train *owner = chain;
+		if (chain->orders != nullptr) {
+			for (Train *s : segs) {
+				if (s != chain && s->orders == chain->orders) { owner = s; break; }
+			}
 		}
-	}
 
-	uint16_t next = 1;
-	owner->r3r_priority = next++;
-	for (Train *s : segs) {
-		if (s != owner) s->r3r_priority = next++;
+		uint16_t next = 1;
+		owner->r3r_priority = next++;
+		for (Train *s : segs) {
+			if (s != owner) s->r3r_priority = next++;
+		}
 	}
 
 	/* R3R (KI-525, 第 352 轮): 走到这里的前提是「没有停表、没有跟随指针」
@@ -7332,12 +7455,18 @@ static void R3RBorrowControlTraitsLive(Train *chain, const char *tag);
 	 * 共表链读档后被标成 borrowed，后续任何提交点（解挂 / 车库编辑）都会走
 	 * 归还，归还读不到位置就落 0 —— 现场 54/57 号车「命令跳回第一条」。
 	 * owner 仍参与下面的优先级排序，与借用标志无关。 */
-	chain->r3r_orders_borrowed = false;
-	chain->orders_backup = nullptr;
-	/* 非借用态下这两个索引无主（保留残值会让下一次真借用误判"已停过"），
-	 * 照旧清掉。 */
-	chain->orders_backup_real_index = INVALID_VEH_ORDER_ID;
-	chain->orders_backup_implicit_index = INVALID_VEH_ORDER_ID;
+	/* R3R (第 537 轮, KI-725): 同上"读档不改状态"。这三项（借用标志、两个书签）
+	 * 都在 R3RUpdateStateChecksum() 里；服务端内存里若留着 `bkr=0 / bki=0`（没有
+	 * 停表时的残值），读档把它们改成 INVALID 就已经分叉了 —— 实测 veh=355 就是
+	 * `bkr 0 -> 65535`。存档既然存了它们，读档就应当原样还原。 */
+	if (!keep_saved_segment_state) {
+		chain->r3r_orders_borrowed = false;
+		chain->orders_backup = nullptr;
+		/* 非借用态下这两个索引无主（保留残值会让下一次真借用误判"已停过"），
+		 * 照旧清掉。 */
+		chain->orders_backup_real_index = INVALID_VEH_ORDER_ID;
+		chain->orders_backup_implicit_index = INVALID_VEH_ORDER_ID;
+	}
 
 	/* R3R (第 152 轮 / P1=甲): rebuild the segment IDs and the segment rows
 	 * once after a load. It is the only place where the table is filled from
@@ -7357,7 +7486,8 @@ static void R3RBorrowControlTraitsLive(Train *chain, const char *tag);
 	 * 必须在 R3RSettleChainSegments() 之前调用：那个提交点会把链头活字段镜像进
 	 * 控制段行（R3RSyncSegmentTraits）。 */
 	R3RBorrowControlTraitsLive(chain, "load");
-	R3RSettleChainSegments(chain, "load");
+	if (!keep_saved_segment_state) R3RSettleChainSegments(chain, "load");
+
 }
 
 /**
@@ -12905,12 +13035,12 @@ struct R3RWaitBarrierState {
 	VehicleOrderID order_index;
 	bool seen_on_wp;
 	bool overshoot;
-	/** R3R (第 278 轮, R278-Q/ D-4): 「本次放行已记过日志」的边沿标记。
-	 *  放行是每 tick 重算的常真状态，直接打日志会刷屏；旧代码用 `seen_on_wp`
-	 *  当门禁，结果"车头还没到路点就被放行"这一整类现场完全没有痕迹
-	 *  （2026-10-23 日志 `CPL-WAITCUT state=0 wp=17 tile=253,233` 就是如此）。
-	 *  改成"每道墙第一次放行必打一行"，bar 随订单推进 erase 时一起失效。 */
-	bool released;
+	/* R3R (第 537 轮续, L-16): 这里原本还有一个 `bool released`
+	 *  （标注为"本次放行已记过日志"的边沿标记）。`grep` 全文件确认它**从未被读取**
+	 *  —— 只有结构声明、R3DS 的存/取三处引用，因此恒为 false。
+	 *  该标记从未实现（或读点在后续轮次被删而字段留下），已删除。
+	 *  存档格式无需升版：那一位写出去本来就是 0，读档端 `(rec.b & 4u)` 恒假，
+	 *  旧档里即使残留这一位也只是被忽略。 */
 };
 static std::unordered_map<uint32_t, R3RWaitBarrierState> _r3r_wbar_state;
 
@@ -13018,7 +13148,7 @@ int R3RShouldCutCoupleAtWaitPoint(const Train *v, uint32_t *wait_wp)
 
 	if (bar == _r3r_wbar_state.end()) {
 		bar = _r3r_wbar_state.emplace(v->index.base(),
-				R3RWaitBarrierState{order_index, false, false, false}).first;
+				R3RWaitBarrierState{order_index, false, false}).first;
 	}
 	R3RWaitBarrierState &bs = bar->second;
 
@@ -14572,8 +14702,14 @@ struct R3RLoopMemo {
 	uint32_t tick;
 };
 
-/* Key = vehicle index (<= 2^20) : origin tile (<= 2^25) : origin trackdir (4 bit).
- * 20 + 25 + 4 = 49 bit, fits a uint64_t with room to spare. */
+/* Key = vehicle index (16 bit) : origin tile (26 bit) : origin trackdir (4 bit).
+ * 16 + 26 + 4 = 46 bit, fits a uint64_t with room to spare.
+ *
+ * R3R (第 537 轮, KI-723): 原来是 `vehicle << 29 | tile << 4`，注释写 tile 占 25 bit。
+ * 但 8192 x 8192 地图的 TileIndex 是 26 bit（0 .. 0x3FFFFFF），tile 的最高位正好落在
+ * bit 29 —— 与 vehicle 的最低位重叠，于是 (车 v, 格 T) 与 (车 v+1, 格 T-2^25) 生成
+ * 同一个键：远端半张图上的一列车会回放另一列车在另一格上的"闭合环失败"结论，
+ * 把预留终点直接改错。改成 16 / 26 / 4 的严格分段后不再重叠。 */
 static std::unordered_map<uint64_t, R3RLoopMemo> _r3r_loop_memo;
 
 static PBSTileInfo ExtendTrainReservation(const Train *v, const PBSTileInfo &origin, TrackBits *new_tracks, DiagDirection *enterdir, TraceRestrictSlotTemporaryState &temporary_slot_state,
@@ -14609,7 +14745,7 @@ static PBSTileInfo ExtendTrainReservation(const Train *v, const PBSTileInfo &ori
 
 	/* R3R (第 251 轮, KI-384): replay a recently memoised closed-loop abort. See
 	 * R3R_LOOP_MEMO_TICKS above for why this cannot change the verdict. */
-	const uint64_t r3r_memo_key = ((uint64_t)v->index.base() << 29) | ((uint64_t)origin.tile.base() << 4) | (uint64_t)origin.trackdir;
+	const uint64_t r3r_memo_key = ((uint64_t)v->index.base() << 30) | ((uint64_t)origin.tile.base() << 4) | (uint64_t)origin.trackdir;
 	{
 		const auto it = _r3r_loop_memo.find(r3r_memo_key);
 		if (it != _r3r_loop_memo.end()) {
@@ -18050,7 +18186,51 @@ enum R3RDesyncStateKind : uint8_t {
 	R3RDSK_DEPOT_SELF_RELEASE     = 13, ///< key = vehicle, tile, tick
 	R3RDSK_COUPLE_PARTIAL_RESERVE = 14, ///< key = vehicle, tile, tick, b = logged flag
 	R3RDSK_ORPHAN_SEEN            = 15, ///< tile, a = track, tick (table lives in pbs.cpp)
+	/* R3R (第 537 轮, KI-723): 预留闭合环的失败备忘（`_r3r_loop_memo`）。
+	 *
+	 * 这张表是 KI-694 之后**唯一**还没进存档、却会改变模拟结果的会话态：命中时它
+	 * 直接回放上一次"闭环绕回起点"的失败结论（`ExtendTrainReservation()` 开头），
+	 * 而空表会让加入者在同一 (车, 格, 轨向) 上重新走一遍 —— 60 tick 内环上的预留/
+	 * 信号/车只要有一项变了，两端就会得到不同的预留终点，随后坐标、信号、`_state_checksum`
+	 * 一起分叉（2026-12-03 的 12 份联机 desync 即此形态：首份 160820 两端 R3R 摘要
+	 * 全空，说明当时没有任何段/借用态可分数，分叉只能来自这类原生预留路径上的缓存）。
+	 *
+	 * 打包：key + a = 完整 64 位备忘键的高/低 32 位（直接存键本身，不做位段重拼）；
+	 * b = 备忘终点格；tile = 终点轨向 8 bit | 新轨道位 16 bit | 进入方向 8 bit；
+	 * tick = 记录时刻。 */
+	R3RDSK_LOOP_MEMO             = 16, ///< key/a = 64-bit memo key hi/lo, b = memo tile, tile = packed td/tracks/enterdir, tick
 };
+
+/**
+ * R3R (第 537 轮续, L-11): 「入档」与「进校验和」的覆盖率自检。
+ *
+ * 背景：第 526 轮补了 11 张会话态表、第 537 轮又补了 2 张，每次都是"漏了才发现"。
+ * 漏法固定是两种：
+ *   ① 参与判定的表没写进 `R3DS` ⇒ 加入者与服务端分叉（表现明显，能查）；
+ *   ② **写进了 `R3DS` 却忘了进 `R3RUpdateStateChecksum()`** ⇒ 分叉**无声**
+ *      （L-13 `_r3r_loop_memo`、L-15 四处 tick 都是这一类）。
+ *
+ * C++ 没有反射，无法枚举"所有 R3R 会话态"，所以自动发现②之外的漏法做不到。
+ * 但对②可以：`Save_R3DS()` 记录"本次实际写了哪些 kind"，校验和记录
+ * "遍历过哪些 kind"，两者对比即可。
+ *
+ * 为什么放在 Save 而不是每 tick：存档是低频事件（自动存档间隔），且服务端
+ * **每次自动存档都会跑**，等于给联机会话装了一个周期性体检；
+ * 而 `R3RUpdateStateChecksum()` 每 tick 都跑，只做一次位或的开销。
+ *
+ * 结果不进任何判定，只由 `R3RWriteDesyncSummary()` 打进 desync 报告 —— 本文件在
+ * "发布准备"那一轮把探针物理删除后已没有任何日志输出通道，而 desync 报告是唯一
+ * 能在玩家机器上拿到的现场，所以体检结论挂在那里最实用。
+ */
+static uint32_t _r3r_saved_kinds = 0;      ///< Save_R3DS 本次实际写出的 kind 位集
+static uint32_t _r3r_checksum_kinds = 0;   ///< R3RUpdateStateChecksum 遍历过的 kind 位集
+static uint32_t _r3r_coverage_missing = 0; ///< 上次存档时"入了档却没进校验和"的 kind 位集（0 = 健康）
+
+/** R3R (L-11): 校验和遍历到某个 kind 时置位。 */
+static inline void R3RMarkChecksumKind(R3RDesyncStateKind kind)
+{
+	_r3r_checksum_kinds |= (1u << (uint32_t)kind);
+}
 
 static const NamedSaveLoad _r3r_desync_state_desc[] = {
 	NSL("kind", SLE_VAR(R3RDesyncStateRec, kind, SLE_UINT8)),
@@ -18105,10 +18285,136 @@ void R3RSessionStateReset()
 	R3ROrphanSeenClear();
 }
 
+/**
+ * R3R (第 537 轮续, KI-733): 读档后丢掉"服务端已经结束的挂接流程"留下的会话记录。
+ *
+ * **现场（2026-12-03 165040，玩家回忆"读档就摆上一列只有（参考结束）的蒸汽机车"）**：
+ *
+ * | 日志 | 服务端 | 客户端 |
+ * |---|---|---|
+ * | `164903` 16:49:03 | `couple_enter=1 pair_scan=1 pair_verdict=1`，`veh=44 tick=121192` | **完全相同** |
+ * | `165040` 16:50:40 | `couple_enter=0 pair_scan=0 pair_verdict=0` | `couple_enter=1 pair_scan=1 pair_verdict=1`，`veh=44 tick=121192` |
+ *
+ * ⇒ 16:49:03→16:50:40 之间服务端把 veh 44 的三条记录清掉了，客户端一条没清。
+ *
+ * **为什么服务端会清、客户端不会**：服务端的清除点全在"流程结束"处 ——
+ * `DecoupleTrain()`（`:9795`）、耦合路径（`:11761`/`:12639`）、
+ * `R3RUnpairCoupleTargets()`（`:12840`）。而这三张表的**唯一**意义是
+ * "这列车正在去挂接 / 正在被挂接"。客户端读档时那列车已经不在流程里
+ * （用户看到它停在 `OT_COUPLE_END` 上），永远不会重走耦合/解挂 ⇒ 记录**永久残留**。
+ *
+ * 配对锁 `r3r_couple_target` / `r3r_couple_requester` **不入档**，所以读档后
+ * `R3RHasCouplePair()` 恒为 false —— 客户端连"我锁着谁"都不知道，更没有
+ * `R3RUnpairCoupleTargets()` 可以去触发那次 erase。
+ *
+ * **后果**：`_r3r_couple_enter_tick` 的 `tick` 决定"谁先进入挂接命令"的优先权
+ * （`R3RGetCoupleEnterStamp()`）。客户端带着 18 500 tick 前的陈旧戳、服务端没有
+ * ⇒ 两端对"谁该等"判断不同；而这三张表都在 `R3RUpdateStateChecksum()` 里，
+ * 所以失配也会被报出来。**"命令像被抹除"只是表象** —— 那列车其实停在
+ * `OT_COUPLE_END` 上（`R3RIsCoupleAirOrder()` 对 COUPLE_END 自身返回 true，
+ * `R3RSkipCoupleAirRanges()` 在表只剩这一条时无处可推）。
+ *
+ * **判据**：这三张表只在车辆仍执行 `OT_GOTO_COUPLE` 时有意义 ——
+ * 这是"处于挂接流程"的可存档、两端一致的标志（服务端那列车如果还在流程中，
+ * 它的记录 tick 与存档里完全相同，保留即可；不在流程中的，服务端早已清掉）。
+ *
+ * 调用点：`sl/afterload.cpp` 的 `AfterLoadVehiclesPhase2(true)` 之后
+ * （车辆与订单都已就绪；用 extern 声明避免改 `src\*.h`）。
+ */
+void R3RPruneStaleCoupleSessionRows()
+{
+	/* 车已经不在挂接流程里 ⇒ 服务端那边这条记录一定已被 erase 过。 */
+	auto stale = [](VehicleID id) -> bool {
+		const Vehicle *const v = Vehicle::GetIfValid(id);
+		if (v == nullptr) return true;
+		/* 只有"还在执行挂接命令"的链才允许保留优先权/退避/结论这三条记录。
+		 * 注意判链头：这些表的键就是链头索引（写入端用 `coupler->index`），
+		 * 而 `current_order` 只有链头会被推进。 */
+		return !v->current_order.IsType(OT_GOTO_COUPLE);
+	};
+
+	for (auto it = _r3r_couple_enter_tick.begin(); it != _r3r_couple_enter_tick.end(); ) {
+		if (stale(VehicleID(it->first))) {
+			it = _r3r_couple_enter_tick.erase(it);
+		} else {
+			++it;
+		}
+	}
+	for (auto it = _r3r_pair_scan_tick.begin(); it != _r3r_pair_scan_tick.end(); ) {
+		if (stale(VehicleID(it->first))) {
+			it = _r3r_pair_scan_tick.erase(it);
+		} else {
+			++it;
+		}
+	}
+	for (auto it = _r3r_pair_verdict.begin(); it != _r3r_pair_verdict.end(); ) {
+		if (stale(VehicleID(it->first))) {
+			it = _r3r_pair_verdict.erase(it);
+		} else {
+			++it;
+		}
+	}
+
+	/* R3R (第 537 轮续, L-17): 下面这三张表**同样**"服务端会清、客户端不会"，
+	 * 但触发条件不是"流程已结束"，而是"**该车已经不是链头了**"。
+	 *
+	 * 它们的 insert/erase 全在 `TrainLocoHandler()`（`:21447`）里，而那个函数只对
+	 * 链头跑，判据一律是 `consist->index`。于是：客户端读档带着 `[44]`，而 44 号车
+	 * 若已被并入别的链、成了链中段，`TrainLocoHandler` 永远拿不到
+	 * `consist->index == 44` ⇒ 该行既不消费也不清除，**永久残留**；
+	 * 服务端在它还是链头时早就 erase 过了。
+	 *
+	 * **为什么只清这三张**（逐表语义判断，见备忘 §22.4）：
+	 *  - `_r3r_waiter_purged`：残留会让这列**跳过**一次"首次停驻清理"
+	 *    （`R3RReleaseChainReservations()` + `lookahead.reset()`）⇒ 站台预留漏放，
+	 *    留下无人持有的 stray 位。**必须清**。
+	 *  - `_r3r_just_reversed`：残留会让它下次成为链头时**吃掉**一次"掉头后让开一 tick"
+	 *    的保护 ⇒ 寻路看到未清的旧预留。**必须清**。
+	 *  - `_r3r_couple_autoreserve`：残留会让这列在**不该**自动预留的时候强行预留一次。
+	 *    **必须清**。
+	 *  - `_r3r_force_replan` / `_r3r_couple_commit_fail` / `_r3r_couple_no_target` /
+	 *    `_r3r_couple_wait_heals`：**不清**。它们是"这次让它多试一次 / 已经试过几次"
+	 *    的计数，`force_replan` 由 `R3RConsumeForceReplan()` 一次性消费，
+	 *    `commit_fail`/`wait_heals` 有上限语义；清掉要么无影响、要么让它重试次数
+	 *    重置（可能多绕几圈）。既然无害就没必要动 —— 少改一处就少一处风险。
+	 */
+	auto not_head = [](VehicleID id) -> bool {
+		const Vehicle *const v = Vehicle::GetIfValid(id);
+		if (v == nullptr) return true;
+		/* 这三张表的键写入端就是链头（`consist->index`），所以只剩链头才算有效。 */
+		return v->First() != v;
+	};
+	for (auto it = _r3r_waiter_purged.begin(); it != _r3r_waiter_purged.end(); ) {
+		if (not_head(*it)) {
+			it = _r3r_waiter_purged.erase(it);
+		} else {
+			++it;
+		}
+	}
+	for (auto it = _r3r_just_reversed.begin(); it != _r3r_just_reversed.end(); ) {
+		if (not_head(*it)) {
+			it = _r3r_just_reversed.erase(it);
+		} else {
+			++it;
+		}
+	}
+	for (auto it = _r3r_couple_autoreserve.begin(); it != _r3r_couple_autoreserve.end(); ) {
+		if (not_head(*it)) {
+			it = _r3r_couple_autoreserve.erase(it);
+		} else {
+			++it;
+		}
+	}
+}
+
 /** R3R (第 526 轮, KI-694): 往稀疏块里追加一行。 */
 static void R3RAppendDesyncRow(SaveLoadTableData &slt, uint &index, uint8_t kind, uint32_t key,
 		uint32_t a = 0, uint32_t b = 0, uint32_t tile = 0, uint64_t tick = 0)
 {
+	/* R3R (第 537 轮续, L-11): 记录"这个 kind 确实被写进了存档"，
+	 * 供 Save_R3DS() 末尾与校验和的覆盖位集对比。 */
+	_r3r_saved_kinds |= (1u << kind);
+
 	R3RDesyncStateRec rec{};
 	rec.kind = kind;
 	rec.key  = key;
@@ -18124,6 +18430,8 @@ void Save_R3DS()
 {
 	SaveLoadTableData slt = SlTableHeader(_r3r_desync_state_desc);
 	uint i = 0;
+	/* R3R (第 537 轮续, L-11): 本轮体检从头计数，见文件上方的覆盖率自检说明。 */
+	_r3r_saved_kinds = 0;
 
 	/* kind 0. 解挂缝：键是后车（见 R3RRecordDecoupleSeam），a 是前车链头。 */
 	for (const auto &kv : _r3r_decomp_seams) {
@@ -18146,7 +18454,8 @@ void Save_R3DS()
 		std::sort(keys.begin(), keys.end());
 		for (const uint32_t k : keys) {
 			const R3RWaitBarrierState &bs = _r3r_wbar_state[k];
-			const uint32_t flags = (bs.seen_on_wp ? 1u : 0u) | (bs.overshoot ? 2u : 0u) | (bs.released ? 4u : 0u);
+			/* bit 2 曾用于已删除的死字段 `released`（L-16），保留 0 以维持位布局。 */
+			const uint32_t flags = (bs.seen_on_wp ? 1u : 0u) | (bs.overshoot ? 2u : 0u);
 			R3RAppendDesyncRow(slt, i, R3RDSK_WAIT_BARRIER, k, (uint32_t)bs.order_index, flags);
 		}
 	}
@@ -18240,6 +18549,30 @@ void Save_R3DS()
 			R3RAppendDesyncRow(slt, i, R3RDSK_ORPHAN_SEEN, 0, (uint32_t)track, 0, tile, tick);
 		}
 	}
+
+	/* kind 16：预留闭合环失败备忘（第 537 轮, KI-723）。unordered_map，排序后写，
+	 * 让"存→读→再存"可复现；打包格式见 R3RDSK_LOOP_MEMO 的注释。 */
+	{
+		std::vector<uint64_t> keys;
+		keys.reserve(_r3r_loop_memo.size());
+		for (const auto &kv : _r3r_loop_memo) keys.push_back(kv.first);
+		std::sort(keys.begin(), keys.end());
+		for (const uint64_t k : keys) {
+			const R3RLoopMemo &m = _r3r_loop_memo[k];
+			const uint32_t packed = (uint32_t)m.td | ((uint32_t)m.new_tracks << 8) |
+					((uint32_t)m.enterdir << 24);
+			R3RAppendDesyncRow(slt, i, R3RDSK_LOOP_MEMO, (uint32_t)(k >> 32), (uint32_t)(k & 0xFFFFFFFF),
+					m.tile.base(), packed, m.tick);
+		}
+	}
+
+	/* R3R (第 537 轮续, L-11): 体检 —— 凡是被写进存档、却不在校验和视野里的 kind，
+	 * 都是"两端分叉但检不出"的候选。只在联机时有意义：单机 `UpdateStateChecksum()`
+	 * 整个函数早退，`_r3r_checksum_kinds` 恒 0，那样会把所有 kind 都算成缺失。
+	 * 结论存进静态变量，由 `R3RWriteDesyncSummary()` 打进 desync 报告。 */
+	if (_networking) {
+		_r3r_coverage_missing = _r3r_saved_kinds & ~_r3r_checksum_kinds;
+	}
 }
 
 void Load_R3DS()
@@ -18282,8 +18615,7 @@ void Load_R3DS()
 				_r3r_wbar_state[rec.key] = R3RWaitBarrierState{
 						(VehicleOrderID)rec.a,
 						(rec.b & 1u) != 0,
-						(rec.b & 2u) != 0,
-						(rec.b & 4u) != 0 };
+						(rec.b & 2u) != 0 };
 				break;
 
 			case R3RDSK_COUPLE_ENTER:
@@ -18341,6 +18673,22 @@ void Load_R3DS()
 			case R3RDSK_ORPHAN_SEEN:
 				R3ROrphanSeenPut(rec.tile, (uint8_t)rec.a, (uint32_t)rec.tick);
 				break;
+
+			case R3RDSK_LOOP_MEMO: {
+				/* R3R (第 537 轮, KI-723): 打包格式见 R3RDSK_LOOP_MEMO。`key`+`a` 存的是
+				 * 完整的 64 位键（高/低 32 位），不能只存"车 + 起点格"—— 8192 x 8192
+				 * 地图的 TileIndex 是 26 bit，按位段重拼容易与旧公式的 25 bit 错位。 */
+				R3RLoopMemo m{};
+				m.tile       = TileIndex(rec.b);
+				m.td         = (Trackdir)(rec.tile & 0xFF);
+				m.new_tracks = (TrackBits)((rec.tile >> 8) & 0xFFFF);
+				m.enterdir   = (DiagDirection)((rec.tile >> 24) & 0xFF);
+				m.tick       = (uint32_t)rec.tick;
+				const uint64_t k = ((uint64_t)rec.key << 32) | (uint64_t)rec.a;
+				if (_r3r_loop_memo.size() >= 4096) _r3r_loop_memo.clear();
+				_r3r_loop_memo[k] = m;
+				break;
+			}
 
 			default:
 				/* R3RDSK_RETIRED_ORPHAN_STAMP and any future kind are ignored on purpose:
@@ -18424,6 +18772,31 @@ void R3RUpdateStateChecksum()
 #if !defined(DEDICATED)
 	if (!_networking) return;
 #endif
+
+	/* R3R (第 537 轮续, L-11): 声明本函数覆盖哪些 R3DS kind。
+	 *
+	 * 这是一张**必须与函数体同步**的清单：新增一个 kind 时，如果只在 `Save_R3DS()`
+	 * 里写、忘了在这里登记，`Save_R3DS()` 末尾的体检会把它报成
+	 * `R3R-SC-COVERAGE missing kind=N`，从而在 desync 报告里暴露出来
+	 * （L-13/L-15 就是"忘了这一步"的产物）。
+	 *
+	 * 修 bug 时不要图省事在这里补位而不写实际遍历 —— 那会让体检失去意义。 */
+	_r3r_checksum_kinds |= (1u << (uint32_t)R3RDSK_SEAM)
+			| (1u << (uint32_t)R3RDSK_WAITER_PURGED)
+			| (1u << (uint32_t)R3RDSK_WAIT_BARRIER)
+			| (1u << (uint32_t)R3RDSK_COUPLE_ENTER)
+			| (1u << (uint32_t)R3RDSK_PAIR_SCAN)
+			| (1u << (uint32_t)R3RDSK_PAIR_VERDICT)
+			| (1u << (uint32_t)R3RDSK_COMMIT_FAIL)
+			| (1u << (uint32_t)R3RDSK_NO_TARGET)
+			| (1u << (uint32_t)R3RDSK_WAIT_HEALS)
+			| (1u << (uint32_t)R3RDSK_COUPLE_AUTORESERVE)
+			| (1u << (uint32_t)R3RDSK_FORCE_REPLAN)
+			| (1u << (uint32_t)R3RDSK_JUST_REVERSED)
+			| (1u << (uint32_t)R3RDSK_DEPOT_SELF_RELEASE)
+			| (1u << (uint32_t)R3RDSK_COUPLE_PARTIAL_RESERVE)
+			| (1u << (uint32_t)R3RDSK_ORPHAN_SEEN)
+			| (1u << (uint32_t)R3RDSK_LOOP_MEMO);
 
 	/* R3R (第 536 轮, KI-720): 指针只在确认存活后才换成编号，见 R3ROrderListIndexOrZero()。 */
 	std::vector<const OrderList *> r3r_live_orders;
@@ -18525,6 +18898,11 @@ void R3RUpdateStateChecksum()
 		for (const uint32_t k : keys) {
 			const R3RPairVerdict &pv = _r3r_pair_verdict[k];
 			UpdateStateChecksum(((uint64_t)k << 40) ^ 0x19 ^ ((pv.has_candidate ? 1ULL : 0ULL) << 8));
+			/* R3R (第 537 轮续, L-15): `tick` 决定 `r3r_verdict_fresh`
+			 * （`_tick_counter - tick <= R3R_PAIR_VERDICT_MAX_AGE`，train_cmd.cpp:16969），
+			 * 过期就重新扫描、用不用缓存结论完全由它决定 ⇒ 是硬模拟量。
+			 * 对照 `_r3r_pair_scan_tick` 早就把 tick 收进来了，这里漏了。 */
+			UpdateStateChecksum(((uint64_t)k << 40) ^ 0x2A ^ (uint64_t)pv.tick);
 		}
 	}
 	{
@@ -18535,6 +18913,10 @@ void R3RUpdateStateChecksum()
 		for (const uint32_t k : keys) {
 			const R3RDepotSelfReleaseRecord &rec = _r3r_depot_self_release[k];
 			UpdateStateChecksum(((uint64_t)k << 40) ^ 0x1A ^ ((uint64_t)rec.tile.base() << 8));
+			/* R3R (第 537 轮续, L-15): `tick` 决定
+			 * `_tick_counter - tick >= R3R_DEPOT_SELF_RELEASE_TICKS`（:13918）——
+			 * 过了窗就把自己的库格预留当成普通障碍，行为完全不同。 */
+			UpdateStateChecksum(((uint64_t)k << 40) ^ 0x2B ^ (uint64_t)rec.tick);
 		}
 	}
 	{
@@ -18545,6 +18927,9 @@ void R3RUpdateStateChecksum()
 		for (const uint32_t k : keys) {
 			const R3RCouplePartialReserveRecord &rec = _r3r_couple_partial_reserve[k];
 			UpdateStateChecksum(((uint64_t)k << 40) ^ 0x1B ^ ((uint64_t)rec.mf_tile.base() << 8));
+			/* R3R (第 537 轮续, L-15): 同上，:13959/:13971 用
+			 * `>= R3R_COUPLE_PARTIAL_RESERVE_TICKS` 决定这份"部分预留"还认不认。 */
+			UpdateStateChecksum(((uint64_t)k << 40) ^ 0x2C ^ (uint64_t)rec.tick);
 		}
 	}
 
@@ -18556,6 +18941,87 @@ void R3RUpdateStateChecksum()
 			uint8_t track = 0;
 			if (!R3ROrphanSeenGet(j, &tile, &track, &tick)) break;
 			UpdateStateChecksum(((uint64_t)tile << 16) ^ 0x1C ^ ((uint64_t)track << 8));
+			/* R3R (第 537 轮续, L-15): `tick` 是"这个位从哪一 tick 起无主"，
+			 * `R3RReapOrphanReservationBits()` 用它判"上一 tick 也无主才回收"
+			 * （`_tick_counter - tick < 2` ⇒ 本轮跳过，pbs.cpp:655）。 */
+			UpdateStateChecksum(((uint64_t)tile << 16) ^ 0x2D ^ ((uint64_t)track << 8) ^ (uint64_t)tick);
+		}
+	}
+
+	/* R3R (第 537 轮, L-5/KI-727): 站场调度池。
+	 *
+	 * 池条目里 `issued`（已发出几份）、`limit`（共几份）、`schedule`（发哪张表）
+	 * 全都是硬模拟量：`R3RDispatchPoolAcquire()` 依 `issued >= limit` 决定这列车
+	 * 能不能领到排程，`R3RDispatchPoolPick()` 依规则三元组决定领哪张。
+	 * 在此之前**一个字段都没进校验和** ⇒ 两端对"这个场还能发几份"判断不同时，
+	 * 车辆位置/资金/随机数可以完全一致，于是原生判据说同步正常 —— 这类分叉
+	 * **永远不会产出 desync 日志**，玩家只会看到"两边车跑得不一样"。
+	 *
+	 * 遍历顺序确定：`Station::Iterate()` 按池索引升序，场与池都是 vector 的物理序。
+	 * 只有带池的车站才产生一组合计，绝大多数车站零开销（一次空 vector 判断）。 */
+	for (const Station *st : Station::Iterate()) {
+		if (st->r3r_whole_pool.empty() && st->r3r_yards.empty() &&
+				st->r3r_whole_program.empty() && !st->r3r_whole_workshop) continue;
+		const uint64_t sid = (uint64_t)st->index.base() << 32;
+		/* 分配规则程序：决定"这列车能不能领、领哪张"，同样是硬模拟量。
+		 * 每条指令的 kind/var/op/result/value/extra 全收。 */
+		auto hash_program = [](const std::vector<R3RDispatchInstruction> &prog, uint64_t key) {
+			for (const R3RDispatchInstruction &ins : prog) {
+				UpdateStateChecksum(key ^ ((uint64_t)(uint8_t)ins.kind << 0));
+				UpdateStateChecksum(key ^ ((uint64_t)(uint8_t)ins.var << 8) ^
+						((uint64_t)(uint8_t)ins.op << 16) ^ ((uint64_t)(uint8_t)ins.result << 24));
+				UpdateStateChecksum(key ^ ((uint64_t)ins.value << 16) ^ 0x22);
+				UpdateStateChecksum(key ^ ((uint64_t)ins.extra << 16) ^ 0x23);
+			}
+		};
+		hash_program(st->r3r_whole_program, sid ^ 0x24);
+		if (st->r3r_whole_workshop) UpdateStateChecksum(sid ^ 0x25);
+		/* 整站池：场 ID 记 0（与 R3R_YARD_NONE 同值，但这里只是键的一部分）。 */
+		for (const Station::R3RStationYard::R3RDispatchPoolEntry &e : st->r3r_whole_pool) {
+			UpdateStateChecksum(sid ^ 0x1D ^ ((uint64_t)e.schedule << 24) ^
+					((uint64_t)e.issued << 16) ^ ((uint64_t)e.limit << 8));
+			UpdateStateChecksum(sid ^ ((uint64_t)(e.host.base() + 1) << 16) ^ 0x1E ^
+					((uint64_t)(uint8_t)e.rule_var << 8) ^ (uint64_t)(uint16_t)e.rule_op);
+		}
+		for (size_t y = 0; y < st->r3r_yards.size(); y++) {
+			const Station::R3RStationYard &yard = st->r3r_yards[y];
+			/* 场本身的同步量：回落目标与检修所标志都会改变车辆行为。 */
+			UpdateStateChecksum(sid ^ ((uint64_t)(y + 1) << 40) ^ 0x1F ^
+					((uint64_t)yard.shared_with << 8) ^ (yard.is_workshop ? 0x1 : 0x0));
+			hash_program(yard.program, sid ^ ((uint64_t)(y + 1) << 40) ^ 0x26);
+			for (const Station::R3RStationYard::R3RDispatchPoolEntry &e : yard.pool) {
+				UpdateStateChecksum(sid ^ ((uint64_t)(y + 1) << 40) ^ 0x20 ^
+						((uint64_t)e.schedule << 24) ^ ((uint64_t)e.issued << 16) ^
+						((uint64_t)e.limit << 8));
+				UpdateStateChecksum(sid ^ ((uint64_t)(y + 1) << 40) ^
+						((uint64_t)(e.host.base() + 1) << 16) ^ 0x21 ^
+						((uint64_t)(uint8_t)e.rule_var << 8) ^ (uint64_t)(uint16_t)e.rule_op);
+			}
+		}
+	}
+
+	/* R3R (第 537 轮续, L-13): 预留闭合环的失败备忘（`_r3r_loop_memo`）。
+	 *
+	 * 它是 KI-723 存进 R3DS 的那张表。存了却不算进校验和 = 只做了一半：
+	 * 该表命中时 `ExtendTrainReservation()` 直接回放"闭合环绕回起点"的结论并写回
+	 * `new_tracks`/`enterdir`，**改变模拟结果**；两端在此分叉时坐标/资金/随机数
+	 * 仍可能逐字相同，于是既没有 desync 日志，也看不出差异。
+	 *
+	 * 键已经是确定的 64 位值（车 + 格 + 轨向），值里有 `_tick_counter`（同步量），
+	 * 所以两端同状态必得同内容，可以安全收入。`unordered_map` 先取键排序再遍历。
+	 * 只收键与"终点格/轨向/进入方向/新轨道位"，不收 `tick`：到期靠 `tick` 判定，
+	 * 但两个同状态的端 tick 必相同，收不收都一样；这里收全部四个值以免漏判。 */
+	{
+		std::vector<uint64_t> keys;
+		keys.reserve(_r3r_loop_memo.size());
+		for (const auto &kv : _r3r_loop_memo) keys.push_back(kv.first);
+		std::sort(keys.begin(), keys.end());
+		for (const uint64_t k : keys) {
+			const R3RLoopMemo &m = _r3r_loop_memo[k];
+			UpdateStateChecksum(k ^ 0x27);
+			UpdateStateChecksum(((uint64_t)m.tile.base() << 24) ^ 0x28 ^
+					((uint64_t)m.td << 8) ^ (uint64_t)m.enterdir);
+			UpdateStateChecksum(((uint64_t)m.new_tracks << 8) ^ 0x29 ^ (uint64_t)m.tick);
 		}
 	}
 }
@@ -18618,13 +19084,31 @@ void R3RWriteDesyncSummary(std::string &out)
 			const uint64_t follow = R3ROrderListIndexOrZero(v->r3r_follow_orders, r3r_live_orders);
 			const uint64_t backup = R3ROrderListIndexOrZero(v->orders_backup, r3r_live_orders);
 			const uint64_t pool   = R3ROrderListIndexOrZero(v->r3r_pool_orders, r3r_live_orders);
+			/* R3R (第 537 轮续, L-14): 追加**原生**车辆状态。
+			 *
+			 * 动机是 3 份未结案的 desync（`160820`、`170123` 都是 VEH_TRAIN 子帧，
+			 * 且两端 R3R 摘要**逐行相同**却失配）。当时能看到的只有 R3R 字段，
+			 * 而 `VEH_TRAIN` 失配意味着**车辆 tick 内部**就分叉了 —— 分叉点很可能在
+			 * 这些原生量上（速度、当前命令、运行索引、坐标），它们此前一个字都没打。
+			 *
+			 * 全部是既有内存的只读格式化：不新增跟踪、不改任何判定，
+			 * 只在写 desync 报告时执行一次。 */
 			fmt::format_to(std::back_inserter(out),
-					"  veh={} seg={} pri={} fol={} bak={} bkr={} bki={} bkt={} pool={} own={} grp={} num={} borrowed={}\n",
+					"  veh={} seg={} pri={} fol={} bak={} bkr={} bki={} bkt={} pool={} own={} grp={} num={} borrowed={}"
+					" | spd={} ord={} dest={} real={} impl={} tt={} tile={} st={:x}\n",
 					v->index.base(), v->r3r_segment_id, v->r3r_priority, follow, backup,
 					(uint32_t)v->orders_backup_real_index, (uint32_t)v->orders_backup_implicit_index,
 					(uint32_t)v->orders_backup_timetable_index, pool,
 					v->r3r_follow_owner.base(), v->group_id_backup.base(), v->unitnumber_backup,
-					v->r3r_orders_borrowed ? 1 : 0);
+					v->r3r_orders_borrowed ? 1 : 0,
+					(uint32_t)v->cur_speed,
+					(uint32_t)v->current_order.GetType(),
+					v->current_order.GetDestination().base(),
+					(uint32_t)v->cur_real_order_index,
+					(uint32_t)v->cur_implicit_order_index,
+					(uint32_t)v->cur_timetable_order_index,
+					v->tile.base(),
+					(uint32_t)v->vehstatus.base());
 			++rows;
 		}
 		if (total > rows) fmt::format_to(std::back_inserter(out), "  ... {} more vehicles with R3R state\n", total - rows);
@@ -18676,6 +19160,211 @@ void R3RWriteDesyncSummary(std::string &out)
 	for (const auto &kv : _r3r_couple_enter_tick) {
 		fmt::format_to(std::back_inserter(out), "  couple_enter veh={} owner={} tick={}\n",
 				kv.first, kv.second.owner.base(), kv.second.tick);
+	}
+
+	/* R3R (第 537 轮续, L-14): 其余 10 张会话表从"只有计数"扩成"逐行内容"。
+	 *
+	 * 此前只有 `seam` / `commit_fail` / `wait_heals` / `couple_enter` / `pool` 打行，
+	 * 剩下 10 张只给一个数字。若某次 desync 落在它们身上（它们**全部**在
+	 * `R3RUpdateStateChecksum()` 里），日志只能说明"数量不同"，指不出是哪个 key、
+	 * 哪个格 —— 这正是 KI-697 复测判据里那句"把摘要补到覆盖全部校验和项"没兑现的部分。
+	 *
+	 * 仍然只读、只在写报告时执行。每张表共用一个 `MAX_ROWS` 预算（`more` 行给出
+	 * 被截断的条数），所以报告体积有界。 */
+	auto dump_budget = [&](size_t &used, const char *name, size_t total) {
+		if (total > used) {
+			fmt::format_to(std::back_inserter(out), "  ... {} more {}\n", total - used, name);
+		}
+	};
+
+	/* `btree_set<VehicleID>` 类的四张：值只有一个 key，逐行打出即可。 */
+	{
+		size_t used = 0;
+		for (const VehicleID id : _r3r_waiter_purged) {
+			if (used >= MAX_ROWS) break;
+			fmt::format_to(std::back_inserter(out), "  waiter_purged veh={}\n", id.base());
+			++used;
+		}
+		dump_budget(used, "waiter_purged", _r3r_waiter_purged.size());
+	}
+	{
+		size_t used = 0;
+		for (const VehicleID id : _r3r_force_replan) {
+			if (used >= MAX_ROWS) break;
+			fmt::format_to(std::back_inserter(out), "  force_replan veh={}\n", id.base());
+			++used;
+		}
+		dump_budget(used, "force_replan", _r3r_force_replan.size());
+	}
+	{
+		size_t used = 0;
+		for (const VehicleID id : _r3r_just_reversed) {
+			if (used >= MAX_ROWS) break;
+			fmt::format_to(std::back_inserter(out), "  just_reversed veh={}\n", id.base());
+			++used;
+		}
+		dump_budget(used, "just_reversed", _r3r_just_reversed.size());
+	}
+	{
+		size_t used = 0;
+		for (const VehicleID id : _r3r_couple_autoreserve) {
+			if (used >= MAX_ROWS) break;
+			fmt::format_to(std::back_inserter(out), "  autoreserve veh={}\n", id.base());
+			++used;
+		}
+		dump_budget(used, "autoreserve", _r3r_couple_autoreserve.size());
+	}
+
+	/* `btree_map<VehicleID, 小值>`：no_target 只有一个字节负载。 */
+	{
+		size_t used = 0;
+		for (const auto &kv : _r3r_couple_no_target) {
+			if (used >= MAX_ROWS) break;
+			fmt::format_to(std::back_inserter(out), "  no_target veh={} v={}\n",
+					kv.first.base(), (uint32_t)kv.second);
+			++used;
+		}
+		dump_budget(used, "no_target", _r3r_couple_no_target.size());
+	}
+
+	/* 四张 `unordered_map`：先收集 key 排序，让两端输出可直接逐行 diff
+	 * （与 `R3RUpdateStateChecksum()` 同一条"顺序必须确定"的约束）。 */
+	{
+		std::vector<uint32_t> keys;
+		keys.reserve(_r3r_wbar_state.size());
+		for (const auto &kv : _r3r_wbar_state) keys.push_back(kv.first);
+		std::sort(keys.begin(), keys.end());
+		size_t used = 0;
+		for (const uint32_t k : keys) {
+			if (used >= MAX_ROWS) break;
+			const R3RWaitBarrierState &bs = _r3r_wbar_state[k];
+			fmt::format_to(std::back_inserter(out),
+					"  wbar veh={} ord={} seen={} over={}\n",
+					k, (uint32_t)bs.order_index, bs.seen_on_wp ? 1 : 0,
+					bs.overshoot ? 1 : 0);
+			++used;
+		}
+		dump_budget(used, "wbar", keys.size());
+	}
+	{
+		std::vector<uint32_t> keys;
+		keys.reserve(_r3r_pair_scan_tick.size());
+		for (const auto &kv : _r3r_pair_scan_tick) keys.push_back(kv.first);
+		std::sort(keys.begin(), keys.end());
+		size_t used = 0;
+		for (const uint32_t k : keys) {
+			if (used >= MAX_ROWS) break;
+			fmt::format_to(std::back_inserter(out), "  pair_scan veh={} tick={}\n",
+					k, _r3r_pair_scan_tick[k]);
+			++used;
+		}
+		dump_budget(used, "pair_scan", keys.size());
+	}
+	{
+		std::vector<uint32_t> keys;
+		keys.reserve(_r3r_pair_verdict.size());
+		for (const auto &kv : _r3r_pair_verdict) keys.push_back(kv.first);
+		std::sort(keys.begin(), keys.end());
+		size_t used = 0;
+		for (const uint32_t k : keys) {
+			if (used >= MAX_ROWS) break;
+			const R3RPairVerdict &pv = _r3r_pair_verdict[k];
+			fmt::format_to(std::back_inserter(out),
+					"  pair_verdict veh={} has={} cand={} tick={}\n",
+					k, pv.has_candidate ? 1 : 0, pv.candidates, (uint64_t)pv.tick);
+			++used;
+		}
+		dump_budget(used, "pair_verdict", keys.size());
+	}
+	{
+		std::vector<uint32_t> keys;
+		keys.reserve(_r3r_depot_self_release.size());
+		for (const auto &kv : _r3r_depot_self_release) keys.push_back(kv.first);
+		std::sort(keys.begin(), keys.end());
+		size_t used = 0;
+		for (const uint32_t k : keys) {
+			if (used >= MAX_ROWS) break;
+			const R3RDepotSelfReleaseRecord &rec = _r3r_depot_self_release[k];
+			fmt::format_to(std::back_inserter(out), "  depot_self_release veh={} tile={} tick={}\n",
+					k, rec.tile.base(), (uint64_t)rec.tick);
+			++used;
+		}
+		dump_budget(used, "depot_self_release", keys.size());
+	}
+	{
+		std::vector<uint32_t> keys;
+		keys.reserve(_r3r_couple_partial_reserve.size());
+		for (const auto &kv : _r3r_couple_partial_reserve) keys.push_back(kv.first);
+		std::sort(keys.begin(), keys.end());
+		size_t used = 0;
+		for (const uint32_t k : keys) {
+			if (used >= MAX_ROWS) break;
+			const R3RCouplePartialReserveRecord &rec = _r3r_couple_partial_reserve[k];
+			fmt::format_to(std::back_inserter(out),
+					"  partial_reserve veh={} mf={} tick={} logged={}\n",
+					k, rec.mf_tile.base(), (uint64_t)rec.tick, rec.logged ? 1 : 0);
+			++used;
+		}
+		dump_budget(used, "partial_reserve", keys.size());
+	}
+	/* 孤儿观察表：`std::map`，按序号取即为键序（与校验和同源）。 */
+	{
+		const size_t n = R3ROrphanSeenCount();
+		size_t used = 0;
+		for (size_t j = 0; j < n; j++) {
+			uint32_t tile = 0, tick = 0;
+			uint8_t track = 0;
+			if (!R3ROrphanSeenGet(j, &tile, &track, &tick)) break;
+			if (used >= MAX_ROWS) break;
+			fmt::format_to(std::back_inserter(out), "  orphan_seen tile={} track={} tick={}\n",
+					tile, (uint32_t)track, tick);
+			++used;
+		}
+		dump_budget(used, "orphan_seen", n);
+	}
+
+	/* R3R (第 537 轮续, L-11): 覆盖率体检结论。
+	 *
+	 * `Save_R3DS()` 每次联机存档都会算一次：凡是"写进了存档、却没登记进
+	 * `R3RUpdateStateChecksum()`"的 kind 都会被点名。这一行出现即说明
+	 * **有一整类状态在两端分叉时检不出来** —— 与 L-13/L-15 同源，必须当缺陷处理，
+	 * 而不是当噪音。正常时应为空（不打这一行）。 */
+	if (_r3r_coverage_missing != 0) {
+		out.append("  coverage: MISSING from checksum, kind=");
+		bool first = true;
+		for (uint k = 0; k < 32; k++) {
+			if ((_r3r_coverage_missing & (1u << k)) == 0) continue;
+			fmt::format_to(std::back_inserter(out), "{}{}", first ? "" : ",", k);
+			first = false;
+		}
+		out.append("\n");
+	}
+
+	/* 4. 站场调度池（第 537 轮, L-5/KI-727）：校验和已覆盖，这里让它"看得见"。 
+	 * 只列非空池；每行给出 场、排程、已发/上限、模板车、规则，便于两端逐行对照。 */
+	{
+		size_t rows = 0, total = 0;
+		for (const Station *st : Station::Iterate()) {
+			if (st->r3r_whole_pool.empty() && st->r3r_yards.empty()) continue;
+			auto dump_pool = [&](uint16_t yard, const char *tag,
+					const std::vector<Station::R3RStationYard::R3RDispatchPoolEntry> &pool) {
+				for (const Station::R3RStationYard::R3RDispatchPoolEntry &e : pool) {
+					++total;
+					if (rows >= MAX_ROWS) continue;
+					fmt::format_to(std::back_inserter(out),
+							"  pool st={} yard={}{} sched={} issued={} limit={} host={} rule={}/{}/{}\n",
+							st->index.base(), yard, tag, e.schedule, e.issued, e.limit,
+							e.host.base(), (uint32_t)(uint8_t)e.rule_var,
+							(uint32_t)(uint16_t)e.rule_op, e.rule_value);
+					++rows;
+				}
+			};
+			dump_pool(0, " whole", st->r3r_whole_pool);
+			for (size_t y = 0; y < st->r3r_yards.size(); y++) {
+				dump_pool((uint16_t)(y + 1), "", st->r3r_yards[y].pool);
+			}
+		}
+		if (total > rows) fmt::format_to(std::back_inserter(out), "  ... {} more pool entries\n", total - rows);
 	}
 	out.append("\n");
 }
