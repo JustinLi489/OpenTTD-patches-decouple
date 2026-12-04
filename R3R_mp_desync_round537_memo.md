@@ -2060,3 +2060,49 @@ if (v->orders != nullptr &&
   旧链头若还带着该位，它自己那一段会被 `ConsistNeedsRepair()` 误判。
   这是已知的、更小的瑕疵，本轮未动。
 - 三项都**未经双端实测**（沙箱限制）。
+
+---
+
+## 二十五、R3R-v1.0.9 发布记录（2026-12-04）
+
+### 25.1 三步执行
+
+1. **提交**：`3095e8dd40`，4 个 `.cpp`（`sl/afterload.cpp`、`station_cmd.cpp`、
+   `train_cmd.cpp`、`vehicle_cmd.cpp`）+ `R3R_KNOWN_ISSUES.md` + 本备忘。
+   **未碰任何 `src\*.h`** ⇒ 发布树可安全增量。
+2. **打标签**：`R3R-v1.0.9` 打在 `3095e8dd40` 上。`git describe --tags` 输出
+   **`R3R-v1.0.9`**（不是 `R3R-v1.0.8-N-g…`），这是版本号正确的充要条件。
+3. **打包**：以 v1.0.8 包为基底，替换 `openttd.exe` + 全部 66 个 `lang\*.lng`，
+   顶层目录改名，其余条目原样保留（含 `baseset\`、`ai\`、`game\`、`scripts\`、教程 pptx）。
+
+### 25.2 打包过程中修掉的一个 bug（值得记下）
+
+第一版脚本用 `zout.writestr(info, data)` 复用旧 `ZipInfo`，结果 **69 个条目仍带旧顶层目录名**
+（`OpenTTD-R3R-v1.0.8/...`），包内同时出现两个顶层 —— `testzip()` 查不出来，
+只有把 `namelist()` 的顶层集合打出来才发现。
+修法：`ni = copy.copy(info); ni.filename = out`。**今后打包必须核对顶层目录只有一个。**
+
+### 25.3 自证清单（全部通过）
+
+| 项 | 结果 |
+|---|---|
+| `git describe --tags` | `R3R-v1.0.9` |
+| `rev.cpp` | `R3R-v1.0.9` / `modified=0` / `tagged=1` / hash `3095e8dd40…` |
+| 运行时首行 | `Starting dedicated server, version R3R-v1.0.9` |
+| 探针字面量 | `R3R_debug.log` / `CPL-SCAN` / `FOLDCHK` / `LOCO-MOVE` **全 miss** |
+| 功能字面量 | `R3R state:` / `coverage` / `segment-edit` / `spd=` **全 hit** |
+| exe | 23 972 864 B |
+| 包 | 17 410 068 B / 142 条目 / `testzip()` None |
+| 包内 exe | 与 `build-release\openttd.exe` 逐字节相同 |
+| 条目顺序 | 与 v1.0.8 包**同名同序**（仅顶层改名） |
+| 语言包 | exe `0x35CE8996`，包内 66 个 `.lng` **全部** `0x35CE8996` |
+| `baseset` | 与 v1.0.8 包 md5 **23/23 相同** |
+| 解压实跑 | 版本正确、**无** `No available language packs`（KI-722 未复发） |
+
+`sha256 = b2eda75e8433275aded6f31bfa3600ac4bb84947dd941b6c639938370648dbc2`
+
+### 25.4 未做
+
+- `git push`（含标签）与 GitHub release 资产上传 —— 玩家未要求。
+- 双端联机实测 —— 沙箱起不了第二实例。
+- 旧包备份：v1.0.8 包仍在原处未动。

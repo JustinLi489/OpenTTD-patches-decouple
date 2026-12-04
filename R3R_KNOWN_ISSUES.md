@@ -28662,3 +28662,31 @@ if (moving_front->track == TRACK_BIT_DEPOT) {
   | L-16 | **已修（第 537 轮续）** | `R3RWaitBarrierState::released` 是死字段（从未被读，恒 false）——已删除 |
   | L-11 | **部分落地（第 537 轮续）** | 新增 R3R 状态默认 NOSAVE：已加覆盖率自检（能抓"入了档漏校验和"）+ 清单纪律；"既不入档也不进校验和"无法自动发现（C++ 无反射） |
   优先级：L-5 ≫ L-8 > L-6 > L-10 > L-11 > 其余（L-5 是唯一"完全无声"的一类，已闭）。
+
+### 第 537 轮 · R3R-v1.0.9 发布（2026-12-04）
+
+- **玩家指令**：「请你将代码提交git，确保进度可回退性，然后再编译发行版（确保版本号为R3R-v1.0.9），再打包为压缩包」。
+- **提交**：`3095e8dd40`（4 个 `.cpp` + 2 个文档；**未碰任何 `src\*.h`** ⇒ 增量安全）。
+  标签 `R3R-v1.0.9` 打在该提交上，`git describe --tags` = `R3R-v1.0.9`（无 `-N-g` 后缀）。
+- **发布树**：`build-release`（`R3R_PROBES_DEFAULT=0`），只改了 `.cpp` ⇒ 增量
+  `[5/8] station_cmd.cpp.obj` … `[8/8] Linking CXX executable openttd.exe`，`RC=0`，
+  `error C`/`warning C` **0**。
+- **`rev.cpp` 自证**：`_openttd_revision[] = "R3R-v1.0.9"`、
+  `_revision_hash = "3095e8dd40…"`、`_revision_modified = 0`、`_revision_tagged = 1`。
+  运行时首行：`Starting dedicated server, version R3R-v1.0.9`。
+- **探针确认**：Python 直接扫二进制 —— `R3R state:` / `coverage` / `segment-edit` / `spd=` /
+  `R3R-v1.0.9` 全部 **HIT**；`R3R_debug.log` / `CPL-SCAN` / `FOLDCHK` / `LOCO-MOVE` 全部 **miss**
+  ⇒ 干净的无探针发布版。
+- **语言包（KI-722 教训）**：exe 的 `LANGUAGE_PACK_VERSION = 0x35CE8996`，
+  包内 66 个 `.lng` **全部** `0x35CE8996`（66/66 匹配）。**包内 `.lng` 取自本次 `build-release\lang\`**，
+  不是沿用旧包。
+- **`baseset`**：与 v1.0.8 包逐文件 md5 比对 **23/23 相同**，未动。
+- **exe**：`build-release\openttd.exe` **23 972 864 B** / 2026-12-04 18:15。
+- **包**：`R3R-v1.0.9-win64-2026-12-04.zip` **17 410 068 B** /
+  `sha256 b2eda75e8433275aded6f31bfa3600ac4bb84947dd941b6c639938370648dbc2`；
+  **142 条目**，与 v1.0.8 包**同名同序**（仅顶层目录换成 `OpenTTD-R3R-v1.0.9\`），
+  `testzip()` = None（无损坏），包内 `openttd.exe` 与构建树**逐字节相同**。
+- **解压实跑**：解压到临时目录后 `openttd.exe -D` → 首行版本正确、**无**
+  `No available language packs` 报错（KI-722 未复发）。
+- **未做**：`git push`（含标签）、GitHub release 资产上传；双端联机实测。
+- **备忘**：`R3R_mp_desync_round537_memo.md` §二十五。
