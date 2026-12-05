@@ -3891,6 +3891,8 @@ static CommandCost ValidateTrains(Train *original_dst, Train *dst, Train *origin
  * ownership after they rearranged a chain. Definition sits with the rest of the
  * couple-priority helpers further down in this file. */
 static void R3RSyncChainAfterDepotEdit(Train *chain);
+static std::vector<Train *> R3RGetSegmentHeads(Train *chain);   /* KI-748 */
+static void R3RTraceDepotEdit(Train *chain, const char *stage);
 static void R3RNormaliseChainGroups(Train *head);
 static void R3RBorrowControlTraitsLive(Train *chain, const char *tag);
 
@@ -4283,7 +4285,40 @@ static void NormaliseTrainHead(Train *head)
 
 	/* If we don't have a unit number yet, set one. */
 	if (head->unitnumber != 0 || HasBit(head->subtype, GVSF_VIRTUAL)) return;
-	head->unitnumber = Company::Get(head->owner)->freeunits[head->type].UseID(GetFreeUnitNumber(VehicleType::Train));
+	/* R3R (第 538 轮, KI-736): 这里**不能**用 GetFreeUnitNumber()。
+	 *
+	 * 它读的是全局 `_current_company`（`vehicle.cpp:3124-3125`），只在命令执行期有效。
+	 * 而本函数会从 tick 被调到：`TrainLocoHandler → DecoupleTrain → NormaliseTrainHead`
+	 * （R3R 的 DECOUPLE 订单在**车站**执行）。tick 期间 `_current_company` 停在
+	 * COMPANY_SPECTATOR/无效值 ⇒ `Company::Get()` 返回 nullptr ⇒
+	 * `c->group_all[type].num_vehicle` 空指针解引用。
+	 *
+	 * 现场即本轮的 3 份崩溃（`crash-20261204T153209Z` / `...154654Z` / `...154802Z`，
+	 * 三份栈逐字相同）：`Fault addr FFFFFFFFFFFFFFFF`、`Message: <none>`
+	 * —— 是纯访问违例，`WITH_ASSERT` 也拦不住。汇编旁证：
+	 * `movzx eax, word ptr [rax+rcx+0x1F48]` 且崩时 `RAX = 0`。
+	 *
+	 * 而 R3R 自己在 `DecoupleTrain()`（本文件 `:9356-9384`）的注释里早已写明
+	 * "NOT via GetFreeUnitNumber() which reads the global _current_company
+	 * (invalid during vehicle ticks → crash)"，却又在 `:9376-9379` 把"万一没取到号"
+	 * 兜给本函数的这一段 —— 兜底本身正是崩溃点。
+	 *
+	 * 改为按 `head->owner` 取自己的号池，并保留 GetFreeUnitNumber() 的两道检查
+	 * （公司车辆上限、号池满）。公司无效时不发号：宁可暂时无号，也不能崩。 */
+	if (Company *const c = Company::GetIfValid(head->owner); c != nullptr) {
+		uint max_veh;
+		switch (head->type) {
+			case VehicleType::Train:    max_veh = _settings_game.vehicle.max_trains;   break;
+			case VehicleType::Road:     max_veh = _settings_game.vehicle.max_roadveh;  break;
+			case VehicleType::Ship:     max_veh = _settings_game.vehicle.max_ships;    break;
+			case VehicleType::Aircraft: max_veh = _settings_game.vehicle.max_aircraft; break;
+			default:                    max_veh = 0; break;
+		}
+		if (c->group_all[head->type].num_vehicle < max_veh) {
+			const UnitID n = c->freeunits[head->type].NextID();
+			if (n != UINT16_MAX) head->unitnumber = c->freeunits[head->type].UseID(n);
+		}
+	}
 }
 
 CommandCost CmdMoveVirtualRailVehicle(DoCommandFlags flags, VehicleID src_veh, VehicleID dest_veh, MoveRailVehicleFlags move_flags)
@@ -4437,6 +4472,29 @@ CommandCost CmdMoveRailVehicle(DoCommandFlags flags, VehicleID src_veh, VehicleI
 	 * no longer addressable as a whole; and the ★/⊗ marking below must never weld a
 	 * chain whose parts R3R can not re-order individually. */
 	const bool moved_block_real_artic = move_chain && R3RChainHasRealArticPart(src);
+
+	/* R3R (第 538 轮, KI-748): **合链时"被挂接方优先"的段头快照**。
+	 *
+	 * `Couple()` 有一条明确规则（见 `R3RMergePriorities()`）：
+	 * "passive list first, active list appended" —— 被挂接的车底整体排在被挂机车之前，
+	 * 于是它的排程继续被执行（它成为控制段）。**车库拖拽合链是同一个语义，
+	 * 却一直没有这条规则**，退化成"按物理顺序" ⇒ 拖到前方时**被拖动的 src 成为控制段**，
+	 * 而被插入的 dst 排程被顶掉。
+	 *
+	 * 玩家 2026-12-05 明确指出正确值：「控制段应为第二段」（即 dst 一侧），
+	 * 并纠正了判据：两端 `out` 都是 `87=1, 88=2` —— **两端一致地错**，
+	 * 所以"两端相同"不能作为正确的证据（§38 的教训）。
+	 *
+	 * 采集点必须在 `ArrangeTrains()` 之前：之后两条链已经拼成一条，
+	 * `original_dst_head` 会变成链中间的段，`R3RGetSegmentHeads()` 只往后看会丢段。
+	 * 只在「两条非空链真正合并」时采集（`original_dst_head == nullptr` 覆盖
+	 * "同一链内移动"与"拖到空处新建链"两种情况，与 `:4451` 的约定一致）。 */
+	std::vector<Train *> r3r_merge_passive_segs;
+	std::vector<Train *> r3r_merge_active_segs;
+	if (move_chain && original_dst_head != nullptr && original_src_head != nullptr) {
+		r3r_merge_passive_segs = R3RGetSegmentHeads(original_dst_head);
+		r3r_merge_active_segs = R3RGetSegmentHeads(original_src_head);
+	}
 
 	/* (Re)arrange the trains in the wanted arrangement. */
 	ArrangeTrains(&dst_head, dst, &src_head, src, move_chain);
@@ -4646,6 +4704,35 @@ CommandCost CmdMoveRailVehicle(DoCommandFlags flags, VehicleID src_veh, VehicleI
 			} else {
 				src->SetSegmentFront();
 				moved_block_tail->SetSegmentBack();
+			}
+		}
+
+		/* R3R (第 538 轮, KI-748): **把"被挂接方优先"落实到优先级上**。
+		 *
+		 * 只在两条非空链真正合并时执行（快照非空即满足）。做法是直接按
+		 * 「passive（被插入的 dst 一侧，按物理序）→ active（被拖动的 src 一侧，按物理序）」
+		 * 重新编号为 1..N —— 这等价于 `R3RMergePriorities()` 想要的分布，
+		 * 区别是**不依赖调用前 pri 已经紧凑**（车库拖拽做不到那个前提，
+		 * 直接用 `Merge` 的 `+=` 会造出并列，随后 Renumber 又按物理序排回原样）。
+		 *
+		 * 效果：
+		 *  - **拖到后方**：dst 本来就在前（物理序 dst, src），结果与改动前**逐字相同** ⇒ 零影响；
+		 *  - **拖到前方**：物理序是 src, dst，改动前 src 拿到 1（成为控制段）；
+		 *    改动后 dst 拿到 1 ⇒ **被插入的 dst 继续执行自己的排程**，与 `Couple()` 同义。
+		 *
+		 * `s->First() == merged` 过滤掉本次拖动中被拆走的段（它们属于另一条链，
+		 * 由那条链自己的提交点重排）。 */
+		if (!r3r_merge_passive_segs.empty() && !r3r_merge_active_segs.empty()) {
+			Train *const merged = (dst_head != nullptr) ? dst_head->First()
+					: (src_head != nullptr ? src_head->First() : nullptr);
+			if (merged != nullptr) {
+				uint16_t r3r_next_pri = 1;
+				for (Train *s : r3r_merge_passive_segs) {
+					if (s != nullptr && s->First() == merged) s->r3r_priority = r3r_next_pri++;
+				}
+				for (Train *s : r3r_merge_active_segs) {
+					if (s != nullptr && s->First() == merged) s->r3r_priority = r3r_next_pri++;
+				}
 			}
 		}
 
@@ -6991,6 +7078,8 @@ static uint16_t R3RSkipCoupleAirRanges(Train *v)
  * @param chain Chain head of one resulting chain; may be nullptr.
  * @param tag Commit point name (couple / decouple-v / decouple-u / depot-edit / clone).
  */
+static void R3RRenumberPriorities(Train *chain);   /* KI-747: 收口末尾压实优先级 */
+
 static void R3RSettleChainSegments(Train *chain, const char *tag)
 {
 	/* R3R (KI-542, 第 379 轮；第 380 轮降级为"只补空、不覆盖")：本函数是所有提交点
@@ -7084,7 +7173,32 @@ static void R3RSettleChainSegments(Train *chain, const char *tag)
 	 * 的表）由 GetEffectiveOrders() 自动带入正确的表，不需要额外判断。 */
 	R3RSkipCoupleAirRanges(chain);
 
-		/* R3R (第 191 轮 probe, read-only): 玩家 2026-10-01 要求"每次列车进行 R3R 行为，
+	/* R3R (第 538 轮, KI-747): **提交点收口时压实优先级**，保证不变量恒成立。
+	 *
+	 * 不变量：一条链上每个段头的 `r3r_priority` 必须恰好构成 `{1..N}` 的排列。
+	 *
+	 * 玩家 2026-12-05 指出：两段的链合法值只有 `{1,2}`，而实测两端分别是
+	 * `{1,3}`（客户端）与 `{1,1}`（服务端）—— **两端都不合法，只是错法不同**。
+	 * 我此前一直在问"哪一端对"，那是错误的提问方式：这类缺陷的正确判据是
+	 * **"这个量是否满足不变量"**，而不是"两端是否相同"。
+	 *
+	 * 实证（本函数新加的 `pri-invalid` 检查第一次运行就逮到）：
+	 *   `pri-invalid: head=0 nseg=1 got=[2]`
+	 * —— 一条**单段链**的 pri 是 2。单段链唯一合法值就是 1，说明它曾经是多段链、
+	 * 某一段被拖走后**没有任何一次 Renumber 覆盖到它**（KI-742 的"空洞"）。
+	 *
+	 * 放在收口末尾（而不是开头）是必须的：上面的 `R3RResyncSegmentFronts()` 会改写
+	 * ★ 标记，段集合在那之前可能仍是旧的。收口末尾的段集合才是提交点的最终形态。
+	 *
+	 * 放在这里也解决了"非法值被写进存档"：`settle` 是所有提交点（couple /
+	 * decouple / depot-edit）的必经之路，压实后内存恒合法 ⇒ 写档恒合法 ⇒
+	 * 客户端读档读到的就是合法值，不需要在读档时再修（那会违反 KI-744 的口径）。
+	 *
+	 * 确定性：`R3RRenumberPriorities()` 是稳定排序，只依赖段集合与其当前 pri；
+	 * 两端执行同一命令流 ⇒ 结果相同 ⇒ 不会引入新的失配。 */
+	R3RRenumberPriorities(chain);
+
+	/* R3R (第 191 轮 probe, read-only): 玩家 2026-10-01 要求"每次列车进行 R3R 行为，
 	 * 就把有关段的编号和名称打印出来"。提交点是封闭事件集（couple / decouple-v /
 	 * decouple-u / depot-edit / load），不是每帧，故无条件打：SEGTR-SNAP 之后才是
 	 * 该次行为终值（上面的步骤全跑完），GEO 只对多段/长链打，本行对每次行为都给。 */
@@ -7200,9 +7314,78 @@ static void R3RMergePriorities(const std::vector<Train *> &passive_segs, const s
  *
  * @param chain Head of the consist.
  */
+/** R3R (KI-746 取证): `R3RRenumberPriorities()` 收到**非链头**入参的次数。
+ * 非零即说明有调用点传了中间段，而修复前那会让段集合残缺（只压实后半条链）。 */
+static uint32_t _r3r_renumber_nonhead_calls = 0;
+
 static void R3RRenumberPriorities(Train *chain)
 {
+	if (chain == nullptr) return;
+
+	/* R3R (第 538 轮, KI-746): **入参必须归一化到真链头**。
+	 *
+	 * `R3RGetSegmentHeads()` 把入参**无条件**当作第一个段头、只往后遍历。
+	 * 传入中间段时，**前半条链的段全部丢失** ⇒ 本函数只给后半段赋 1..k，
+	 * 前半段保留旧值 ⇒ 整条链的优先级不再紧凑。
+	 *
+	 * 现场（2026-12-05 19:40 复现，玩家口径「拖到前方才不同步」）：
+	 *   命令2(frame 0x20F0) 结束时两端 `veh87 pri=1` 一致；
+	 *   208 帧后命令3(frame 0x21C0) 进入 `R3RSyncChainAfterDepotEdit` 时
+	 *   **客户端 `veh87 pri=3`、服务端 `pri=1`**（两端 `out` 又一致）。
+	 * 而 `r3r_priority` 的写入点只有三处，能产生 3 的只有
+	 * `R3RMergePriorities()`（`+passive_segs.size()`）⇒ 某次 Couple 后
+	 * **`R3RRenumberPriorities()` 没有压实到 87** ⇒ 它看到的段集合是残缺的。
+	 *
+	 * 归一化是幂等的：真链头时 `First()` 就是自身，行为与修复前逐字相同。
+	 * 这比在单个调用点补救更根本：**所有**调用点（Couple / DecoupleTrain /
+	 * depot-edit / Reelect / 读档重建）都一次性受益。 */
+	if (chain->First() != chain) {
+		_r3r_renumber_nonhead_calls++;
+		chain = chain->First();
+	}
+
 	std::vector<Train *> segs = R3RGetSegmentHeads(chain);
+	if (segs.empty()) return;
+
+	/* R3R (第 538 轮, KI-741): **陈旧优先级不得参与排序**。
+	 *
+	 * 现场（2026-12-05 第四次回环，`desync-*220655Z`）：两端在同一段链上分别是
+	 *   服务端 `[87 pri=1] [88 pri=1]`
+	 *   客户端 `[87 pri=3] [88 pri=1]`
+	 * 而 `chain order` 两端都是 `[87>88]` —— **只有两段**。
+	 * N 个段的合法优先级只能是 1..N，所以客户端的 `pri=3` 是**上一轮编辑遗留的空洞**
+	 * （某次曾有三段，重排给过 1/2/3，之后一段被拖走却没有任何一次重排覆盖到它）。
+	 *
+	 * 旧实现"按现有 pri 从小到大取值重赋 1..N"，于是把陈旧值当成**排序依据**：
+	 *   服务端 `{1,1}` ⇒ 并列 ⇒ 按物理顺序 ⇒ `87=1, 88=2`（87 当控制段）
+	 *   客户端 `{3,1}` ⇒ 88 更小     ⇒ `88=1, 87=2`（**88 当控制段**）
+	 * ⇒ 同一条拖拽命令在两端排出相反的控制段，随后 `R3RSyncDrivingOrders()` 让
+	 * `87` 一端自持、一端变成跟随者（`bor=1 fol=5`），失同步。
+	 *
+	 * 修法：**先校验输入是不是 `{1..N}` 的一个排列**。
+	 *  - 是（正常情况）⇒ 行为与旧实现完全一致，零语义变化；
+	 *  - 不是（说明有陈旧/重复/越界值）⇒ 这些值本身已经不可信，**改用链的物理顺序**。
+	 *    物理顺序两端必然一致（`chain order` 实测相同），因此结果确定且可复现，
+	 *    不会再把"历史上曾经有几个段"这种无关信息带进控制段选举。
+	 *
+	 * 只影响"输入已经不自洽"的情形；输入自洽时逐字保持原有排序语义。 */
+	bool compact = true;
+	{
+		std::vector<uint16_t> have;
+		have.reserve(segs.size());
+		for (Train *s : segs) have.push_back(s->r3r_priority);
+		std::sort(have.begin(), have.end());
+		for (size_t i = 0; i < have.size(); i++) {
+			if (have[i] != (uint16_t)(i + 1)) { compact = false; break; }
+		}
+	}
+
+	if (!compact) {
+		/* 陈旧值不可信：按物理顺序重赋，`segs` 本身已是 `chain->Next()` 的顺序。 */
+		for (size_t i = 0; i < segs.size(); i++) segs[i]->r3r_priority = (uint16_t)(i + 1);
+		return;
+	}
+
 	uint16_t next = 1;
 	/* Repeatedly take the lowest remaining priority; scanning left to right
 	 * with a strict < keeps ties in physical order. Segment counts are tiny. */
@@ -7319,6 +7502,8 @@ static void R3RBorrowControlTraitsLive(Train *chain, const char *tag);
 /* R3R (第 537 轮, KI-725): 定义在文件后部（desync 摘要用），此处前向声明即可。 */
 static bool R3RVehicleHasSyncState(const Vehicle *v);
 
+
+
 void R3RRebuildCouplePriorities(Train *chain)
 {
 	if (chain == nullptr) return;
@@ -7350,8 +7535,27 @@ void R3RRebuildCouplePriorities(Train *chain)
 	 * 现场档里 3、4 号在**读档那一刻**就已经停在 unitnumber_backup（日志
 	 * SEGLOAD-PARK veh=45 ubk=3 / veh=48 ubk=4），而那两节车是链中间车、
 	 * 界面 row none ⇒ 号用不上、看不见、还占着池位。只修"以后不再冻结"治不了
-	 * 存量，所以读档路径必须回收一次；段首的备份一律保留。 */
-	R3RReleaseStaleNonSegmentUnitNumbers(chain);
+	 * 存量，所以读档路径必须回收一次；段首的备份一律保留。
+	 *
+	 * R3R (第 538 轮, KI-744): **必须与下面的 settle 一起被 `keep_saved_segment_state` 保护**。
+	 *
+	 * 这是"读档期单边状态迁移"漏掉的最后一处：上面已经把 settle/重排全部放进了
+	 * `if (!keep_saved_segment_state)`，唯独这个清理是无条件执行的 —— 而它会把
+	 * `unitnumber_backup` **清零**（`R3RReleaseParkedUnitNumber`，`:4140`）。
+	 * 服务端从不重载 ⇒ 永远不跑它、内存里保留原值；客户端每次载入都跑 ⇒ 被清零。
+	 * 而 `unitnumber_backup` **在校验和里**（`R3RUpdateStateChecksum()` 的 `<< 16`）
+	 * ⇒ **一载入就不同，零命令、全停也会在载入后第一次校验就报失配**。
+	 *
+	 * 实证（2026-12-05 07:22 的零操作 desync，两端各自写出的存档逐字段对比）：
+	 *   client `veh0 unb=0` / server `veh0 unb=1`，**61 辆车里只有这一个字段不同**。
+	 * 现场表现完全吻合玩家的观察：重连两次、无任何操作、全停，仍然必报。
+	 *
+	 * 修法与 settle 同源：**存档已带 R3R 状态时不得在读档阶段改动它**；
+	 * 新产生的"幽灵号"由提交点的 `R3RReleaseParkedUnitNumber(src, "not-segment")`
+	 * （`:4609`）处理 —— 那条路由命令驱动，两端执行同一命令流，天然收敛。
+	 * 旧存档（R3VP 之前）读回来没有同步状态，`keep_saved_segment_state` 为 false，
+	 * 仍走原来的清理路径，行为不变。 */
+	if (!keep_saved_segment_state) R3RReleaseStaleNonSegmentUnitNumbers(chain);
 
 	/* R3R (第 206 轮探针, 只读): 读档重建入口的索引基线。本函数只被
 	 * AfterLoadVehiclesPhase2() 调用 ⇒ 这条只在读档时出现一次，用来把
@@ -7385,10 +7589,14 @@ void R3RRebuildCouplePriorities(Train *chain)
 	 * whatever its orders pointer says. Dropping the park here is what made the
 	 * vehicle come back as "no schedule" after a save/load. */
 	if (chain->orders_backup != nullptr) {
-		chain->r3r_orders_borrowed = true;
+		/* R3R (第 538 轮, KI-744): 与其余重建步骤同受保护 —— 存档里已有 R3R 状态时，
+		 * 读档不得改写 `r3r_orders_borrowed`（它在校验和里）。只在旧档（无同步状态）
+		 * 需要从指针推导借用态时才写。 */
+		if (!keep_saved_segment_state) chain->r3r_orders_borrowed = true;
 		if (!keep_saved_segment_state) R3RRenumberPriorities(chain);
-		/* R3R (KI-263): see the note at the end of this function. */
-		R3RBorrowControlTraitsLive(chain, "load");
+		/* R3R (KI-263): see the note at the end of this function.
+		 * R3R (KI-744): 与 settle 同受保护 —— 读档不得撤销存档里已有的借用态。 */
+		if (!keep_saved_segment_state) R3RBorrowControlTraitsLive(chain, "load");
 		if (!keep_saved_segment_state) R3RSettleChainSegments(chain, "load");
 		return;
 	}
@@ -7401,7 +7609,8 @@ void R3RRebuildCouplePriorities(Train *chain)
 	 * follow pointer survives -- a state in which the really running schedule has
 	 * no command owner at all. */
 	if (chain->r3r_follow_orders != nullptr) {
-		chain->r3r_orders_borrowed = true;
+		/* R3R (第 538 轮, KI-744): 同上 —— 读档不得改写借用标志。 */
+		if (!keep_saved_segment_state) chain->r3r_orders_borrowed = true;
 		std::vector<Train *> follow_segs = R3RGetSegmentHeads(chain);
 		Train *follow_owner = nullptr;
 		if (chain->r3r_follow_owner != VehicleID::Invalid()) {
@@ -7419,7 +7628,7 @@ void R3RRebuildCouplePriorities(Train *chain)
 				if (s != follow_owner) s->r3r_priority = follow_next++;
 			}
 		}
-		R3RBorrowControlTraitsLive(chain, "load");
+		if (!keep_saved_segment_state) R3RBorrowControlTraitsLive(chain, "load");
 		if (!keep_saved_segment_state) R3RSettleChainSegments(chain, "load");
 		return;
 	}
@@ -7484,10 +7693,17 @@ void R3RRebuildCouplePriorities(Train *chain)
 	 *    链头自己的 *_backup 再穿 ⇒ 谁也没丢，解耦/解借时原样还回。
 	 *  - 幂等：已经穿着同一个号/名时无动作，所以本 exe 之后的档读进来不会反复搬。
 	 * 必须在 R3RSettleChainSegments() 之前调用：那个提交点会把链头活字段镜像进
-	 * 控制段行（R3RSyncSegmentTraits）。 */
-	R3RBorrowControlTraitsLive(chain, "load");
+	 * 控制段行（R3RSyncSegmentTraits）。
+	 *
+	 * R3R (第 538 轮, KI-744): **必须与紧随其后的 settle 一同受 `keep_saved_segment_state` 保护**。
+	 * 这里原先无条件调用，而函数内的"脱下"分支（`ctrl == chain`，`:8248` 起）会执行
+	 * `unitnumber = unitnumber_backup; unitnumber_backup = 0;` —— 也就是**在读档时撤销借用**。
+	 * 服务端从不重载、保留借用态（实测 `veh0 unit=5 unb=1`），客户端每次载入都被撤销成
+	 * （`unit=1 unb=0`）⇒ 两个字段**都在校验和里** ⇒ 载入后第一次校验必报失配。
+	 * 现场（2026-12-05 07:22）：两端存档里 `veh0` 恰好 `unitnumber` 5 vs 1、
+	 * `unitnumber_backup` 1 vs 0，其余 60 辆逐字节相同。 */
+	if (!keep_saved_segment_state) R3RBorrowControlTraitsLive(chain, "load");
 	if (!keep_saved_segment_state) R3RSettleChainSegments(chain, "load");
-
 }
 
 /**
@@ -8246,6 +8462,36 @@ static void R3RSyncChainAfterDepotEdit(Train *chain)
 {
 	if (chain == nullptr) return;
 
+	/* R3R (第 538 轮, KI-745): **任何中间段都先归一到真链头**。
+	 *
+	 * `ArrangeTrains()`（`:3948`）只在两种情况下改写 `dst_head`：同一链内移动、
+	 * 或拖到空处新建链。**把一整条链拖到另一条链的前方时**：
+	 *   - `src == *src_head` 且 `move_chain` ⇒ `*src_head = nullptr`；
+	 *   - `*dst_head` **原样保留** —— 但 dst 已被顶到后面，**它不再是链头，而是中间段**。
+	 * 于是 `CmdMoveRailVehicle` 末尾的 `R3RSyncChainAfterDepotEdit(dst_head)`
+	 * 收到的是中间段。
+	 *
+	 * 而 `R3RGetSegmentHeads(chain)` 把入参**无条件**当作第一个段头、只往后遍历
+	 * ⇒ 收到中间段时**前半条链的段全部丢失**，并且若该中间段本身不是 ★，
+	 * 连它自己都会被当成段头。`R3RRenumberPriorities()` 与
+	 * `R3RSettleChainSegments()` 全部以这个残缺集合为输入 ⇒
+	 * 只给后半段重赋 1..N、前半段保留旧值 ⇒ 优先级不再紧凑（KI-742 的来源），
+	 * 两端若历史旧值不同，重排结果就不同 ⇒ 控制段选举不同 ⇒ 失配。
+	 *
+	 * ⇒ **"拖到后方"不触发（dst 仍是链头），"拖到前方"必然触发**，
+	 * 与玩家 2026-12-05 的复现条件完全一致。
+	 *
+	 * 归一化是幂等的：传入真链头时 `First()` 就是它自己，行为与修复前逐字相同；
+	 * 传入中间段时回到链头，段集合恢复完整。 */
+	const bool r3r_was_head = (chain->First() == chain);
+	chain = chain->First();
+	if (chain == nullptr) return;
+
+	/* KI-745 的取证标记：`in-nonhead` 表示**调用方传进来的是中间段**（已被归一化救回）。
+	 * 修复前这种调用会让 `R3RGetSegmentHeads()` 只看到后半条链；
+	 * 修复后仍保留这个标记，用来在 desync 报告里确认该路径是否被走过。 */
+	R3RTraceDepotEdit(chain, r3r_was_head ? "in" : "in-nonhead");
+
 	R3RRenumberPriorities(chain);
 	/* R3R (第 196 轮 / 缺口 A): 压实老次序之后先重发号码牌 —— 车库拖动可能把持表
 	 * 段切走，此时"谁真正拿着排程"才是控制段（见 R3RReelectControlSegment()）。 */
@@ -8388,6 +8634,8 @@ static void R3RSyncChainAfterDepotEdit(Train *chain)
 	/* R3R (第 152 轮 / P1=甲): 车库编辑提交点末尾。
 	 * 拖动会拆链/并链，是"链头段与命令所有者分离"的第三个主现场。 */
 	R3RSettleChainSegments(chain, "depot-edit");
+
+	R3RTraceDepotEdit(chain, "out");
 }
 
 /**
@@ -18767,11 +19015,119 @@ static uint64_t R3ROrderListIndexOrZero(const OrderList *ol, const std::vector<c
  * 调用点：src\openttd.cpp 的 `if (_networking)` 段（与日期/公司块同一位置），
  * 两端在同一 tick 走同一序列，因此累计值可比。
  */
+/**
+ * R3R (第 538 轮, KI-738): R3R 用于"段身份 / 铰接角色"的 `VehicleRailFlag` 位集合。
+ *
+ * 这些位决定 `R3RGetSegmentHeads()` 能看到几段（`SegmentFront` 是它的唯一输入），
+ * 是段 ID、控制段、优先级、借用关系的**上游**。因此必须同时满足：
+ *  ① 进 `R3RUpdateStateChecksum()` —— 否则两端不同也检不出；
+ *  ② 进 desync 摘要 —— 检出后要能直接看出是哪一位不同。
+ * 两处共用本常量，避免两边手写掩码写歪。
+ *
+ * **不含** `ForceReserveOnce`(27)：一次性授权，属会话态、与 tick 时序强相关，
+ * 收进来容易误报。也不含上游位（Stuck、Breakdown 系列、Platform 系列等）。
+ */
+static constexpr uint32_t R3R_STRUCTURAL_RAIL_FLAGS =
+		(1u << (uint32_t)VehicleRailFlag::SegmentFront) |
+		(1u << (uint32_t)VehicleRailFlag::SegmentBack) |
+		(1u << (uint32_t)VehicleRailFlag::ArticGroupHead) |
+		(1u << (uint32_t)VehicleRailFlag::ArticGroupMember) |
+		(1u << (uint32_t)VehicleRailFlag::SegmentFlipped) |
+		(1u << (uint32_t)VehicleRailFlag::FakeDualHead) |
+		(1u << (uint32_t)VehicleRailFlag::ArticGroupFlipped);
+
+/**
+ * R3R (第 538 轮, KI-750): **每帧**检查优先级不变量，并把违反写盘。
+ *
+ * 为什么需要"每帧"而不是"失配后看存档"：
+ * 2026-12-05 一整天都栽在同一个坑上 —— 拿**失配之后**写出的存档/摘要去判断，
+ * 而非法状态是**瞬态**的（§37.3：`pri=3` 在写档前已被兜底拉回）。
+ * 于是出现过"两端存档逐行相同却仍报失配"，还两次据此得出错误结论。
+ *
+ * 本探针把检查放到**每一帧**（`R3RUpdateStateChecksum()` 每帧调用一次），
+ * 一旦发现某条链的 `pri` 集合不是 `{1..N}` 的排列，立刻记录
+ * 「帧号 + 链头 + 实际集合 + 控制段」，追加写 `build\r3r_pri_trace.txt`。
+ *
+ * 两端各跑一次，比对两个文件：**第一个不同的帧号即分叉起点**，
+ * 而它给出的集合与控制段直接说明"错成了什么样"。
+ *
+ * 纯只读：只遍历、只写日志，不改任何状态。单机时 `R3RUpdateStateChecksum()`
+ * 已早退，所以本函数也只在联机时运行。
+ */
+extern uint32_t _frame_counter;
+
+static void R3RDbgTracePriorityInvariant()
+{
+	static uint32_t last_frame = UINT32_MAX;
+	/* 同一帧可能被多次调用（不同公司块），只记一次。 */
+	if (last_frame == _frame_counter) return;
+	last_frame = _frame_counter;
+
+	bool any_bad = false;
+	std::string line;
+	for (const Vehicle *v : Vehicle::Iterate()) {
+		if (v->type != VehicleType::Train) continue;
+		const Train *const head = Train::From(v);
+		if (!head->IsFrontEngine()) continue;
+
+		std::vector<uint16_t> pris;
+		for (const Train *w = head; w != nullptr; w = w->Next()) {
+			if (w == head || w->IsSegmentFront()) pris.push_back(w->r3r_priority);
+		}
+		if (pris.size() < 2) {
+			/* 单段链也必须恰好是 1；`head=0 nseg=1 got=[2]` 就是这么暴露的。 */
+			if (pris.size() == 1 && pris[0] != 1) {
+				if (!any_bad) {
+					fmt::format_to(std::back_inserter(line), "frame={} ", _frame_counter);
+					any_bad = true;
+				}
+				fmt::format_to(std::back_inserter(line), "[h={} n=1 got={}] ",
+						head->index.base(), pris[0]);
+			}
+			continue;
+		}
+
+		std::vector<uint16_t> sorted = pris;
+		std::sort(sorted.begin(), sorted.end());
+		bool ok = true;
+		for (size_t i = 0; i < sorted.size(); i++) {
+			if (sorted[i] != (uint16_t)(i + 1)) { ok = false; break; }
+		}
+		if (ok) continue;
+
+		/* 控制段 = pri 最小者（并列取物理靠前）。 */
+		const Train *ctrl = head;
+		for (const Train *w = head; w != nullptr; w = w->Next()) {
+			if (w != head && !w->IsSegmentFront()) continue;
+			if (w->r3r_priority < ctrl->r3r_priority) ctrl = w;
+		}
+		if (!any_bad) {
+			fmt::format_to(std::back_inserter(line), "frame={} ", _frame_counter);
+			any_bad = true;
+		}
+		fmt::format_to(std::back_inserter(line), "[h={} n={} got=[", head->index.base(), pris.size());
+		for (size_t i = 0; i < pris.size(); i++) {
+			fmt::format_to(std::back_inserter(line), "{}{}", i == 0 ? "" : ",", pris[i]);
+		}
+		fmt::format_to(std::back_inserter(line), "] ctrl={}] ", ctrl->index.base());
+	}
+
+	if (!any_bad) return;
+	line.push_back('\n');
+	FILE *fp = fopen("build/r3r_pri_trace.txt", "a");
+	if (fp != nullptr) {
+		fwrite(line.data(), 1, line.size(), fp);
+		fclose(fp);
+	}
+}
+
 void R3RUpdateStateChecksum()
 {
 #if !defined(DEDICATED)
 	if (!_networking) return;
 #endif
+
+	R3RDbgTracePriorityInvariant();
 
 	/* R3R (第 537 轮续, L-11): 声明本函数覆盖哪些 R3DS kind。
 	 *
@@ -18825,6 +19181,48 @@ void R3RUpdateStateChecksum()
 				((uint64_t)v->unitnumber_backup << 16) ^
 				((uint64_t)v->group_id_backup.base() << 32) ^
 				((uint64_t)v->couple_groups << 1) ^ (v->r3r_orders_borrowed ? 0x1 : 0x0));
+		/* R3R (第 538 轮, KI-737): **车号本体**也必须进校验和。
+		 *
+		 * 此前只收了 `unitnumber_backup`（下一行上面那个 `<< 16`）和段行的
+		 * `rec->unitnumber`，**没收 `v->unitnumber` 本身**。而车号是一个
+		 * 会被"冻进备份"的量：车库拖拽的 KI-475 冻结分支是
+		 * `if (src->IsSegmentFront()) { if (src->unitnumber_backup == 0 &&
+		 * src->unitnumber != 0) src->unitnumber_backup = src->unitnumber; ... }`
+		 * —— 只有当 `unitnumber != 0` 时才冻，于是两端的 `unitnumber` 只要不同，
+		 * **分叉就会一直静默到某次拖拽把它冻进 backup 才暴露**。
+		 *
+		 * 现场（2026-12-05 本地回环复现，`desync-client-20261204T183746Z.log`）：
+		 * frame 2910 同步正常，frame 2956/2961 两条 `CmdMoveRailVehicle 88,100,1`
+		 * 之后 frame 3000 失配；逐车对比**只有 veh 87 不同**，
+		 * 客户端 `num=2`（冻住了车号 2）、服务端 `num=0`（没冻），
+		 * 而两端 `tile`/`spd` 逐字相同。⇒ 两端的 `v->unitnumber` 本来就不同，
+		 * 只是此前不在校验和视野里。
+		 * 标记 0x2E 与上面用过的 0x11~0x2D 不重叠；号放 bits 16..31，idx 仍在 40+。 */
+		UpdateStateChecksum((idx << 40) ^ (((uint64_t)v->unitnumber) << 16) ^ 0x2E);
+		/* R3R (第 538 轮, KI-738): R3R 的结构位必须进校验和。
+		 *
+		 * 这些位存在 `Train::flags`（`VehicleRailFlags`，`src\train.h:27-58`）里，
+		 * 而本函数此前**一位都没收**。其中 `SegmentFront`(2, ★) 是
+		 * `R3RGetSegmentHeads()` 的唯一输入 —— 它决定"这条链有几段"，
+		 * 进而决定段 ID、控制段、优先级、借用关系。
+		 *
+		 * 后果：一端 ★ 与另一端不同时，**同步检查完全看不见**，直到某条依赖 ★ 的
+		 * 分支被执行才暴露。现场（2026-12-05 两次本地回环，`183746`/`190220`）
+		 * 差异逐字段相同：
+		 *   S: veh=87 pri=1 own=Invalid borrowed=0 num=0
+		 *   C: veh=87 pri=2 own=88      borrowed=1 num=2
+		 * 触发命令都是 `CmdMoveRailVehicle 88, 100, 1`，随后 100 帧失配。
+		 * 客户端对 veh87 执行了 `:4598` 的 `if (src->IsSegmentFront())` 冻结
+		 * （`num=2`），服务端没执行（`num=0`）⇒ 两端 ★ 不同，
+		 * 而 `unitnumber`/`unitnumber_backup` 只是它的下游表现。
+		 *
+		 * 取哪些位：只取 R3R 用于"段身份/铰接角色"的 7 位。
+		 * **不含** `ForceReserveOnce`(27)：它是"下一次预留绕过信号"的一次性授权，
+		 * 属会话态且与 tick 时序强相关，收进来容易误报。
+		 * 也不含上游位（Stuck、Breakdown 系列、Platform 系列等），它们各有自己的同步机制。 */
+		const Train *const r3r_t = Train::From(v);
+		UpdateStateChecksum((idx << 40) ^
+				(((uint64_t)(r3r_t->flags.base() & R3R_STRUCTURAL_RAIL_FLAGS)) << 8) ^ 0x2F);
 	}
 
 	/* 段身份表：id 升序遍历，`R3RSegmentGet()` 对空槽返回 nullptr。 */
@@ -19061,9 +19459,61 @@ static bool R3RVehicleHasSyncState(const Vehicle *v)
  *
  * @param out 追加文本的目标。
  */
+
+/* R3R (第 538 轮续, KI-740): 车库编辑提交点的**时序快照**。
+ *
+ * 为什么需要它：终态摘要只能告诉我们"两端最后不一样"，但
+ * `R3RSyncChainAfterDepotEdit()` 内部有**自反馈**——
+ *   ① `R3RRenumberPriorities()` 稳定重排；
+ *   ② `R3RReelectControlSegment()` 用 `cur->GetEffectiveOrders()` 找持表者，
+ *      而该函数在**借用态**下返回 `r3r_follow_orders`；
+ *   ③ `R3RSyncDrivingOrders()` 再按 pri 最小者决定"跟随谁"。
+ * ⇒ 若两端进入 ② 时"链头是否已借用"不同，② 就会把**不同的段**提到 pri=0，
+ * 之后 ③ 再把链头设成跟随，于是终态出现 pri 互换（实测 87:1/88:2 对 87:2/88:1）。
+ *
+ * 光看终态无法区分"差异发生在 ① 之前、② 之中、还是 ③"，所以这里在
+ * 入口与出口各存一行段快照。环形缓冲只在内存、上限 64 行（一次拖拽约 4 行），
+ * 只在写 desync 报告时输出。**纯只读，不进任何判定。**
+ */
+static std::vector<std::string> _r3r_depot_trace;
+static const size_t R3R_DEPOT_TRACE_MAX = 64;
+
+static void R3RTraceDepotEdit(Train *chain, const char *stage)
+{
+	if (chain == nullptr) return;
+
+	std::vector<const OrderList *> live;
+	R3RCollectLiveOrderLists(live);
+
+	std::string s = fmt::format("  depot-edit {} head={}", stage, chain->index.base());
+	for (const Train *w = chain; w != nullptr; w = w->Next()) {
+		if (w != chain && !w->IsSegmentFront()) continue;
+		fmt::format_to(std::back_inserter(s), " [{} pri={} bor={} fol={} ol={} eff={}]",
+				w->index.base(), w->r3r_priority, w->r3r_orders_borrowed ? 1 : 0,
+				R3ROrderListIndexOrZero(w->r3r_follow_orders, live),
+				R3ROrderListIndexOrZero(w->orders, live),
+				R3ROrderListIndexOrZero(w->GetEffectiveOrders(), live));
+	}
+	_r3r_depot_trace.push_back(std::move(s));
+	if (_r3r_depot_trace.size() > R3R_DEPOT_TRACE_MAX) _r3r_depot_trace.erase(_r3r_depot_trace.begin());
+}
+
 void R3RWriteDesyncSummary(std::string &out)
 {
 	static const size_t MAX_ROWS = 60;
+	/* R3R (第 538 轮续, KI-740): 车辆行需要**独立**的、更大的预算。
+	 *
+	 * 现场教训（2026-12-05 三次回环）：失配的 veh87 与它的对手 veh88 都带 R3R 状态，
+	 * 但摘要在 `Vehicle::Iterate()` 顺序下只取前 60 行 —— veh87 恰好是第 60 行，
+	 * **veh88 被 `rows >= MAX_ROWS` 直接 `continue` 掉**。于是两端摘要看起来
+	 * "几乎完全一致"，而真正要对比的那一对车，有一半根本没写进日志。
+	 * 这正是 `160820` / `170123`（VEH_TRAIN 子帧、摘要逐行相同却失配）
+	 * 长期查不出的原因之一：**关键行被截断了，不是没差异**。
+	 *
+	 * 只放宽车辆行，不改 `MAX_ROWS`：后者被 12 张会话表共用，
+	 * 全局提高会让报告体积成倍增长。
+	 * 200 个带状态的车 × 约 200 字节 ≈ 40 KB，可以接受；超出仍打 `... N more`。 */
+	static const size_t MAX_VEH_ROWS = 200;
 
 	/* R3R (第 536 轮, KI-720): 与校验和同一条防线 —— 悬空指针不能解引用，
 	 * 否则日志里打印的"编号"其实是已 free 内存的残留字节（例如 65257，
@@ -19073,6 +19523,128 @@ void R3RWriteDesyncSummary(std::string &out)
 
 	out.append("R3R state:\n");
 
+	/* R3R (第 538 轮续, KI-740): 一行紧凑的 priority 映射。
+	 *
+	 * 车辆行有行数预算、可能截断（见上面 MAX_VEH_ROWS 的注释），而
+	 * `r3r_priority` 恰恰是"谁当控制段"的唯一判据（`R3RGetPriorityHead()`
+	 * 取优先级最小的段）。这一行只列 `pri != 1` 的车（默认值不占地方），
+	 * 所以无论链多长都不会被截断 —— 两端只要有一处 pri 不同，这一行必然不同。 */
+	{
+		bool any = false;
+		for (const Vehicle *v : Vehicle::Iterate()) {
+			if (v->type != VehicleType::Train) continue;
+			if (!R3RVehicleHasSyncState(v)) continue;
+			if (v->r3r_priority == 1) continue;
+			if (!any) { out.append("  pri!=1:"); any = true; }
+			fmt::format_to(std::back_inserter(out), " {}:{}", v->index.base(), v->r3r_priority);
+		}
+		out.append(any ? "\n" : "  pri!=1: (none)\n");
+	}
+
+	/* R3R (第 538 轮续, KI-740): 车库编辑的**时序轨迹**（最近 64 行）。
+	 * 见 R3RTraceDepotEdit() 的注释：终态看不出差异发生在三步中的哪一步，
+	 * 这一段按发生顺序给出每次入口/出口的各段状态，两端直接逐行对比即可定位。 */
+	if (!_r3r_depot_trace.empty()) {
+		out.append("  depot-edit trace:\n");
+		for (const std::string &line : _r3r_depot_trace) {
+			out.append(line);
+			out.push_back('\n');
+		}
+	} else {
+		out.append("  depot-edit trace: (none)\n");
+	}
+
+	/* R3R (KI-746 取证): `R3RRenumberPriorities()` 收到非链头入参的累计次数。
+	 * 非零 ⇒ 有调用点传了中间段（已由入口归一化救回），修复前会让段集合残缺。 */
+	fmt::format_to(std::back_inserter(out), "  renumber non-head calls: {}\n",
+			_r3r_renumber_nonhead_calls);
+
+	/* R3R (第 538 轮续, KI-740): 每条链的**段头物理顺序**。
+	 *
+	 * 这是把"pri 为什么会排反"钉死所需的最后一项。
+	 * `R3RRenumberPriorities()`（`:7236`）是**稳定排序**：它反复取当前 pri 最小的段，
+	 * 严格 `<` 使**并列者保持物理顺序**，依次赋 1、2、…
+	 * ⇒ **输入相同则输出必然相同**。所以两端 pri 排反，只可能来自
+	 * "并列者的物理顺序不同"或"进入前 pri 已不同"。
+	 *
+	 * `R3RGetSegmentHeads()`（`:6199`）正是按 `chain->Next()` 的顺序收集段头的，
+	 * 也就是这里的顺序 —— 一旦两端这一行不同，立刻可以断定
+	 * **链的物理顺序在两端不同**（拖拽命令把车挂到了链的不同端）。
+	 *
+	 * 只列多段链（单段链没有排序问题），每个段头只打 index，长度与车辆数成线性、
+	 * 但段数远小于车辆数，且同样不受 `MAX_ROWS` 限制。 */
+	{
+		bool any = false;
+		for (const Vehicle *v : Vehicle::Iterate()) {
+			if (v->type != VehicleType::Train) continue;
+			const Train *const head = Train::From(v);
+			if (!head->IsFrontEngine()) continue;
+
+			/* 收集本链的段头（顺序 = chain->Next() 的遍历顺序）。 */
+			std::vector<const Train *> segs;
+			for (const Train *w = head; w != nullptr; w = w->Next()) {
+				if (w == head || w->IsSegmentFront()) segs.push_back(w);
+			}
+			if (segs.size() < 2) continue;   /* 单段链：无排序可言 */
+
+			if (!any) { out.append("  chain order:"); any = true; }
+			out.append(" [");
+			for (size_t i = 0; i < segs.size(); i++) {
+				if (i != 0) out.append(">");
+				fmt::format_to(std::back_inserter(out), "{}", segs[i]->index.base());
+			}
+			out.append("]");
+		}
+		out.append(any ? "\n" : "  chain order: (none)\n");
+	}
+
+	/* R3R (第 538 轮, KI-747): **优先级不变量检查** —— 比"两端 diff"更强。
+	 *
+	 * 玩家 2026-12-05 指出：两段的链，`pri` 合法值只有 `{1,2}`，
+	 * 而实测两端分别是 `{1,3}`（客户端）与 `{1,1}`（服务端）—— **两端都不合法**，
+	 * 只是错法不同。我此前一直在问"哪一端对"，那是错误的提问方式：
+	 * **这类缺陷的正确判据是"这个量是否满足不变量"，而不是"两端是否相同"。**
+	 * 两端可以"同样非法"（那时不报失配，但模拟已经错了）。
+	 *
+	 * 不变量：一条链上每个段头的 `r3r_priority` 必须恰好构成 `{1..N}` 的排列
+	 * （`R3RRenumberPriorities()` 按构造只赋 1..N）。
+	 * 破坏它的典型来源：`R3RMergePriorities()` 故意 `active.pri += passive.size()`
+	 * 制造越界值、依赖紧随其后的 Renumber 一次性修复；一旦那次 Renumber
+	 * 少看一个段（入参不是真链头），非法值就被持久化 —— `{1,3}` 是漏掉被动段，
+	 * `{1,1}` 是漏掉被加 offset 的那段。
+	 *
+	 * 正常时应为空（不打这一行）。 */
+	{
+		bool any_bad = false;
+		for (const Vehicle *v : Vehicle::Iterate()) {
+			if (v->type != VehicleType::Train) continue;
+			const Train *const head = Train::From(v);
+			if (!head->IsFrontEngine()) continue;
+
+			std::vector<uint16_t> pris;
+			for (const Train *w = head; w != nullptr; w = w->Next()) {
+				if (w == head || w->IsSegmentFront()) pris.push_back(w->r3r_priority);
+			}
+			if (pris.empty()) continue;
+
+			std::vector<uint16_t> sorted = pris;
+			std::sort(sorted.begin(), sorted.end());
+			bool ok = true;
+			for (size_t i = 0; i < sorted.size(); i++) {
+				if (sorted[i] != (uint16_t)(i + 1)) { ok = false; break; }
+			}
+			if (ok) continue;
+
+			if (!any_bad) { out.append("  pri-invalid:"); any_bad = true; }
+			fmt::format_to(std::back_inserter(out), " head={} nseg={} got=[", head->index.base(), pris.size());
+			for (size_t i = 0; i < pris.size(); i++) {
+				fmt::format_to(std::back_inserter(out), "{}{}", i == 0 ? "" : ",", pris[i]);
+			}
+			out.append("]");
+		}
+		if (any_bad) out.push_back('\n');
+	}
+
 	/* 1. 带 R3R 状态的车辆：只列非默认值的，否则每辆车都占一行。 */
 	{
 		size_t rows = 0, total = 0;
@@ -19080,7 +19652,7 @@ void R3RWriteDesyncSummary(std::string &out)
 			if (v->type != VehicleType::Train) continue;
 			if (!R3RVehicleHasSyncState(v)) continue;
 			++total;
-			if (rows >= MAX_ROWS) continue;
+			if (rows >= MAX_VEH_ROWS) continue;
 			const uint64_t follow = R3ROrderListIndexOrZero(v->r3r_follow_orders, r3r_live_orders);
 			const uint64_t backup = R3ROrderListIndexOrZero(v->orders_backup, r3r_live_orders);
 			const uint64_t pool   = R3ROrderListIndexOrZero(v->r3r_pool_orders, r3r_live_orders);
@@ -19093,14 +19665,51 @@ void R3RWriteDesyncSummary(std::string &out)
 			 *
 			 * 全部是既有内存的只读格式化：不新增跟踪、不改任何判定，
 			 * 只在写 desync 报告时执行一次。 */
+			/* R3R (第 538 轮续, KI-739): 追加 `ol=` / `eff=` —— 自己那张表与"实际驱动"那张表的索引。
+			 *
+			 * 动机：控制段选举（`R3RReelectControlSegment`:7310 → `R3RGetPriorityHead`:7280）
+			 * 的判据是 `R3ROrderListHolderInChain()` 里的**指针同一性** `s->orders == ol`，
+			 * 而 `v->orders` 既不在 R3R 校验和里、也不在此前的摘要里
+			 * （原生校验和也只收一处寻路结论，见 `train_cmd.cpp:16563`）。
+			 * ⇒ 两端 `v->orders` 指向不同表时，**所有校验和与摘要可以逐字相同**，
+			 * 直到某个派生量（段行 `orders`）被改写并哈希才暴露 —— 这正是
+			 * "看起来晚几十上百帧才报"的原因，也是 `160820`/`170123`
+			 * （VEH_TRAIN 子帧、摘要逐行相同却失配）一直查不出的原因。
+			 *
+			 * 现场：veh87 在两端 `pri` 1/2 互换、`fol` 0/5、`borrowed` 0/1，
+			 * 而 ★(`fl`) 两端相同 —— 唯一能让"谁是控制段"翻转的就是它的 `orders` 指向。
+			 * 解析 `VEHS` 试图直接读这个值未成功（字段布局未对齐，见备忘 §20），
+			 * 所以改为在这里打出来：纯格式化既有内存，不进 tick、不进校验和。 */
+			const uint64_t own_ol = R3ROrderListIndexOrZero(v->orders, r3r_live_orders);
+			const uint64_t eff_ol = R3ROrderListIndexOrZero(v->GetEffectiveOrders(), r3r_live_orders);
+			/* R3R (第 538 轮续, KI-743): `tf=` —— 原生 `tcache.cached_tflags`。
+			 *
+			 * 动机（玩家 2026-12-05 报告）：存在「链头 = moving front = 假引擎真车底
+			 * （无驾驶室），链尾是真引擎，列车正向行驶」的编组。而 `ConsistChanged()`
+			 * 里只有 `if (driving_backwards && !R3RLeadingEndHasDrivingCab(Last()))`
+			 * 才会置 `TCF_NO_DRIVING_CAB` —— **正向分支根本不检查前端有没有驾驶室**
+			 * （`train_cmd.cpp:639`）。而 `CanLeadTrain()` 的兜底是 `IsEngine()`，
+			 * 假引擎车厢会返回 true，于是整列被当作"有驾驶室"。
+			 *
+			 * 这个标志改变模拟分支，不只是限速：
+			 *   - `order_cmd.cpp:5240` 订单条件 `DrivingBackwards` ⇒ 决定是否跳过订单；
+			 *   - `tracerestrict.cpp:826` 路由限制状态 ⇒ 改变寻路/预留结论；
+			 *   - `train_cmd.cpp:1627` 32 km/h 限速。
+			 * 而它**不在任何校验和里**，却**会随 VENC 入档**，且读档时
+			 * `CheckVehicleVENCProp()` 用**存档旧值覆盖重算值**（`vehicle_sl.cpp:1888`）
+			 * ⇒ 典型的"分叉无声"通道。
+			 *
+			 * 这里只把它打出来（与 `fl=` 同款、纯只读），先确认两端是否真的不同，
+			 * 再决定要不要动判定。`TCF_NO_DRIVING_CAB` 是 bit 0x10。 */
 			fmt::format_to(std::back_inserter(out),
-					"  veh={} seg={} pri={} fol={} bak={} bkr={} bki={} bkt={} pool={} own={} grp={} num={} borrowed={}"
-					" | spd={} ord={} dest={} real={} impl={} tt={} tile={} st={:x}\n",
+					"  veh={} seg={} pri={} fol={} bak={} bkr={} bki={} bkt={} pool={} own={} grp={} num={} borrowed={} ol={} eff={}"
+					" | spd={} ord={} dest={} real={} impl={} tt={} tile={} st={:x} fl={:x} tf={:x}\n",
 					v->index.base(), v->r3r_segment_id, v->r3r_priority, follow, backup,
 					(uint32_t)v->orders_backup_real_index, (uint32_t)v->orders_backup_implicit_index,
 					(uint32_t)v->orders_backup_timetable_index, pool,
 					v->r3r_follow_owner.base(), v->group_id_backup.base(), v->unitnumber_backup,
 					v->r3r_orders_borrowed ? 1 : 0,
+					own_ol, eff_ol,
 					(uint32_t)v->cur_speed,
 					(uint32_t)v->current_order.GetType(),
 					v->current_order.GetDestination().base(),
@@ -19108,7 +19717,13 @@ void R3RWriteDesyncSummary(std::string &out)
 					(uint32_t)v->cur_implicit_order_index,
 					(uint32_t)v->cur_timetable_order_index,
 					v->tile.base(),
-					(uint32_t)v->vehstatus.base());
+					(uint32_t)v->vehstatus.base(),
+					/* R3R (KI-738): 只打 R3R 的段/铰接结构位（与校验和同一 mask），
+					 * 这样下次日志能直接目视比对 ★/⊗，不必再猜。 */
+					(uint32_t)(Train::From(v)->flags.base() & R3R_STRUCTURAL_RAIL_FLAGS),
+					/* R3R (KI-743): `tcache.cached_tflags`，其中 bit 0x10 是
+					 * `TCF_NO_DRIVING_CAB`（正向无驾驶室）。 */
+					(uint32_t)Train::From(v)->tcache.cached_tflags);
 			++rows;
 		}
 		if (total > rows) fmt::format_to(std::back_inserter(out), "  ... {} more vehicles with R3R state\n", total - rows);
@@ -19143,6 +19758,39 @@ void R3RWriteDesyncSummary(std::string &out)
 			_r3r_couple_commit_fail.size(), _r3r_couple_no_target.size(), _r3r_couple_wait_heals.size(),
 			_r3r_couple_autoreserve.size(), _r3r_force_replan.size(), _r3r_just_reversed.size(),
 			_r3r_depot_self_release.size(), _r3r_couple_partial_reserve.size(), R3ROrphanSeenCount());
+
+	/* R3R (第 538 轮, KI-749): **`_r3r_loop_memo` 必须可见**。
+	 *
+	 * 它是 `R3RUpdateStateChecksum()` 覆盖、却**从未在本摘要里打印**的唯一一张表
+	 * （其余 15 张都有）。命中时 `ExtendTrainReservation()` 直接回放"闭环绕回起点"
+	 * 的失败结论并改写 `new_tracks`/`enterdir` —— **会改变模拟结果**。
+	 *
+	 * 后果是诊断盲区：该表两端分叉时，摘要里所有字段都相同、却仍然报失配
+	 * （2026-12-05 20:52 的现场正是这个形态：车辆行/段表/会话表/`chain order`/
+	 * `depot-edit` 全部逐字相同，只剩 `seam hold=` 这种取样差）。
+	 *
+	 * 键本身是确定的 64 位值（车 16 : 格 26 : 轨向 4），值里含 `_tick_counter`（同步量），
+	 * 所以两端同状态必得同内容。`unordered_map` 先取键排序再遍历。 */
+	fmt::format_to(std::back_inserter(out), "  session: loop_memo={}\n", _r3r_loop_memo.size());
+	{
+		size_t used = 0;
+		std::vector<uint64_t> keys;
+		keys.reserve(_r3r_loop_memo.size());
+		for (const auto &kv : _r3r_loop_memo) keys.push_back(kv.first);
+		std::sort(keys.begin(), keys.end());
+		for (const uint64_t k : keys) {
+			if (used >= MAX_ROWS) break;
+			const R3RLoopMemo &m = _r3r_loop_memo[k];
+			fmt::format_to(std::back_inserter(out),
+					"  loop_memo key={:014x} tile={} td={} nb=0x{:x} ed={} tick={}\n",
+					k, m.tile.base(), (uint32_t)m.td, (uint32_t)m.new_tracks,
+					(uint32_t)m.enterdir, m.tick);
+			++used;
+		}
+		if (_r3r_loop_memo.size() > used) {
+			fmt::format_to(std::back_inserter(out), "  ... {} more loop_memo\n", _r3r_loop_memo.size() - used);
+		}
+	}
 
 	for (const auto &kv : _r3r_decomp_seams) {
 		fmt::format_to(std::back_inserter(out),
