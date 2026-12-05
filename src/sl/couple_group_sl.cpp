@@ -153,6 +153,23 @@ static const NamedSaveLoad _r3r_park_desc[] = {
 	 * 池层就整层丢失，归还时还会拿耦合方的表去释放池坑位。表驱动读写，旧档读回 nullptr。 */
 	NSL("pool_orders",          SLE_REF(Vehicle, r3r_pool_orders, REF_ORDERLIST)),
 	NSL("priority",             SLE_VAR(Vehicle, r3r_priority, SLE_UINT16)),
+	/* R3R (第 538 轮, KI-752): 挂接配对关系。**这是真正会被"看不见"的状态**：
+	 *
+	 * `r3r_couple_target` / `r3r_couple_requester` 决定
+	 * `R3RShouldWaitForCouplePair()` 的返回值 —— 也就是"我还该不该在原地等对方来挂"。
+	 * 它跨 tick 存活、改变模拟分支，但此**前既不入档、也不进校验和、也不进摘要**。
+	 *
+	 * 后果是一个**结构性不可收敛**：服务端在内存里记着"谁在等谁"，
+	 * 客户端每次重连读档后这两个字段都是 `Invalid`（一辆车都不会等），
+	 * 于是两端从载入那一刻起就在这条判据上不同，之后没有任何东西会把它们拉回一致。
+	 *
+	 * 这与 KI-744 修的那一类同源，但那一类至少"有值可还原"；这里**根本没有值**，
+	 * 所以连"读档不改状态"的补丁都救不了它。
+	 *
+	 * 表驱动读写（SlTableHeader），旧存档没有这两个键 ⇒ 读回构造默认的 `Invalid`，
+	 * 与修复前的行为逐字相同，不需要版本号。 */
+	NSL("couple_target",        SLE_VAR(Vehicle, r3r_couple_target, SLE_UINT32)),
+	NSL("couple_requester",     SLE_VAR(Vehicle, r3r_couple_requester, SLE_UINT32)),
 	/* R3R (第 152 轮): which segment this car belongs to. The identity data lives
 	 * in the R3SG chunk below, so this is only the address; a car whose chain
 	 * holds a single segment keeps R3R_SEGMENT_NONE and writes nothing. */
@@ -174,6 +191,9 @@ static bool R3RHasParkState(const Vehicle *v)
 			!v->name_backup.empty() ||
 			v->r3r_orders_borrowed ||
 			v->group_id_backup != GroupID::Invalid() ||
+			/* R3R (KI-752): 挂接配对必须跟着一起写入，否则"谁在等谁"过不了存档往返。 */
+			v->r3r_couple_target != VehicleID::Invalid() ||
+			v->r3r_couple_requester != VehicleID::Invalid() ||
 			v->r3r_priority != 1 ||
 			v->r3r_segment_id != R3R_SEGMENT_NONE;
 }
@@ -181,6 +201,22 @@ static bool R3RHasParkState(const Vehicle *v)
 static void Load_R3VP()
 {
 	SaveLoadTableData slt = SlTableHeaderOrRiff(_r3r_park_desc);
+
+	/* R3R (第 538 轮, KI-752): 先把挂接配对显式归零，**再**读入存档里的值。
+	 *
+	 * 旧存档没有 `couple_target` / `couple_requester` 两个键，而 `SlObjectLoadFiltered()`
+	 * 对未出现的键不会写任何东西 —— 于是读回来的值完全取决于车辆对象此前是什么。
+	 * 构造默认虽是 `Invalid`，但这里不能赌"对象一定是新建的"：
+	 * 只要有一辆车沿用了非默认值，客户端就会凭空多出一个"我在等别人"的状态，
+	 * 而这正是本 KI 要消灭的那种两端不一致。
+	 *
+	 * ⇒ 显式写一次 `Invalid`，让"旧存档"与"修复前行为"严格等价；
+	 *    新存档随后会用真实值覆盖它。 */
+	for (Vehicle *v : Vehicle::Iterate()) {
+		if (v->type != VehicleType::Train) continue;
+		v->r3r_couple_target = VehicleID::Invalid();
+		v->r3r_couple_requester = VehicleID::Invalid();
+	}
 
 	int index;
 	while ((index = SlIterateArray()) != -1) {

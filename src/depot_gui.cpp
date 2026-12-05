@@ -357,50 +357,6 @@ static void TrainDepotMoveSegment(const Train *front, const Vehicle *wagon)
 	}
 }
 
-/**
- * R3R (KI-214): let the chain a drop landed on keep its own schedule.
- *
- * Dropping a block in front of another chain is a couple inside the depot: the
- * dragged block is the arriving train, the chain it was dropped on is the
- * consist it couples onto. Route A gives the consist's schedule to the merged
- * train -- the arriving block parks its own in orders_backup -- and the command
- * layer derives that from the segment priorities: the lowest rank owns the
- * schedule and ties fall back to physical order (R3RRenumberPriorities).
- *
- * The drop itself is mirrored (the target chain is inserted behind the block's
- * tail, because the command layer can only insert behind a vehicle), so the
- * block ends up physically *first* and would win every tie. That is why the
- * dragged segments have to be ranked above the target's *before* the move: the
- * physical arrangement the player asked for stays as it is, but the schedule
- * ownership becomes the one of a couple (target = passive, block = active).
- *
- * @param target Head of the chain the drop landed on (keeps its schedule).
- * @param active Head of the chain that supplies the merged chain's head.
- */
-static void TrainDepotRankDropTargetFirst(Train *target, Train *active)
-{
-	/* The dragged side must rank above *every* segment of the target chain. */
-	uint16_t target_max = 0;
-	for (const Train *t = target; t != nullptr; t = t->Next()) {
-		if ((t == target || t->IsSegmentFront()) && t->r3r_priority > target_max) target_max = t->r3r_priority;
-	}
-
-	/* Shift only: each side's internal order decides which of its segments owns
-	 * its own schedule, so it has to survive the edit.
-	 *
-	 * R3R (KI-226b): the shift has to be *strictly* above target_max. With a
-	 * plain `+= target_max` a target chain whose segments all sit at 0 (a chain
-	 * that never took part in a couple, which is the initial value) leaves both
-	 * sides at 0; R3RRenumberPriorities() then breaks the tie in physical order
-	 * and hands the schedule to the dragged block instead of the target. */
-	const uint16_t shift = (target_max < UINT16_MAX) ? (uint16_t)(target_max + 1) : target_max;
-	uint16_t active_min = UINT16_MAX;
-	for (Train *t = active; t != nullptr; t = t->Next()) {
-		if (t != active && !t->IsSegmentFront()) continue;
-		t->r3r_priority = (uint16_t)(t->r3r_priority + shift);
-		if (t->r3r_priority < active_min) active_min = t->r3r_priority;
-	}
-}
 
 /**
  * R3R: drag a vehicle or a whole coupled-on segment in front of the target
@@ -447,16 +403,50 @@ static void TrainDepotMoveBeforeHead(VehicleID sel, const Vehicle *head)
 
 	if (folded != nullptr) TrainDepotDetachSegment(folded);
 
-	/* R3R (KI-214): the drop landed on the target chain, so that chain is the one
-	 * being coupled onto: it keeps its schedule, the dragged block borrows it
-	 * (see TrainDepotRankDropTargetFirst). Must happen after the detach, whose
-	 * own depot edit renumbers the priorities of the chains it touches. */
-	TrainDepotRankDropTargetFirst(Train::From(Vehicle::Get(dst_head->index)),
-			Train::From(Vehicle::Get(block->First()->index)));
+	/* R3R (第 538 轮, KI-756): **这里原本有一次本地改值 `TrainDepotRankDropTargetFirst()`，
+	 * 已删除** —— 它是联机不同步的直接来源。
+	 *
+	 * 原因（KI-214 的注释以为它"必须发生在 detach 之后"，但 detach 是 `Post` 的**排队命令**）：
+	 *
+	 *   TrainDepotDetachSegment(folded);              // ① Post 命令，排队
+	 *   TrainDepotRankDropTargetFirst(target, active);// ② 本地直接改 pri，不传输
+	 *   Command<MoveRailVehicle>::Post(..., NewHead); // ③ Post 命令，排队
+	 *
+	 * `Post` 是异步的，所以**真实执行顺序是 ① → ③**，而 ② 发生在 ① **之前**：
+	 *
+	 *   - 操作方进入 ① 时 pri 已被 ② 改成紧凑的 `{1,2}` ⇒ ① 内部的
+	 *     `R3RRenumberPriorities()` 判定"紧凑"并**保持**它；
+	 *   - 重放方从未执行 ②，进入 ① 时还是旧值（`{1,1}` / `{3,1}`）⇒ 判定"不紧凑"
+	 *     ⇒ **走物理顺序兜底**，排出另一组值。
+	 *
+	 * ⇒ **① 结束时两端 pri 已经不同**，随后 ③ 在**不同的输入**上运行。
+	 *   这解释了玩家的现场：控制段修好了（③ 内部已正确），但不同步仍在（① 那步分叉）。
+	 *
+	 * ⇒ 删除它：效果已由命令 ③ 内部完整实现（KI-755 的 passive→active 紧凑赋值）。
+	 *   删除后两端进入 ① 的 pri 完全一致 ⇒ ① 一致 ⇒ ③ 输入一致 ⇒ 全程对称。
+	 *   删除不影响操作方观感：命令队列在同一 tick 内处理完，MP 下客户端本来也等服务端回包。 */
 
-	/* Move the whole target chain behind the dragged block. */
+	/* Move the whole target chain behind the dragged block.
+	 *
+	 * R3R (第 538 轮, KI-755): **必须带 `NewHead` 标志**。
+	 *
+	 * 这是镜像操作：「把 A 拖到 B 前面」在命令层被表达成「把整条 B 链移到 A 尾之后」，
+	 * 所以命令收到的 `src` 是落点链 B、`dst` 是被拖块 A 的尾部 ——
+	 * **与常规拖拽的角色正好相反**。
+	 *
+	 * 若不带标志，重放端（服务端）只能按默认语义理解，即"dst 侧是被挂接方"，
+	 * 于是把 **A** 当成被动方 ⇒ 控制段落到 A。
+	 * 现场（玩家 2026-12-05）：
+	 *   - 服务端拖拽 ⇒ 两端都是 B（同步正常）；
+	 *   - 客户端拖拽 ⇒ 客户端 B、**服务端 A** ⇒ 失同步。
+	 * 差异的唯一来源就是上面那句 `TrainDepotRankDropTargetFirst()` 只在操作方本地执行。
+	 *
+	 * ⇒ 把"这是镜像操作"编码进**命令参数**，两端才能得出同一结论。
+	 * `NewHead` 是既有空位（`train_cmd.cpp` 里读入 `new_head` 后从未使用；
+	 * tbtr 只在 `move_chain == false` 时用它，不受本改动影响）。 */
 	Command<Commands::MoveRailVehicle>::Post(STR_ERROR_CAN_T_MOVE_VEHICLE, block->tile,
-			dst_head->index, block_tail->index, MoveRailVehicleFlags::MoveChain);
+			dst_head->index, block_tail->index,
+			MoveRailVehicleFlags::MoveChain | MoveRailVehicleFlags::NewHead);
 }
 
 static void TrainDepotMoveVehicle(const Vehicle *wagon, VehicleID sel, const Vehicle *head)

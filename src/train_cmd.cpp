@@ -3895,6 +3895,7 @@ static std::vector<Train *> R3RGetSegmentHeads(Train *chain);   /* KI-748 */
 static void R3RTraceDepotEdit(Train *chain, const char *stage);
 static void R3RNormaliseChainGroups(Train *head);
 static void R3RBorrowControlTraitsLive(Train *chain, const char *tag);
+static uint R3RReleaseChainReservations(const Train *head, const char *why);   /* KI-751 */
 
 /* R3R diagnostic: the R3R code rewrites order indices by hand in a few places
  * (couple, decouple, schedule hand-over). Each of those blocks is supposed to
@@ -4491,9 +4492,20 @@ CommandCost CmdMoveRailVehicle(DoCommandFlags flags, VehicleID src_veh, VehicleI
 	 * "同一链内移动"与"拖到空处新建链"两种情况，与 `:4451` 的约定一致）。 */
 	std::vector<Train *> r3r_merge_passive_segs;
 	std::vector<Train *> r3r_merge_active_segs;
+	/* R3R (第 538 轮, KI-755): 计算"被动方"（落点侧，应保持控制段）的原链头。
+	 *
+	 * 「拖 A 到 B 前面」在命令层被**镜像**成「把 B 链移到 A 尾之后」
+	 * （`depot_gui.cpp` 的 `TrainDepotMoveBeforeHead()`），所以命令收到的
+	 * `src` 是落点链 B、`dst` 是被拖块 A —— **角色与常规拖拽相反**。
+	 * `MoveRailVehicleFlags::NewHead` 就是随命令传过来的"这是镜像操作"标记。
+	 *
+	 * 常规（`new_head == false`）：`src` 是主动方、`dst` 是被挂接方 ⇒ passive = dst 侧。
+	 * 镜像（`new_head == true`） ：`src` 才是落点/被动方 ⇒ passive = src 侧。 */
+	Train *const r3r_passive_head = (new_head ? original_src_head : original_dst_head);
+	Train *const r3r_active_head  = (new_head ? original_dst_head : original_src_head);
 	if (move_chain && original_dst_head != nullptr && original_src_head != nullptr) {
-		r3r_merge_passive_segs = R3RGetSegmentHeads(original_dst_head);
-		r3r_merge_active_segs = R3RGetSegmentHeads(original_src_head);
+		r3r_merge_passive_segs = R3RGetSegmentHeads(r3r_passive_head);
+		r3r_merge_active_segs = R3RGetSegmentHeads(r3r_active_head);
 	}
 
 	/* (Re)arrange the trains in the wanted arrangement. */
@@ -4707,33 +4719,119 @@ CommandCost CmdMoveRailVehicle(DoCommandFlags flags, VehicleID src_veh, VehicleI
 			}
 		}
 
-		/* R3R (第 538 轮, KI-748): **把"被挂接方优先"落实到优先级上**。
+		/* R3R (第 538 轮, KI-753): **合并后必须给"被顶掉的原链头"补 ★**。
 		 *
-		 * 只在两条非空链真正合并时执行（快照非空即满足）。做法是直接按
-		 * 「passive（被插入的 dst 一侧，按物理序）→ active（被拖动的 src 一侧，按物理序）」
-		 * 重新编号为 1..N —— 这等价于 `R3RMergePriorities()` 想要的分布，
-		 * 区别是**不依赖调用前 pri 已经紧凑**（车库拖拽做不到那个前提，
-		 * 直接用 `Merge` 的 `+=` 会造出并列，随后 Renumber 又按物理序排回原样）。
+		 * 这是上面 KI-169b 块遗漏的一半：它只标记"被拖动的块"（`src`），
+		 * 从来没有处理**被插入方原来的链头**。
 		 *
-		 * 效果：
-		 *  - **拖到后方**：dst 本来就在前（物理序 dst, src），结果与改动前**逐字相同** ⇒ 零影响；
-		 *  - **拖到前方**：物理序是 src, dst，改动前 src 拿到 1（成为控制段）；
-		 *    改动后 dst 拿到 1 ⇒ **被插入的 dst 继续执行自己的排程**，与 `Couple()` 同义。
+		 * 为什么必须补 —— 三条代码事实构成一个**死锁**：
+		 *   ① `R3RGetSegmentHeads()` 只认 ★（链头无条件算第一段，其余靠 `IsSegmentFront()`）；
+		 *   ② `R3RResyncSegmentFronts()` 在"全链没有任何 segment_id"时**直接早退**
+		 *      （`if (!any_id) return;` —— 注释写的是 "Single segment"）；
+		 *   ③ `R3RSyncSegmentIds()` 又要先知道"有几个段"，而它的输入就是 ★。
+		 * ⇒ 没有 ★ ⇒ 只认 1 段 ⇒ 只分配 1 个 id ⇒ ② 早退 ⇒ **★ 永远补不上**。
 		 *
-		 * `s->First() == merged` 过滤掉本次拖动中被拆走的段（它们属于另一条链，
-		 * 由那条链自己的提交点重排）。 */
-		if (!r3r_merge_passive_segs.empty() && !r3r_merge_active_segs.empty()) {
-			Train *const merged = (dst_head != nullptr) ? dst_head->First()
+		 * 现场（玩家 2026-12-05）：
+		 *   - **拖 A 到 B 后面**：链序 `[B, A]`，链头仍是 B（无 ★ 但被无条件计入）
+		 *     ⇒ 段集合 `[B, A]` ⇒ B 是控制段 ⇒ **正确**（这也是玩家说"拖后方没问题"的原因）；
+		 *   - **拖 A 到 B 前面**：链序 `[A, B]`，链头变成 A；**B 原本是单段链链头、没有 ★**
+		 *     ⇒ 段集合只剩 `[A]` ⇒ `Renumber` 把 A 赋成 1（覆盖 KI-748 设的 2），
+		 *     B 保持原值 1 ⇒ 并列 ⇒ `R3RGetLowestPriority()` 取先遇到的 **A**
+		 *     ⇒ **控制段显示 A** —— 与玩家报告逐字吻合。
+		 *
+		 * 补 ★ 之后：段集合变成 `[A, B]`，KI-748 设的 `B=1 / A=2` 才真正生效。
+		 *
+		 * **对"拖到后方"零影响**：那时 `original_dst_head` 仍是链头 ⇒ 条件不成立。
+		 * 与 `Couple()` 的行为一致（`TryTrainCouple()` 对 `merged_first` 显式 `SetSegmentFront()`）。 */
+		if (move_chain && original_dst_head != nullptr) {
+			Train *const r3r_merged_head = (dst_head != nullptr) ? dst_head->First()
 					: (src_head != nullptr ? src_head->First() : nullptr);
-			if (merged != nullptr) {
+			/* R3R (KI-755): 要补 ★ 的是**被动方**的原链头（`r3r_passive_head`）。
+			 *  · 常规拖拽：passive = dst 侧，合并后它仍是链头 ⇒ 条件不成立 ⇒ 无操作；
+			 *  · 镜像拖拽（拖到某链前面）：passive = `src` 侧 = **B**，合并后 B 变成
+			 *    链中间段 ⇒ 必须补 ★，否则它从段集合里消失（KI-753 分析的那个死锁）。
+			 *
+			 * **必须用指针本身**，不能写 `->First()`：合并后 `First()` 会一路走回新链头。 */
+			Train *const r3r_old_passive = r3r_passive_head;
+			if (r3r_old_passive != nullptr && r3r_merged_head != nullptr &&
+					r3r_old_passive != r3r_merged_head &&
+					r3r_old_passive->First() == r3r_merged_head &&
+					!r3r_old_passive->IsSegmentFront() &&
+					!r3r_old_passive->IsArticulatedPart()) {
+				r3r_old_passive->SetSegmentFront();
+			}
+		}
+
+		/* R3R (第 538 轮, KI-755): **按「被动方 → 主动方」紧凑赋 `1..N`**。
+		 *
+		 * 语义：被插入的落点链保持自己的排程（成为控制段），被拖来的一方排在它后面 ——
+		 * 与 `Couple()` 的 "passive list first, active list appended" 同义。
+		 *
+		 * 为什么必须**紧凑**（而不是像 `TrainDepotRankDropTargetFirst()` 那样 `+= shift`）：
+		 * `R3RRenumberPriorities()` 在 KI-741 之后会先校验"输入是不是 `{1..N}`"，
+		 * **不是就按链的物理顺序重排**。而镜像拖拽合并后的物理序是 `[A…, B…]`，
+		 * 于是非紧凑输入会让兜底把 **A** 排回第一 —— 正好抵消本意。
+		 *
+		 * 现在这段逻辑在**命令内部**，两端执行同一命令 + 同一 `NewHead` 参数
+		 * ⇒ 结果必然相同（这是修复玩家"客户端拖拽后服务端变 A"的关键）。 */
+		if (!r3r_merge_passive_segs.empty() && !r3r_merge_active_segs.empty()) {
+			Train *const r3r_merged = (dst_head != nullptr) ? dst_head->First()
+					: (src_head != nullptr ? src_head->First() : nullptr);
+			if (r3r_merged != nullptr) {
 				uint16_t r3r_next_pri = 1;
 				for (Train *s : r3r_merge_passive_segs) {
-					if (s != nullptr && s->First() == merged) s->r3r_priority = r3r_next_pri++;
+					if (s != nullptr && s->First() == r3r_merged) s->r3r_priority = r3r_next_pri++;
 				}
 				for (Train *s : r3r_merge_active_segs) {
-					if (s != nullptr && s->First() == merged) s->r3r_priority = r3r_next_pri++;
+					if (s != nullptr && s->First() == r3r_merged) s->r3r_priority = r3r_next_pri++;
 				}
 			}
+		}
+
+		/* R3R (第 538 轮, KI-751): **车库编辑必须做与 `Couple()` 相同的两项清理**。
+		 *
+		 * 玩家的对照实验（2026-12-05）把范围压到了极小：
+		 *   - 车库拖拽到链前合链 → **不同步**；
+		 *   - 调度命令合链（库内分支、站内分支）→ **正常**。
+		 * 两条路都执行同一条命令、同一份代码，所以差异只能来自"**对不透明状态的处理**"。
+		 *
+		 * 对比两者的 R3R 调用清单，`Couple()` 独有、而本路径完全没有的两项是：
+		 *
+		 *   ① `R3RUnpairCoupleTargets()` —— 清 `r3r_couple_target` / `r3r_couple_requester`
+		 *   ② `R3RReleaseChainReservations()` —— 释放该链自己铺的 PBS 预留
+		 *
+		 * 而这两样恰好是**整个 R3R 里少数"不入档、不进校验和、不进摘要"的状态**：
+		 *   - `r3r_couple_target` / `r3r_couple_requester`：全仓 grep 确认**没有任何**
+		 *     `NSL`/`SLE_` 注册 ⇒ 服务端保留活值，客户端读档后是 `Invalid`；
+		 *   - PBS 预留表：同样**不入档、不进原生校验和**。
+		 *
+		 * ⇒ **两端在"不可见状态"上本来就不同**，只要没人清，它就会一直不同；
+		 *   直到它改变某条判定（等挂接 / 预留是否放行）⇒ 行为分叉 ⇒ 坐标分叉 ⇒ 报失配，
+		 *   而报告里的 R3R 字段却逐字相同。**这与 §41 观测到的形态完全一致。**
+		 *
+		 * `Couple()` 因为做了这两项清理，两端在这个 commit 点会被拉回同一状态，
+		 * 所以调度合链从不复现。**这就是对照组的意义。**
+		 *
+		 * 这里照搬同一套清理，只对本次编辑后仍然存在的链做（拆出去的段由它自己的
+		 * 提交点收口）。`R3RUnpairCoupleTargets()` 只在"另一半已在**同一条链**里"时调用 ——
+		 * 那种配对已经被这次合并兑现，留着只会让 `R3RShouldWaitForCouplePair()`
+		 * 等一个永远不会到来的挂接；而完全无关的配对（另一半在别的链上）必须保留，
+		 * 否则会误伤正常等待中的机车。 */
+		for (Train *r3r_chain : { src_head, dst_head }) {
+			if (r3r_chain == nullptr) continue;
+			Train *const r3r_head = r3r_chain->First();
+			if (r3r_head == nullptr) continue;
+
+			auto r3r_partner_inside = [r3r_head](VehicleID id) {
+				if (id == VehicleID::Invalid()) return false;
+				const Train *const p = Train::GetIfValid(id);
+				return p != nullptr && p->First() == r3r_head;
+			};
+			if (r3r_partner_inside(r3r_head->r3r_couple_target) ||
+					r3r_partner_inside(r3r_head->r3r_couple_requester)) {
+				R3RUnpairCoupleTargets(r3r_head);
+			}
+			R3RReleaseChainReservations(r3r_head, "depot-edit");
 		}
 
 		/* R3R (couple priority, route A): a depot edit can split or join chains,
@@ -19199,6 +19297,21 @@ void R3RUpdateStateChecksum()
 		 * 只是此前不在校验和视野里。
 		 * 标记 0x2E 与上面用过的 0x11~0x2D 不重叠；号放 bits 16..31，idx 仍在 40+。 */
 		UpdateStateChecksum((idx << 40) ^ (((uint64_t)v->unitnumber) << 16) ^ 0x2E);
+
+		/* R3R (第 538 轮, KI-752): **挂接配对关系**进校验和。
+		 *
+		 * `r3r_couple_target` / `r3r_couple_requester` 决定
+		 * `R3RShouldWaitForCouplePair()` —— "我还该不该在原地等对方来挂"。
+		 * 它跨 tick 存活、直接改变模拟分支，此前却三处全缺：
+		 * 不入档、不进校验和、不进摘要。
+		 *
+		 * 玩家的对照实验（车库拖拽合链会失同步、调度合链不会）恰好命中了它：
+		 * 服务端内存里有配对，客户端读档后永远是 `Invalid`，没有任何东西能把两端拉回来。
+		 *
+		 * 位布局与上一行不重叠：target 占 0..19、requester 占 20..39、idx 占 40+。
+		 * 标记 0x2F 与已用的 0x11..0x2E 不冲突。 */
+		UpdateStateChecksum((idx << 40) ^ ((uint64_t)v->r3r_couple_target.base()) ^
+				((uint64_t)v->r3r_couple_requester.base() << 20) ^ 0x2F);
 		/* R3R (第 538 轮, KI-738): R3R 的结构位必须进校验和。
 		 *
 		 * 这些位存在 `Train::flags`（`VehicleRailFlags`，`src\train.h:27-58`）里，
@@ -19442,6 +19555,9 @@ static bool R3RVehicleHasSyncState(const Vehicle *v)
 			v->unitnumber_backup != 0 ||
 			!v->name_backup.empty() ||
 			v->r3r_orders_borrowed ||
+			/* R3R (KI-752): 只有挂接配对的车也必须出现在摘要里，否则它两端不同时看不见。 */
+			v->r3r_couple_target != VehicleID::Invalid() ||
+			v->r3r_couple_requester != VehicleID::Invalid() ||
 			v->group_id_backup != GroupID::Invalid() ||
 			v->r3r_priority != 1 ||
 			v->r3r_segment_id != R3R_SEGMENT_NONE;
@@ -19702,9 +19818,12 @@ void R3RWriteDesyncSummary(std::string &out)
 			 * 这里只把它打出来（与 `fl=` 同款、纯只读），先确认两端是否真的不同，
 			 * 再决定要不要动判定。`TCF_NO_DRIVING_CAB` 是 bit 0x10。 */
 			fmt::format_to(std::back_inserter(out),
-					"  veh={} seg={} pri={} fol={} bak={} bkr={} bki={} bkt={} pool={} own={} grp={} num={} borrowed={} ol={} eff={}"
+					"  veh={} seg={} pri={} ct={} cr={} fol={} bak={} bkr={} bki={} bkt={} pool={} own={} grp={} num={} borrowed={} ol={} eff={}"
 					" | spd={} ord={} dest={} real={} impl={} tt={} tile={} st={:x} fl={:x} tf={:x}\n",
-					v->index.base(), v->r3r_segment_id, v->r3r_priority, follow, backup,
+					v->index.base(), v->r3r_segment_id, v->r3r_priority,
+					/* R3R (KI-752): 挂接配对 —— 此前三处全缺，两端不同却完全看不见。 */
+					v->r3r_couple_target.base(), v->r3r_couple_requester.base(),
+					follow, backup,
 					(uint32_t)v->orders_backup_real_index, (uint32_t)v->orders_backup_implicit_index,
 					(uint32_t)v->orders_backup_timetable_index, pool,
 					v->r3r_follow_owner.base(), v->group_id_backup.base(), v->unitnumber_backup,
