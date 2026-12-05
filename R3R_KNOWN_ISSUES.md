@@ -29714,3 +29714,227 @@ movingfront等于链头等于不能领车的真车底。按你的说法就是A�
   而 `RANDOM_DEBUG` 会改变随机数行为，**不能直接启用**。）
 
 - **验证**：编译 `RC=0`、0 警告；探针清零。
+
+### 第 538 轮续二十三 · **KI-751：车库编辑缺少 `Couple()` 的两项清理**（玩家的对照实验定位）
+
+**玩家原话**：「车库内拖动到链前触发挂接会不同步，但是由调度命令触发的挂接
+（无论是车库分支与车站分支）就不触发不同步」
+
+- **这是整个排查里最干净的对照组**：两条路执行同一条命令、同一份代码，
+  唯一差异是入口函数 ⇒ 差异只能来自"**对不透明状态的处理**"。
+  且与"是否在库里"无关（调度合链的库内分支同样正常）。
+
+- **逐条对比两个入口的 R3R 调用清单**，`Couple()` 独有、车库拖拽**完全没有**的：
+  | 清理 | `Couple()` | 车库拖拽 |
+  |---|---|---|
+  | `R3RUnpairCoupleTargets()` | ✅ ×2 | ❌ **0** |
+  | `R3RReleaseChainReservations()` | ✅ ×2 | ❌ **0** |
+  | `R3RRespaceChainAfterEdit()` | ✅ ×3 | ❌ 0 |
+  | `R3RNormaliseDepotMergeDirection()` | ✅ ×2 | ❌ 0 |
+  | `R3RSettleLoadingBeforeChainEdit()` + 清 `AdvanceInPlatform` | ✅ | ❌ 0 |
+
+- **前两项动的正是"整个 R3R 里少数不入档、不进校验和、不进摘要"的状态**：
+  - `r3r_couple_target` / `r3r_couple_requester`：**全仓 grep 确认没有任何 `NSL`/`SLE_` 注册**
+    ⇒ 服务端保留活值、客户端读档后是 `Invalid`；
+  - PBS 预留表：同样**不入档、不进原生校验和**。
+  ⇒ **两端在这些"不可见状态"上本来就不同**，没人清就一直不同；
+  直到它改变某条判定（等挂接 / 预留放行）⇒ 行为分叉 ⇒ 坐标分叉 ⇒ 报失配，
+  而报告里的 R3R 字段仍逐字相同 —— **与 §41 的形态完全吻合**。
+  **`Couple()` 做了清理所以从不复现 ⇒ 对照组成立。**
+
+- **修法（已落地，仅 `src\train_cmd.cpp`）**：`CmdMoveRailVehicle` 的 Execute 块内、
+  两条结果链定形之后，对 `src_head` / `dst_head` 各做：
+  1. 若 `r3r_couple_target` / `r3r_couple_requester` 指向的车**已在同一条链里**
+     （这次合并已兑现该配对）⇒ `R3RUnpairCoupleTargets()`；
+     **完全无关的配对必须保留**，否则误伤正在等待的机车；
+  2. `R3RReleaseChainReservations(head, "depot-edit")`。
+
+- **编译**：`[5/5] Linking`、`RC=0`、`error C|warning C` 0；加载玩家存档运行 55 秒无 crash/assert。
+
+- **未同时做（记录取舍）**：架构上更彻底的是把这两个字段**写进 `R3VP` + 校验和 + 摘要**
+  （按本仓库自己的设计原则本该如此：凡改变模拟分支且跨 tick 存活的量，
+  必须同时满足入档 / 进校验和 / 摘要可见）。但改 `R3VP` 字段表触及玩家现有存档兼容性，
+  风险高于收益 ⇒ **先做 commit 点清理**，若仍复现再考虑正式入档。
+
+### 第 538 轮续二十四 · **KI-752：挂接配对入档 + 进校验和 + 进摘要**（兑现"还报就写校验和"）
+
+**玩家原话**：「你不是说还报不同步就写校验和吗」——**说得对，我先食言了，本条目即兑现。**
+
+- **KI-751 只处理了"已作废的配对"，没解决根本问题**：
+  | | 服务端 | 客户端（旧行为） |
+  |---|---|---|
+  | 配对值 | 有活值 | **读档后恒为 `Invalid`** |
+  | `R3RShouldWaitForCouplePair()` | 可能 true | **恒 false** |
+  ⇒ 两端从载入起就不同，**无任何机制可收敛**。
+  比 KI-744 更严重：KI-744 至少"有值可还原"，这里**根本不存在值**。
+
+- **三处补齐**：
+  1. **入档**（`src\sl\couple_group_sl.cpp`）：`NSL("couple_target", SLE_VAR(..., SLE_UINT32))`、
+     `NSL("couple_requester", ...)`，并加进 `R3RHasParkState()`。
+  2. **旧档兼容**：`Load_R3VP()` 开头**先显式把所有 Train 的这两个字段写成 `Invalid`** 再读。
+     旧档无键 ⇒ 读回 `Invalid` ⇒ **与修复前严格等价**；新档随后覆盖。
+     **不赌"对象一定是新建的"。**
+  3. **进校验和**：`(idx << 40) ^ target ^ (requester << 20) ^ 0x2F`
+     （target 0..19、requester 20..39、idx 40+，互不重叠；0x2F 与已用 0x11..0x2E 不冲突）。
+  4. **进摘要**：车辆行加 `ct={} cr={}`；`R3RVehicleHasSyncState()` 加判据。
+
+- **验证（代码内 dump，未用自写解析器）**：
+  · 加载玩家旧存档 ⇒ **`ct=1048575 cr=1048575` 全部 Invalid**，无非无效值 ⇒ 兼容性正确；
+  · `grep -a` 确认 `couple_target` / `couple_requester` **均命中 exe** ⇒ NSL 注册生效；
+  · `[4/4] Linking`、`RC=0`、`error C|warning C` 0。
+
+- **KI-751 保留**：配对入档后两端值相同 ⇒ 拖拽清理判断也相同 ⇒ 一致地清理，不引入分叉。
+
+- **复测判据**：报告每条 `veh=` 行现有 `ct=` / `cr=`：
+  **两端逐字相同** ⇒ 配对已同步，病因不在配对；**仍有不同** ⇒ 还有"不入档却影响分支"的状态。
+
+### 第 538 轮续二十五 · **KI-753：段识别死锁 —— 拖动后没人给"被顶掉的原链头"补 ★**
+
+**玩家原话**：「服务端把A段拖到B段前面去，服务端显示的还是控制段为A段」
+
+- **这条把问题从"同步"降级为"服务端本地就选错了控制段"**（与网络无关）。
+
+- **根因是三条事实构成的死锁**：
+  1. `R3RGetSegmentHeads()` **只认 ★**（链头无条件算第一段，其余靠 `IsSegmentFront()`）；
+  2. `R3RResyncSegmentFronts()` 在"全链没有任何 `segment_id`"时**直接早退**
+     （`if (!any_id) return;`，注释写 "Single segment"）；
+  3. `R3RSyncSegmentIds()` 又要先知道"有几个段"，而输入就是 ★。
+  ⇒ **没有 ★ ⇒ 只认 1 段 ⇒ 只分配 1 个 id ⇒ ② 早退 ⇒ ★ 永远补不上。**
+
+- **为什么只有"拖到前方"错**：
+  | 操作 | 链序 | 链头 | 段集合 | 控制段 |
+  |---|---|---|---|---|
+  | 拖到**后方** | `[B, A]` | B | `[B, A]` | **B** ✅ |
+  | 拖到**前方** | `[A, B]` | **A** | **`[A]`**（B 原本是单段链链头、无 ★，被漏掉） | **A** ❌ |
+  ⇒ B 被顶成链中段后既没有 ★、也不会被 Resync 补上 ⇒ `Renumber` 只看到 A
+  ⇒ 把 A 赋成 1（覆盖 KI-748 设的 2），B 保持原值 1 ⇒ **并列** ⇒
+  `R3RGetLowestPriority()` 取先遇到的 = **A**。**与玩家观察逐字吻合。**
+
+- **遗漏点**：KI-169b 的 ★/⊗ 设置**只针对被拖动的块（`src`）**，
+  从来没有处理**被插入方原来的链头**。
+
+- **修法（已落地）**：`CmdMoveRailVehicle` 的 Execute 块内、★/⊗ 设置之后补一句 ——
+  合并后若"原 dst 链头"不再是链头且没有 ★，则 `SetSegmentFront()`。
+  · 拖到**后方**：`original_dst_head` 仍是链头 ⇒ 条件不成立 ⇒ **零影响**；
+  · 拖到**前方**：补 ★ ⇒ 段集合 `[A, B]` ⇒ KI-748 的 `B=1` 真正生效 ⇒ 控制段 **B** ✅。
+
+- **实现自陷阱（已修）**：第一版写成 `original_dst_head->First()`，
+  **合并后它会一路走回新链头 A**，于是"给 B 补 ★"变成"检查 A" ⇒ 空操作。
+  必须用**指针本身**。⇒ 教训：链重组后任何 `->First()` 都可能指向新链头。
+
+- **编译**：`[3/3] Linking`、`RC=0`、0 警告。
+
+### 第 538 轮续二十六 · **KI-755：把"镜像拖拽"的语义编码进命令参数**（解决两端结果不同）
+
+**玩家原话**：「服务端A拖到B前面，控制段为B，客户端一直同步。客户端A拖到B前面，控制段为B，
+随后同步错误，然后服务端显示控制段为A」
+
+- **KI-754 生效**：两端**操作方本地**都正确显示 B（不再是 A）。但暴露出**两端结果不同**。
+
+- **不对称性给出的唯一解释**：同一个命令，操作方本地执行与重放执行结果不同。
+  根因是 `TrainDepotRankDropTargetFirst()`（`depot_gui.cpp:380`）位于 **GUI 层**，
+  **是本地内存修改，不是命令，不经过网络**：
+  ```cpp
+  TrainDepotDetachSegment(folded);                       // ① 命令
+  TrainDepotRankDropTargetFirst(target=B, active=A);     // ② 本地改 pri，不传输
+  Command<MoveRailVehicle>::Post(src=B, dst=A尾, MoveChain);  // ③ 命令
+  ```
+  ⇒ 操作方有 ②、重放方没有 ⇒ **pri 输入不同 ⇒ 结果不同**。
+
+- **这也解释了 KI-748 / KI-753 为什么都失败**：
+  `TrainDepotMoveBeforeHead()` 用的是**镜像命令**（"把 B 链移到 A 尾之后"），
+  所以命令层看到的 `src` 是落点链 B、`dst` 是被拖块 A，**角色与常规拖拽相反**。
+  而我两次都把 `original_dst_head`（=A）当被动方 ⇒ **把"落点优先"给反了**。
+
+- **修法（两个文件，已编译）**：
+  1. `depot_gui.cpp` 的 `Post` 加 `MoveRailVehicleFlags::NewHead`
+     —— 该标志是**命令参数**（`CmdDataT<..., MoveRailVehicleFlags>`），随网络传输；
+  2. `train_cmd.cpp` 的 `CmdMoveRailVehicle()`：
+     ```cpp
+     passive_head = new_head ? original_src_head : original_dst_head;  // 镜像时 B
+     active_head  = new_head ? original_dst_head  : original_src_head; // 镜像时 A
+     ```
+     补 ★ 的对象同步改为 `passive_head`；随后按 passive→active 紧凑赋 `1..N`。
+  ⇒ **逻辑在命令内部，两端执行同一命令 + 同一参数 ⇒ 结果必然相同（lockstep 保证）。**
+
+- **`NewHead` 复用安全**：该标志在 `train_cmd.h:16` 早已存在但 `new_head` **从未被使用**（死变量）；
+  另一使用者 tbtr 传 `move_chain == false`，而新逻辑全部包在 `move_chain == true` 里 ⇒ 无影响。
+
+- **兼容性**：常规拖拽 `new_head == false` ⇒ 行为与修复前**逐字相同**。
+
+- **编译**：`[4/4] Linking`、`RC=0`、0 警告。
+
+- **复测判据**：①客户端拖 A 到 B 前 ⇒ 两端都是 B 且不失同步；②服务端拖拽仍正常；
+  ③拖到后面行为不变。
+
+### 第 538 轮续二十七 · **KI-756：删除 GUI 层那次"发命令前本地改 pri"**（控制段修好后仍不同步）
+
+**玩家原话**：「真是太可恶了，就算控制段是谁修好了，不同步的问题还是存在」
+
+- **状态澄清**：控制段已修好（KI-754/755，两端都显示 B）⇒ 那是**另一个**病因，已闭合。
+  **不同步是独立的第二个病因。**
+
+- **`TrainDepotDetachSegment()` 已排除**：它确实 `Post` 命令（不经本地直接改），
+  所以"GUI 本地改状态"这一类只剩 `TrainDepotRankDropTargetFirst()` 一处。
+
+- **真正原因 = `Post` 是异步的，导致本地改值作用在"更早排队的命令"上**：
+  ```cpp
+  TrainDepotDetachSegment(folded);                 // ① Post 命令，排队
+  TrainDepotRankDropTargetFirst(target, active);   // ② 本地直接改 pri，不传输
+  Command<MoveRailVehicle>::Post(..., NewHead);    // ③ Post 命令，排队
+  ```
+  **真实执行顺序是 ① → ③**，而 ② 在 ① **之前**生效：
+  | | 进入 ① 时的 pri | ① 内部 `R3RRenumberPriorities()` |
+  |---|---|---|
+  | 操作方 | 已被 ② 改成紧凑 `{1,2}` | 判定**紧凑** ⇒ **保持** |
+  | 重放方 | 旧值 `{1,1}`/`{3,1}` | 判定**不紧凑** ⇒ **物理序兜底** |
+  ⇒ **① 结束时两端 pri 已不同**，③ 再正确也救不回来。
+  **KI-214 的原注释恰恰假设了"顺序执行"（"must happen after the detach"），
+  而 detach 是排队命令 ⇒ 这个假设是错的。**
+
+- **修法（已落地，仅 `src\depot_gui.cpp`）**：**删除** `TrainDepotMoveBeforeHead()` 里的
+  `TrainDepotRankDropTargetFirst()` 调用，并删除已无调用者的函数本体（避免死代码）。
+  它的职责已由 KI-755 在命令 ③ 内部完整接管。
+  ⇒ 两端进入 ① 的 pri 完全一致 ⇒ ① 一致 ⇒ ③ 输入一致 ⇒ 全程对称。
+  ⇒ 操作方观感无损失（命令队列同 tick 处理完；MP 下客户端本就等服务端回包）。
+
+- **编译**：`[2/3] depot_gui.cpp.obj → [3/3] Linking`、`RC=0`、0 警告。
+
+- **复测判据**：①客户端拖 A 到 B 前 ⇒ 不失同步；②服务端拖拽仍正常；
+  ③控制段仍为 B（命令 ③ 负责，不应因删除本地改值而回退）。
+
+### 第 538 轮续二十八 · **KI-756 已生效 —— 本轮 desync 收口（玩家确认）**
+
+**玩家原话**：「这次修复生效了」
+
+- **生效的改动**：`src\depot_gui.cpp` 删除 `TrainDepotMoveBeforeHead()` 里
+  **在 `Post` 之前本地改写 `r3r_priority`** 的那句 `TrainDepotRankDropTargetFirst()`。
+
+- **因果链（12 次失败的根源）**：
+  ```
+  TrainDepotDetachSegment(folded);               // ① Post 命令（异步排队）
+  TrainDepotRankDropTargetFirst(...);            // ② 本地改 pri —— 不传输
+  Command<MoveRailVehicle>::Post(..., NewHead);  // ③ Post 命令（异步排队）
+  ```
+  真实执行序是 ①→③，而 ② 在 ① **之前**改了内存：
+  | | 进入 ① 时 pri | ① 内 Renumber |
+  |---|---|---|
+  | 操作方 | 紧凑 `{1,2}` | 保持 |
+  | 重放方 | `{1,1}`/`{3,1}` | 物理序兜底 |
+  ⇒ ① 结束时两端已分叉。
+  **KI-214 原注释 "must happen after the detach" 的前提就是错的**（detach 是排队命令）。
+
+- **【架构规则，写入长期约束】**：
+  > **在 `Command::Post()` 之前直接修改游戏状态，等于制造只存在于操作方的不对称状态，
+  > 联机必然分叉，且症状与其被修改的字段无直接关系。**
+  适用于本仓库所有 `*_gui.cpp` 的"先碰状态再 Post"写法。
+
+- **修好清单（本轮全部）**：KI-736 崩溃 / KI-737+738 校验和缺口 / KI-741 陈旧 pri /
+  KI-744 读档幂等 / KI-747 收口压实+自检 / KI-751 拖拽清理 / KI-752 配对入档 /
+  KI-754 紧凑赋值 / KI-755 `NewHead`+角色互换（控制段）/ **KI-756 删除本地改值（desync）**。
+  KI-748、KI-753 因方向映射错误已被取代/修正。
+
+- **方法论（写入长期）**：
+  1. 「两端一致」≠ 正确；正确判据是**不变量**（如 pri 必须构成 `{1..N}`）。
+  2. 不可用失配后的存档推断分叉过程——**非法状态是瞬态的**（由此产生过 4 次误判）。
+  3. 玩家的**对照实验**（服务端拖正常 / 客户端拖失败）价值最高，一步定位"操作方独有修改"。
