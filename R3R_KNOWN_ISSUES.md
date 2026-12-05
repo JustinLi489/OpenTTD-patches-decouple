@@ -28690,3 +28690,1027 @@ if (moving_front->track == TRACK_BIT_DEPOT) {
   `No available language packs` 报错（KI-722 未复发）。
 - **未做**：`git push`（含标签）、GitHub release 资产上传；双端联机实测。
 - **备忘**：`R3R_mp_desync_round537_memo.md` §二十五。
+
+### 第 538 轮 · v1.0.9 动态测试：车站解挂崩溃（KI-736）+ 4 份不同步
+
+- **输入**：玩家 2026-12-05 报告动态测试产出 3 份崩溃 + 4 份不同步，全部由
+  **R3R-v1.0.9**（`R3R_PROBES_DEFAULT=0`，build `Dec 4 2026 18:11:35`）产出，
+  客户端与服务端**版本/构建一致**（日志有效）。细节见
+  `R3R_crash_decouple_round538_memo.md`。
+
+- **KI-736（严重，已修，✅ 玩家实机复测确认消失 2026-12-05）：车站执行 DECOUPLE 时空指针崩溃**
+  - **形态**：3 份崩溃栈**逐字相同**，`Exception C0000005`、
+    `Fault addr FFFFFFFFFFFFFFFF`、**`Message: <none>`**（不是断言，`WITH_ASSERT` 拦不住）：
+    ```
+    GetFreeUnitNumber + 93      (src/vehicle.cpp:3125)
+    NormaliseTrainHead + 348    (src/train_cmd.cpp:4286)
+    DecoupleTrain + 1706        (src/train_cmd.cpp:9735)
+    TrainLocoHandler lambda_1   (src/train_cmd.cpp:22034)   ← DECOUPLE 订单在【车站】执行
+    ```
+  - **根因**：`GetFreeUnitNumber()` 读**全局 `_current_company`**
+    （`vehicle.cpp:3124`），而该全局只在命令执行期有效（`command.cpp` 用
+    `AutoRestoreBackup` 保存/恢复；`vehicle.cpp:1951` 在 tick 里用它前也先备份）。
+    tick 期间它可能是无效值 ⇒ `Company::Get()` 越界（`core/pool_type.hpp:402-405`
+    的 `Pool::Get` **不做边界检查**，前置条件 `index < first_unused`）⇒
+    `c->group_all[VehicleType::Train].num_vehicle`（偏移 0x1F48）空指针解引用。
+    汇编旁证：`movzx eax, word ptr [rax+rcx+0x1F48]`，崩时 `RAX = 0`。
+    **讽刺之处**：`DecoupleTrain()` 自己在 `:9356-9384` 的注释里早已写明
+    "NOT via GetFreeUnitNumber() which reads the global _current_company
+    (invalid during vehicle ticks → crash)"，却又在 `:9376-9379` 把
+    "万一没取到号"兜给 `NormaliseTrainHead()` 的这段兜底 —— 兜底本身正是崩溃点。
+  - **修法（已落地，只改 `src\train_cmd.cpp`）**：`NormaliseTrainHead()` 末段
+    改为 `Company::GetIfValid(head->owner)` 取自己的号池，保留原有两道检查
+    （公司车辆上限、号池满），公司无效时不发号（保持 0）而不是崩溃。
+    与 `DecoupleTrain()` 已存在的安全写法同款。
+  - **编译**：`[2/3] train_cmd.cpp.obj` → `[3/3] Linking`，`RC=0`、`error C|warning C` 0
+    （中途 C2662：`UseID()` 非 const，`const Company *` 不成立，已改）。
+  - **验证**：沙箱内**未能运行期复现**（未修复的 v1.0.9 加载该存档跑 70s 不崩；
+    已修复版跑 110s / 后续 6m23s 也不崩 ⇒ 该存档本身不重放那次解挂）。
+    `wmic` 取 CPU 时间**被安全策略拦截**（WMIC 在黑名单）；控制台 `save` 在
+    stdin 管道下未生效。
+  - **✅ 玩家实机复测（2026-12-05）确认崩溃已消失** —— 这是本修复的第一条运行期证据，
+    状态升级为「已修并经实机验证」。
+
+- **U-538-A（4 份不同步，全部未定位）**
+  | 日志 | 子帧 | 载入后 tick | 段行(S/C) | 关键差异 |
+  |---|---|---|---|---|
+  | `153920` | FRAME_DONE | 805 | 4/4 一致 | veh 1,2 `tile` 差 1；**veh 87 `pri` 1↔2、veh 88 `pri` 2↔1**（硬证据） |
+  | `155210` | FRAME_DONE | 4836 | 3/3 | 服务端 `seg2 orders=4, seg3=0`；客户端 `seg2 orders=0, seg3=5` ⇒ 表换主 |
+  | `155538` | FRAME_DONE | 6499 | 3/1 | 客户端**真的丢** seg 2、3（报告完整、无截断）；带状态车辆 70→33 |
+  | `164852` | **VEH_TRAIN** | **11** | 5/5 一致 | 8 辆车 `tile` 差 1，R3R 字段全同 |
+  - `153920`/`155210` = 优先级与表归属分歧（"控制段"族，与旧 165205 同源）。
+  - `164852` = 读档后 11 tick 分叉、**段行一致** ⇒ 存在**第二条读档分叉路径**，
+    且**不是** KI-725（KI-725 的段丢失形态已消失，说明上一轮修复生效）。
+  - `155538` = 段丢失形态在 v1.0.9 上**再次出现** ⇒ 存在**第二条丢段路径**。
+  - **注意**：`tile` 差 1 可能只是两端快照不同 tick 的取样假象，不能直接当根因；
+    `pri` 互换不受取样时间影响，是硬证据。
+  - **重大线索（2026-12-05 横向比对）**：四份的差异车号**全部包含 veh 87 与 88**，
+    且 `164852` 的其余差异车（92/97/101/102/108/113）与 `155538` 客户端丢失的
+    89–115 是**同一条编组** ⇒ 四份不是四个独立故障，而是**同一条编组上的同一类
+    结构问题在四个时刻的不同表现**。**下一步应盯这条编组，而不是逐份日志猜。**
+  - `155538` 的客户端把整条编组（89–115，服务端分 2 段：seg3=25 辆、seg2=99/100）
+    **收敛成单段**（段行 3→1）⇒ 与 KI-725 同形态但发生在**运行期**（载入后 6499 tick），
+    **不是读档路径**（KI-725 是载入后 5–15 tick）。⇒ 存在一条**运行期**路径
+    能让其中一端认为该链只有一段，尚未定位。
+
+- **U-538-B（高，性质已明确、未修）：段状态不是 settle 的不动点 ⇒ 读档方一重算就分叉**
+  - **触发**：玩家 2026-12-05 回忆 —— `155538` 现场是 **veh87+veh88 在车库内合链**，
+    且是**先「设为段」再手动拖拽**，非调度挂接；并给出经验规律
+    「手动拖动的合链会导致客户端不同步，调度驱动的耦合就不会」。
+  - **两条路径的差异（已核对）**：`Couple()` 会调用而拖拽**不做**的：
+    `R3RSettleLoadingBeforeChainEdit` / `R3RReleaseChainReservations` /
+    `R3RRespaceChainAfterEdit` / `R3RUnpairCoupleTargets` / `R3RClearStaleWaitMarker` /
+    **`R3RMergePriorities`**。两者**都**走 `R3RSettleChainSegments()`，所以差异不在"有没有 settle"。
+  - **⚠ 机制推断已自我更正（见备忘 §13.6/§13.7）**：原推断"拖拽当场留下非不动点、
+    客户端读档后一 settle 就清成单段"**与日志冲突** —— `r3r_segment_id` 在校验和里，
+    若拖拽当时就分叉，第一次 `state checksum` 就会失配，不会等到 6499 tick。
+    ⇒ 拖拽当时**没有**产生分叉；真正要解释的是"tick 6499 那次 tick 期 settle
+    两端输入相同却结果不同"，即**判定输入里有一项不在校验和覆盖范围内**。
+    候选：`OrderList::num_vehicles`/`first_shared`（NOSAVE，读档重建）、
+    以及 5 张未入档未入校验和的"提示/探针"表
+    （`_r3r_waiter_nobook_logged`/`_r3r_dispatch_no_slot`/`_r3r_dispatch_empty_notified`/
+    `_r3r_couple_fail_news_shown`/`_r3r_couple_depot_news`）。**下一步查这些。**
+  - **仍成立的部分**：`R3RSettleChainSegments()` 的顺序是
+    `R3RSyncSegmentIds()`（输入 ★ → 输出 ID）**然后** `R3RResyncSegmentFronts()`
+    （输入 ID → 输出 ★）—— **互为输入的不动点迭代**。而 `R3RResyncSegmentFronts()`
+    有两条**静默提前返回**：①`should.empty()`（全链同 ID 时，`should` 只含链头、
+    被 `should[0]==chain` 删空）⇒ 直接 return；②"同一 ID 出现在两个分离 run"⇒ 只报告不写入。
+    ⇒ 可以稳定存在 **「ID 说 3 段、★ 只有链头」** 这种非不动点状态。
+    此时再 settle 一次：`R3RSyncSegmentIds()` 按 ★ 数到 1 段 ⇒ 走 `segs.size()<2`
+    ⇒ **清空全部 `r3r_segment_id` 并释放所有旧段行**。
+  - **为什么两端不同**：**服务端从不重读存档**，它保持那个非不动点却"不再 settle"的
+    自洽态跑下去；**客户端读档后**该链一旦走到任何 settle（车库编辑/耦合/解挂）
+    就被一次性清成单段。现场 `155538` 客户端段行 **3→1**、链 89–115 全部 `seg=0`，
+    与这条路径逐项吻合。
+  - **与玩家经验规律一致**：拖拽缺 `R3RMergePriorities()` 等收口，落点更易偏离不动点；
+    调度耦合收口更完整。
+  - **关系**：这是 KI-725 的**上游**——KI-725 只堵了"读档时主动规范化"，
+    没堵"读档后第一次 settle 会改状态"。
+  - **修法方向（未实施，需玩家拍板）**：
+    ①短期/低风险：把 `R3RResyncSegmentFronts()` 的两条静默 `return` 改成
+    **先按 ID 补 ★ 再返回**，让"ID=3 段 / ★=1 个"在第一次 settle 就收敛到 3 段；
+    ②治本：让 `R3RSyncSegmentIds()` 在 `segs.size()<2` 时**不无条件清空**，
+    改为以 ID 为权威、★ 跟随，使 settle 幂等（改动段语义，风险高）。
+  - **四份不同步的差异车号全部包含 veh 87/88**（§十一），与本条的操作入口完全吻合。
+
+### 第 538 轮续 · 本地回环复现（2026-12-05 02:38）
+
+玩家原话：「我本地回环联机复现了不同步」。新增 3 份日志，详见
+`R3R_crash_decouple_round538_memo.md` §十四。
+
+- **新崩溃不是回归**：`crash-20261204T173953Z.log` 的版本字符串是
+  **`R3R-v1.0.9`**（旧版，build `Dec 4 18:11:35`），不是本轮修复版；
+  形态与前三份逐字相同（`C0000005` / `FAULT FD..FF` / `Message: <none>` /
+  `veh: 33 ... Station`），头部注明载入的是紧急存档。**KI-736 的修复未被推翻。**
+
+- **KI-737（高，已修·校验和覆盖）：`v->unitnumber` 本身不在 R3R 校验和里**
+  - **证据（第一份带增强摘要的不同步日志，精确到帧与命令）**：
+    `desync-client-20261204T183746Z.log`（版本 `R3R-v1.0.9-1-g45758d9ae-m`，
+    即含崩溃修复+增强摘要的内测版）：
+    | frame | 事件 |
+    |---|---|
+    | ~1994 | 客户端载入（1006 state ticks ago） |
+    | **2900** | **最后一次成功同步** |
+    | **2956 / 2961** | `CmdMoveRailVehicle \| 88, 100, 1`（两条） |
+    | **3000** | 失配 |
+    ⇒ **frame 2900 两端完全一致**，两条**车库拖拽**之后才分叉 ⇒ **运行期分叉**，
+    且触发命令正是玩家说的"手动拖动合链"，**不是** `Couple()`。
+  - **逐车对比**：60 vs 60 行全对齐，**只有 veh 87 不同**；段行 5 条、会话表 2 行**全同**。
+    | 字段 | 服务端 | 客户端 |
+    |---|---|---|
+    | `pri` | **1**（控制段） | **2**（跟随者） |
+    | `fol` / `own` / `borrowed` | 0 / Invalid / 0 | **5 / 88 / 1** |
+    | `num`（`unitnumber_backup`） | **0** | **2** |
+    | `real`/`impl`/`tt` | 0/0/0 | **1/1/1** |
+    | `tile` | 39904954 | 39904954（同） |
+    段行：服务端 `seg4 orders=4 / seg5 orders=0`；客户端 `seg4 orders=0 / seg5 orders=5`。
+  - **缺口**：`R3RUpdateStateChecksum()` 只收 `v->unitnumber_backup` 与段行
+    `rec->unitnumber`，**没收 `v->unitnumber` 本体**。而车库拖拽的 KI-475 冻结分支是
+    `if (src->IsSegmentFront()) { if (src->unitnumber_backup == 0 && src->unitnumber != 0) ... }`
+    —— 只有 `unitnumber != 0` 才冻 ⇒ 两端 `unitnumber` 不同的话，
+    **分叉会静默存在，直到某次拖拽把它冻进 backup 才暴露**。现场 `num 0 vs 2` 正是此形态。
+  - **修法（已落地）**：车辆块新增
+    `UpdateStateChecksum((idx << 40) ^ ((uint64_t)v->unitnumber << 16) ^ 0x2E);`
+    （标记 0x2E 与已用 0x11~0x2D 不重叠；号在 bits 16..31）。**不是探针**——
+    该字段本就入档、本就决定分支，与 KI-730/L-15 同类。
+  - **编译**：`[2/3] train_cmd.cpp.obj` → `[3/3] Linking`，`RC=0`、`error C|warning C` 0。
+  - **已排除**：`NormaliseTrainHead()` 的调用点只有 `CmdMoveRailVehicle`
+    (4644/4645/4831)、`DecoupleTrain`(9767/9768)、`Couple`(12371)，
+    **读档路径不调用** ⇒ 不是"读档补发车号"；`train_cmd.cpp` 的 `_settings_client`
+    全是音效/重绘/新闻、`_local_company` 5 处全是新闻/窗口，均不改模拟。
+
+- **KI-738（根本，已修·校验和覆盖）：R3R 的 `VehicleRailFlag` 位**一位都不在校验和里**
+  - **证据**：逐项核对 `R3RUpdateStateChecksum()` 车辆块，覆盖了 `r3r_segment_id`、
+    `r3r_priority`、三个跟随/停放指针、`orders_backup` 三索引、`unitnumber_backup`、
+    `group_id_backup`、`couple_groups`、`r3r_orders_borrowed`、`v->unitnumber`，
+    **但没有任何一项覆盖 `Train::flags`**。而 R3R 有 **7 个结构位**存在里面
+    （`src\train.h:27-58`）：`SegmentFront`(2, ★)、`SegmentBack`(15, ⊗)、
+    `ArticGroupHead`(24)、`ArticGroupMember`(25)、`SegmentFlipped`(26)、
+    `FakeDualHead`(28)、`ArticGroupFlipped`(29)。
+    其中 **`SegmentFront` 是 `R3RGetSegmentHeads()` 的唯一输入** ——
+    它决定"这条链有几段"，是段 ID / 控制段 / 优先级 / 借用关系的**上游**。
+  - **后果**：一端 ★ 与另一端不同时，**同步检查完全看不见**，直到某条依赖 ★ 的分支被执行。
+  - **与现场逐项吻合**（2026-12-05 两次本地回环，`183746` / `190220`，
+    差异**逐字段完全相同**）：
+    ```
+    S: veh=87 seg=4 pri=1 fol=0 own=Invalid num=0 borrowed=0 | real=0
+    C: veh=87 seg=4 pri=2 fol=5 own=88      num=2 borrowed=1 | real=1
+    ```
+    两次触发命令都是 `CmdMoveRailVehicle 88, 100, 1`（各两条），随后 **恰好 100 帧**失配
+    （2900→3000、5100→5200），段行 `seg4/seg5` 的 `orders` 两端互换。
+    - 客户端对 veh87 执行了 `train_cmd.cpp:4598` 的 `if (src->IsSegmentFront())` 冻结
+      （`unitnumber_backup = unitnumber = 2`）；服务端走了 `else`（`num=0`）
+      ⇒ **两端 `src->IsSegmentFront()` 不同**，即 ★ 不同；
+    - `unitnumber`/`unitnumber_backup` 只是 ★ 差异的**下游表现**（这正是 KI-737 的形态）。
+  - **关系**：KI-737（`unitnumber` 不进校验和）与 KI-738（★ 不进校验和）是同一类缺口的
+    两个实例；KI-738 更根本，因为 `unitnumber` 的差异本身就是由 ★ 差异驱动的。
+  - **修法（已落地，只 `src\train_cmd.cpp`）**：①新增文件级常量
+    `R3R_STRUCTURAL_RAIL_FLAGS`（上述 7 位，**不含** `ForceReserveOnce`(27)——它是一次性
+    授权、属会话态、与 tick 时序强相关，收进来易误报）；②`R3RUpdateStateChecksum()`
+    新增 `(idx << 40) ^ ((flags & mask) << 8) ^ 0x2F`；③摘要车辆行追加 `fl={:x}`。
+  - **编译踩坑**：注释里写 `Breakdown*/Platform*` 导致 `*/` **提前闭合注释**，
+    引发 C2065/C3872/C4138 连锁错误；`flags` 是 `Train` 成员（需 `Train::From(v)->flags`）。
+  - **验证**：`[3/4] afterload.obj` → `[4/4] Linking`，`RC=0`、`error C|warning C` 0；
+    用 `190232` 存档实跑 + 临时钩子导出摘要，**60 行全部带 `fl=`**，取值合理
+    （`1000004`=ArticGroupHead+SegmentFront、`2008000`=ArticGroupMember+SegmentBack）
+    ⇒ 证明 mask **确实覆盖现实中携带的位**，不是空转；钩子已删（grep 0），
+    重编后复跑无残留写出；`ReadLints` 0。
+  - **未验证项**：本次日志 `Build date 01:10:44`，**早于** KI-737/738 的改动（02:53），
+    所以这两项修复**尚未经过实测**。需要玩家用 03:2x 之后的 exe 重跑回环，
+    届时摘要的 `fl=` 列会直接指出是哪一位 ★/⊗ 不同。
+
+### 第 538 轮续二 · 第三次回环（2026-12-05 03:34/03:35）：KI-738 对本例证伪
+
+- **⚠ 构建判据更正（我上一轮判断错了）**：不能用日志的 `Build date` 判断二进制新旧 ——
+  `generated/rev.cpp` 只在**版本串变化**时重生成，而本轮版本串未变
+  （仍 `R3R-v1.0.9-1-g45758d9ae-m`），所以 `Build date: Dec 5 2026 01:10:44` 是**陈旧值**。
+  正确判据是**摘要里有没有 `fl=`**（KI-738 才加）。据此：`190220` 无 `fl=` ⇒ 旧版；
+  `193432` 有 `fl=` ⇒ **含 KI-738 的新版**。
+
+- **KI-738 对本例证伪**：veh 87 两端 `fl=1000004` **逐字相同**
+  （`ArticGroupHead(24) | SegmentFront(2)`）⇒ **★ 两端一致**，
+  "★ 不同导致冻结分支走岔"这个假设在本现场**不成立**。
+  （KI-738 的校验和项本身工作正常 —— 字段被正确打印且可比对，只是本例差异不在它。）
+
+- **本次是纯读档分叉（形态与前两次不同）**：
+  `Game loaded at ... (66 state ticks ago)`、`Last sync 6500`、`Desync 6608`，
+  命令日志显示**载入之后没有任何命令**（最近的 `CmdMoveRailVehicle 88,100,1`
+  在 6290/6293，均在载入前）⇒ 两端在无命令的 66 tick 内分叉。
+  核对 `R3RReturnBorrowedOrders()` 的 6 个调用点，**全部在命令路径**
+  （`R3RReturnDispatchPool` / `R3RSyncDrivingOrders` / `R3RRelocateFrontIdentity` / `Couple`），
+  **无 tick 可达** ⇒ 载入后不该发生借用变化 ⇒ **分叉来自读档本身**。
+
+- **真正的差异 = veh87 的借用关系**：
+  | 字段 | 服务端 | 客户端 |
+  |---|---|---|
+  | `pri` | 1 | 2 |
+  | `fol` / `own` / `borrowed` | 0 / Invalid / 0 | **5 / 88 / 1** |
+  | `num` | 0 | 2 |
+  | `real`/`impl`/`tt` | 0/0/0 | 1/1/1 |
+  | `fl`（★） | 1000004 | 1000004（**同**） |
+  ⇒ 客户端认为 veh87 跟随 veh88 的 OL#5，服务端认为它自持。
+
+- **`tile` 差异确认是取样假象**：差异车号里 0/1/2/33–59 逐行看**只有 `tile` 差 1**，
+  且 33–59 是一条正在跑的编组（veh33 `spd=30`）⇒ 两端快照不在同一 tick，
+  **不能作为判据**。（此前 §十一/§13 已警告，本轮确认。）
+
+- **下一步（静态可做）**：解析 `desync-client-20261204T193432Z.sav` 的 `R3VP` 块
+  （`couple_group_sl.cpp:128-159` 的字段表），读出 veh87 存档时的
+  `r3r_follow_orders` / `r3r_orders_borrowed` 原值，即可判定
+  「读档造的」还是「存档有、服务端清了」。
+  **限制**：摘要是在**失配那一刻**生成的（读档之后），
+  所以 `fol=5/borrowed=1` 是读档后的结果，**无法用摘要反推存档原值**。
+
+### 第 538 轮续三 · 解析存档：**推翻"分叉来自读档本身"（玩家质疑成立）**
+
+玩家原话：「当时我在存档里面还是做的拖段合链的操作，然后立刻不同步了，
+还请你确定，因为我对你的"分叉来自读档本身"带有质疑」。
+
+- **存档**：`OpenTTD\save\Tredean Transport, 1953-01-04.sav`（第二新，`Calendar date`
+  与失配日志的 `1953-01-04` 对应）。成功解析：`.sav` 头 8 字节后为 **XZ** 流，
+  解出 810 756 431 字节；块框架 = `tag(4) + type(1) + gamma(长度+1) + 负载`
+  （依据 `SlIterateArray` 的 `_sl.obj_len = --length`）；`R3VP` 在 offset 810 753 049、
+  长 2366 字节，表头 13 字段后逐行 `gamma(len+1) + 稀疏索引 + 字段`。
+  **校验：61 行全部行长自洽，解析正好落在块尾。**
+
+- **决定性读数**：整个存档 61 行里
+  `follow_orders` / `orders_borrowed` / `follow_pool` / `pool_orders` / `orders_backup`
+  **非零行数 = 0**。veh87 = `seg=0 pri=1 follow=0 borrowed=0 orders_backup=0 num=0`；
+  veh88 同（另 `obi=1`）。存档里段只有 **1/2/3**，**没有 seg4、seg5**。
+
+- **结论**：存档（拖拽前）`seg=0`、无任何借用；失配时**两端都有** seg4/seg5
+  ⇒ 这两段是**拖段合链**造出来的，不是读档造出来的；
+  且读档不可能从"零借用"的存档凭空造出 `borrowed=1`
+  （只在 `orders_backup != nullptr` 或 `r3r_follow_orders != nullptr` 时置位，两者存档内均为 0）。
+  ⇒ **本次不同步源自"车库内设为段 + 手动拖动合链"，与玩家回忆一致。**
+
+- **⚠ 撤回上一轮的「分叉来自读档本身」**：我曾据
+  `Game loaded at ... (66 state ticks ago)` 推出"载入后无命令 ⇒ 必是读档"。
+  但该式只说明"失配发生在其后 66 tick"，**不说明这 66 tick 内无状态改变**；
+  且它与命令帧号**互相矛盾**（`CmdMoveRailVehicle` 在 6290/6293，
+  而按 `desync-66` 反算的载入帧为 6542）。**帧号矛盾时不得用一个反推另一个** ——
+  这正是我上一轮出错的地方。该项状态改为「**仅作观察记录，不作结论**」。
+
+- **现在的准确问题**：拖段合链两端跑同一条命令，为什么只有客户端判定
+  "veh87 跟随 veh88 的 OL#5"？分叉点在 `R3RSyncDrivingOrders()` 的 owner 判定，
+  它依赖 `orders` 指针拓扑与 `IsShared()`/`num_vehicles`；
+  而 **`num_vehicles` / `first_shared` 是 NOSAVE**，读档由 `Initialize()` 重建。
+- **⚠ 修正 KI-732 的"已证伪"表述**：当时用 `DebugCheckSanity()` 证伪的是
+  "**内部不自洽**的漂移"；但**两端各自自洽、却彼此不等**是另一回事，
+  不能被那个论证排除。因此 `num_vehicles` 重建差异应重新列为**待查候选**（不是结论）。
+- **说明**：本轮也尝试解析两份失配现场存档的 `R3VP`，但脚本字段偏移有误
+  （多跳了一个 u16），**结果不可用**，故不作为证据。
+
+### 第 538 轮续四 · 解析失配存档 `R3SG`：两端挂到**不同的订单表**
+
+- **方法**：同 §17（XZ + `tag/type/gamma(len+1)`；`R3SG` 字段见
+  `couple_group_sl.cpp:286-295`）。**两端各 5 条段行全部解析成功、行长自洽。**
+
+- **决定性读数**：
+  | 段 | 服务端 orders / real | 客户端 orders / real |
+  |---|---|---|
+  | 1 | 1 / 0 | 1 / 0 |
+  | 2 | 无 / 65535 | 无 / 65535 |
+  | 3 | 1 / 0 | 1 / 0 |
+  | **4** | **4 / 0** | **无 / 65535** |
+  | **5** | **无 / 65535** | **5 / 1** |
+  （`unitnumber`/`group_id` 两端一致：2/1/3/2/3、全 65534。）
+
+- **含义**：两端**段结构相同**（1–5 都在 ⇒ 拖段合链在两端都执行了），
+  但**持有订单表的是不同的段**，且**表索引不同(4 vs 5)、条数不同(4 vs 5)、`real` 不同(0 vs 1)**
+  ⇒ 合并后的链在两端**挂到了不同的订单表上**。这是必须解释的核心异常。
+
+- **因果方向（已确定）**：存档里既无段 4/5、也零借用（§17）⇒ 不是读档造成；
+  ⇒ 分叉点在 `CmdMoveRailVehicle` 的**表交接**
+  （`train_cmd.cpp:4563` 附近 `src_head->orders = src->orders; AddToShared(src);`）
+  或紧随的 `R3RSyncChainAfterDepotEdit()` → `R3RSyncDrivingOrders()` 的 **owner 判定**。
+  **下一步只需查这两处，不必再查读档路径。**
+
+- **`VEHS` 解析未完成（不作结论）**：表头框架已对（gamma=0x1BFB → 7162 字节，
+  首字段 `type=2, "type"` 正常），但枚举字段（如 `Vehicle::type` 的
+  train/roadveh/…）在表头里带额外枚举名数据，下一类型字节为 0x1B(27)，
+  超出 `VarFileType` 范围 ⇒ **没解出 veh87/88 的 `orders` 引用值**。
+  本轮两次解析失败（手抄字段表漏跳 u16、枚举附加数据）均因"未先验证解析器"，
+  已在备忘 §18.5 立规矩：**解析器必须先走完整块且长度自洽，读数才可引用**。
+
+### 第 538 轮续五 · 静态取证：控制段选举依赖 `v->orders`，而它不在任何校验和里
+
+- **⚠ 先修正 §18 的结论**：我上一轮写"两端把链接到了不同的订单表"，**读错了因果方向**。
+  `R3RSettleChainSegments()`（`train_cmd.cpp:7111`）末尾的
+  `R3RSyncSegmentTraits()`（`:6614`）写的是
+  `row->orders = ctrl->GetEffectiveOrders()` —— **段行的 orders 是"控制段手里那张表"的镜像**，
+  不是独立事实；其余段由 `R3RSyncHiddenSegmentTraits()` 填自己的表。于是：
+  | | 控制段 | seg4 行 | seg5 行 |
+  |---|---|---|---|
+  | 服务端 | **seg4**(veh87) | =OL#4 | hidden=无 |
+  | 客户端 | **seg5**(veh88) | hidden=**无** | =OL#5 |
+  完全自洽。⇒ `R3SG` 差异是**结果**，自变量是"**谁是控制段**"。
+  §18.2「两端挂到不同表」与 §18.6「分叉点在表交接」**均作废**。
+
+- **控制段如何选出**（`R3RReelectControlSegment`:7310，`R3RGetPriorityHead`:7280）：
+  `owner = 取 r3r_priority 最小的段`；而 `R3ROrderListHolderInChain()`（`:7267`）的判据是
+  **指针同一性** `s->orders == ol`，命中者被置 `r3r_priority = 0`（`:7324`）后重编号 ⇒ 成为控制段。
+  ⇒ **"谁持有那张 `OrderList` 指针"决定控制段**，进而决定
+  `pri` / `real,impl,tt` / `borrowed` / 段行内容 —— 即 §16 观察到的**全部**差异。
+  与现场吻合：只要客户端 `veh87->GetEffectiveOrders() == veh88->orders`，就会选出 veh88。
+
+- **KI-739（根本，未修）：`v->orders` 不在任何校验和里**
+  - **原生**校验和（`openttd.cpp:1655-1693`）只累加 tick/日期/公司资金/基础设施；
+    车辆侧只有 **`train_cmd.cpp:16563` 一处**（`index<<32 | path_found<<16 | next_track`，
+    一次寻路结论）—— 文件内非 R3R 的 `UpdateStateChecksum` **有且仅有这一处**。
+  - **R3R** 校验和收了 segment_id / priority / follow_orders / orders_backup / pool_orders /
+    follow_owner / unitnumber_backup / group_id_backup / couple_groups / orders_borrowed /
+    `v->unitnumber` / 结构位 / 段行 / 会话表 —— **唯独没有 `v->orders` 本身**。
+  - ⇒ 两端 `veh87->orders` 指向不同表时，**所有校验和可以逐字相同**；
+    差异只在派生量（段行 `orders`）被改写并哈希时才暴露
+    ⇒ **这就是"看起来晚几十/几百帧才报"的原因**。
+  - **同时解释了此前"无根因"的两份**：`160820` / `170123` 是 VEH_TRAIN 子帧、
+    两端 R3R 摘要**逐行相同**却失配 —— `v->orders` 既不在摘要也不在校验和，
+    在这上面分叉时摘要当然逐行相同。
+  - **修法建议（未实施）**：用已有的 `R3ROrderListIndexOrZero(v->orders, ...)` 把表索引
+    加进校验和（`marker 0x30`），摘要加 `ol=` 字段。
+    **风险**：会显著提高检出率，可能立刻暴露一批"本来就不同"的存档；
+    需先确认 `v->orders` 在**合法**状态下是否可能两端不同，若存在则改用
+    `GetEffectiveOrders()` 的索引。
+
+- **仍未坐实（诚实记录）**：**没有直接读到两端的 `veh87->orders` 值**
+  （`VEHS` 表头含枚举名附加数据，解析未完成，见 §18.5）。
+  故"两端 `v->orders` 不同"目前是由机制反推的**必要条件**，不是直接读数。
+  只差把 `VEHS` 的枚举字段表头解对即可坐实。
+
+### 第 538 轮续六 · VEHS 解析：表头解出，数据行未对齐，**不采用其读数**
+
+- **表头完全解出**（可复现）：`VEHS` 表头 7162 字节，规则是"扁平字段到 type==0 终止，
+  **随后**按字段顺序写各结构子表"（`saveload.cpp:1985-1998`），名字长度 = strlen。
+  解析**正好结束于 7165 = 表头终点**。顶层 7 字段（type + train/roadveh/ship/aircraft/
+  effect/disaster），`train` 18 字段（含 `common` 77 字段，`orders` 在 `common` 第 43 位，
+  及 `lookahead` 14 + items 6 + curves 2）。
+- **数据行未对齐**：行边界正确（稀疏表，行首 `gamma(索引)`；veh87 行首 0x57=87、
+  veh88 行首 0x58=88；**126 行 × 259 字节，两端行长一致**），但按
+  `common + 15 标量 + lookahead` 展开**每行恒定多出 88 字节**（126/126），
+  试过结构长度前缀、字符串两种约定、跳过嵌套结构，均未消除。
+- **因此不采用任何 VEHS 读数**：用"行内搜小整数"的替代办法得到**自相矛盾**的结果
+  （偏移 120 两端 u32 都是 5；偏移 235 服务端 4、客户端 0），与 `R3SG` 推不出的一致性，
+  无法判定哪个偏移是 `orders`。
+- **仅保留两个不依赖字段名的客观事实**：
+  ①**veh88 整行两端逐字节相同**；
+  ②**veh87 只在 8 个非常量位置不同**（11、82、84、86、139、204、205、238；
+  另 76/78 为全表易变位）。
+- **结论**：§19 的机制结论（控制段选举依赖 `v->orders`、而它不在校验和/摘要里）
+  **保持成立但属代码推导**；「两端 `v->orders` 不同」**仍未被直接证实**。
+- **建议下一步**：把 `ol=`（`R3ROrderListIndexOrZero(v->orders, ...)`）加进 desync 摘要
+  车辆行 —— 纯格式化、不进 tick、不进校验和，与 L-14 同类；或加一次性调试转储取数即删。
+  **VEHS 这条路建议放弃**（投入产出比已不划算）。
+
+### 第 538 轮续七 · `ol=` 生效：**§19 核心推断被证伪**，差异锁定在"跟随指针"
+
+- **改动用例**：在 desync 摘要车辆行尾部加 `ol=`（`R3ROrderListIndexOrZero(v->orders, ...)`）
+  与 `eff=`（同函数作用于 `GetEffectiveOrders()`）。纯格式化既有内存，
+  **不进 tick、不进校验和**，与 L-14 同类。编译 `RC=0`、`error C|warning C` 0（两次踩坑：
+  注释里 `Breakdown*/Platform*` 的 `*/` 提前闭合注释；`flags` 是 `Train` 成员需 `Train::From(v)->`）。
+
+- **决定性读数**（`desync-*T202521Z` / `T202531Z`，含 `ol=`）：
+  ```
+  S: veh=87 seg=4 pri=1 fol=0  own=Invalid num=0 borrowed=0 ol=4 eff=4 | real=0
+  C: veh=87 seg=4 pri=2 fol=5  own=88      num=2 borrowed=1 ol=4 eff=5 | real=1
+  ```
+  **`ol=4` 两端完全相同** ⇒ **§19「两端 `veh87->orders` 指向不同表」被证伪**，
+  `v->orders` 两端都指向 OL#4。
+
+- **真正的差异只有"跟随指针"**：`GetEffectiveOrders()` 在借用态返回 `r3r_follow_orders`，
+  故 `fol=0 ⇒ eff=OL#4`（服务端自持）、`fol=5 ⇒ eff=OL#5`（客户端跟随 veh88）。
+  ⇒ §19 把 `s->orders == ol` 当主因是**方向错了**；真正翻转控制段的是
+  **`GetEffectiveOrders()` 的返回值**，不是 `orders` 指针本身。
+
+- **问题域收窄**：段结构（seg 4/5）两端相同、★（`fl=1000004`）两端相同、`ol` 两端相同，
+  唯一能产生 follow 的是 `R3RSyncDrivingOrders()` 的 **else 分支**
+  （`train_cmd.cpp:8075` 附近 `chain->r3r_orders_borrowed = true`），其入口条件是
+  `owner = R3RGetPriorityHead(chain)` 且 `owner != chain`。
+  服务端 `pri=1` ⇒ 归还；客户端 `pri=2` ⇒ 跟随。
+  ⇒ **真正要查的是：那一 tick 里 `R3RRenumberPriorities()` 的输入 pri 序列为何两端不同。**
+
+- **下一步（需玩家再跑一次）**：在 `R3RRenumberPriorities()` 入口打一行
+  （输入 pri 序列 + 调用 tag），纯只读格式化、不进 tick 判定。
+  这是唯一能一次定位"pri 从哪一步开始不同"的手段。
+
+- **临时钩子已彻底清除**：`R3RDebugDumpSummaryToFile` 在 `train_cmd.cpp`/`afterload.cpp`
+  的足迹 grep 计数 **0**，`afterload.cpp` 已回到无改动状态；重编 `RC=0`，
+  加载存档进程存活且**不再产生** `r3r_s.txt`/`r3r_sum.txt` 残留。
+
+### 第 538 轮续八 · **根因锁定**：`pri` 排序两端互换（KI-740）
+
+- **两处诊断改进**（已编译 `RC=0`、`error C|warning C` 0，并已实测）：
+  1. 车辆行上限 `MAX_ROWS(60)` → **`MAX_VEH_ROWS(200)`**（仅车辆行，不动共用的 `MAX_ROWS`）。
+     现场 veh87 恰好是第 60 行，**veh88 被 `rows >= MAX_ROWS` 直接丢弃** ——
+     这是 `160820`/`170123`「摘要逐行相同却失配」长期查不出的原因之一：
+     **关键行被截断，不是没差异**。
+  2. 新增一行 **`pri!=1:`** 紧凑映射（只列非默认 priority），长度与链长无关、永不截断。
+
+- **决定性对比**（分别加载两端失配存档）：
+  | | 服务端 `...202531Z.sav` | 客户端 `...202521Z.sav` |
+  |---|---|---|
+  | `pri!=1:` | **`0:2 88:2`** | **`0:2 87:2`** |
+  | veh87 | `seg=4 pri=1 fol=0 own=Invalid borrowed=0 ol=4 eff=4` | `seg=4 pri=2 fol=5 own=88 borrowed=1 ol=4 eff=5` |
+  | veh88 | `seg=5 pri=2` | `seg=5 **pri=1** fol=0 own=Invalid ol=5 eff=5` |
+  ⇒ **`pri` 完全互换**；两端都是两个段（seg4/seg5）、都带 ★（`fl=1000004`），
+  **段结构与 ★ 一致，唯一差异就是「谁排第 1」**。
+
+- **因果链闭环**：`R3RGetPriorityHead()` 取 pri 最小的段作 owner（`:7280`）——
+  服务端 `veh87 pri=1` ⇒ `owner == chain` ⇒ 归还分支 ⇒ 自持（`fol=0, eff=OL#4`）；
+  客户端 `veh88 pri=1` ⇒ `owner != chain` ⇒ **else 分支**（`:8075`）⇒
+  `veh87.borrowed=1`、跟随 `own=88`（`eff=OL#5`）。
+  **两端行为差异 100% 由 pri 排序决定，不需要任何其他未知量。**
+
+- **§19 第二次更正**：`v->orders` 两端**并不**不同（`ol=4` / `ol=5` 各自自持、互不冲突）；
+  真正翻转控制段的是 `GetEffectiveOrders()` 在**借用态**下走 follow 的返回值，
+  而不是 `orders` 指针本身。
+
+- **为什么 `R3RRenumberPriorities()` 会给出不同结果**：该函数是**稳定排序**
+  （反复取最小、严格 `<` 保持并列的物理顺序）⇒ **输入相同则输出必然相同**。
+  结合 §17 的存档解析（拖拽前 veh87、veh88 **都是 `pri=1`、`seg=0`**），
+  合并后首次重排应得 `veh87=1, veh88=2`（**即服务端结果**）
+  ⇒ 客户端在那之前已有代码把 `veh88.pri` 改成 **0**，
+  而唯一写 `= 0` 的地方是 `R3RReelectControlSegment()`（`:7324`）。
+
+- **问题收缩成一个「先有鸡还是先有蛋」**：客户端要让 veh87 先进入借用态，
+  必须经过 `R3RSyncDrivingOrders()` 的 else 分支；而 else 的入口条件又依赖 pri 已不同。
+  ⇒ **第一因在更早**：拖拽命令执行过程中，某一步让两端对「谁先谁后」产生了分歧。
+  已排除：段结构（seg4/5 都在）、★（`fl` 相同）、`v->orders`（各自自持）、
+  `unitnumber_backup`（下游表现）。
+  **剩下唯一候选 = `R3RGetSegmentHeads()` 的返回顺序，即链的物理顺序**
+  （`chain->Next()` 遍历结果）。若两端链序不同（87→88 对 88→87），
+  一组并列的 `pri=1` 就会按不同物理顺序赋号，直接产生 §22.2 的互换。
+
+- **下一步（待玩家同意）**：在摘要里加一行**链序**
+  （按 `chain->Next()` 列出各段 index，如 `chain order: 88 > 87 > ... > 115`）。
+  纯只读格式化，可立刻判定两端链序是否不同。
+
+- **临时钩子已彻底清除**：grep 计数 **0**，`afterload.cpp` 回到无改动；
+  干净版重编 `RC=0`，加载存档进程存活、无 `r3r_s.txt`/`r3r_sum.txt` 残留。
+
+### 第 538 轮续九 · 加入 `chain order:` 后：**链序假设也被证伪**
+
+- **新增一行 `chain order:`**：按 `chain->Next()` 顺序列出每条多段链的段头 index
+  （如 `[87>88]`）。这正是 `R3RGetSegmentHeads()`（`:6199`）的真实输入顺序，
+  也是 `R3RRenumberPriorities()` 稳定排序时并列者的先后依据。
+
+- **实测读数**（分别加载两端失配存档）：
+  | | 服务端 | 客户端 |
+  |---|---|---|
+  | `pri!=1:` | `0:2 88:2` | `0:2 87:2` |
+  | **`chain order:`** | **`[33>0] [87>88]`** | **`[33>0] [87>88]`** |
+  ⇒ **链的物理顺序两端完全相同** ⇒ §22.5 的「链序不同」假设**被证伪**。
+
+- **已逐一排除的因素（均有一致读数）**：段结构（都是 seg4+seg5）、
+  ★ 终态（`fl=1000004` 相同）、`v->orders`（`ol=4`/`ol=5` 各自自持）、
+  **链的物理顺序（`[87>88]` 相同）** ⇒ **唯一剩下 `pri` 方向相反**。
+
+- **新的更硬线索：`num`（`unitnumber_backup`）0 vs 2**。
+  `num != 0` **只能**由 `CmdMoveRailVehicle` 的冻结分支产生（`:4598`）：
+  `if (src->IsSegmentFront()) { if (unitnumber_backup==0 && unitnumber!=0) unitnumber_backup = unitnumber; }`
+  ⇒ **客户端在拖拽中执行了该分支，服务端没有**；而判据是 `src->IsSegmentFront()`（★）。
+  终态 ★ 相同、但**这一步读的是当时的 ★** ⇒ **★ 在命令执行过程中曾两端不同，之后才收敛**。
+
+- **关键时序**：冻结分支在 `:4598`，★ 的写入（`src->SetSegmentFront()`）在其后 `:4670` 的
+  `move_chain` 块里 ⇒ **同一命令内先读 ★ 后写 ★**。两次拖拽（帧 6290/6293）因此形成
+  "第一次打 ★、第二次读 ★"的依赖链，第一次落点不同就会让第二次的冻结一端执行一端不执行。
+
+- **修正 §22.2 的说法**：「两端都带 ★、段结构一致」只在**终态**成立；
+  现有证据表明 ★ 在命令执行**中途**曾经不同。故 KI-738（★ 进校验和）**方向正确**，
+  只是校验和只在帧末取一次，看不到命令执行中途的差异。
+
+- **下一步（建议先零成本方案）**：静态推演该命令 ★ 判定输入中是否依赖
+  端点相关的量（尤其 `original_dst_head` 是否为空 —— 它与玩家拖拽的**落点**有关）。
+  若推不出，再在 `src->SetSegmentFront()` 附近加一行临时观测（需玩家再跑一次）。
+
+### 第 538 轮续十 · 时间线推翻「拖拽致病」：两端**同帧载入**，之后只有客户端跑偏
+
+- **帧号对账**（`desync-*T202521Z.log`）：
+  | | 载入帧 | 最后成功同步 | 失配帧 | 失配前命令 |
+  |---|---|---|---|---|
+  | 客户端 | **5038** | 5000 | **5100** | 无（仅 `CmdPause 0` @5039） |
+  | 服务端 | **5038** | — | **5447** | 无 |
+  拖拽命令在 **4587 / 4590** —— **早于两端载入帧，也早于 5000 那次成功同步**。
+  ⇒ **拖拽之后同步是通过的（5000）**，「拖拽直接致病」**不成立**。
+
+- **读档是幂等的（已实测）**：用临时钩子在 `AfterLoadVehiclesPhase2` 前后各导出全车状态：
+  | 载入存档 | BEFORE | AFTER |
+  |---|---|---|
+  | 服务端 `...202531Z.sav` | `87: seg4 pri1 fol0 unb0 bor0` | **相同** |
+  | 客户端 `...202521Z.sav` | `87: seg4 pri2 fol5 unb2 bor1` | **相同** |
+  ⇒ **读档重建没有改动任何字段**；客户端的 `pri=2/fol=5` **已存在于其载入时的状态**。
+
+- **矛盾点**：两端从**同一帧（5038）载入**，服务端读到 `pri=1/fol=0`、
+  客户端读到 `pri=2/fol=5`；读档幂等 ⇒ **两份"快照"的内容必然不同**。
+  剩余三个分支（现有日志无法区分）：
+  1. 客户端**不是**从服务器快照载入，而是载入了**本地存档** ⇒ 不同步是**必然**结果，非代码缺陷；
+  2. 是同一快照，但载入时**进程已有旧状态**（客户端原本在游戏中再 load），
+     残留量（OrderList 池顺序、段表）让重建走了不同分支 ⇒ **读档残留**缺陷；
+  3. 快照传输/序列化丢字段。
+
+- **需要的唯一一条新证据**：在载入处记录 **载入来源**（本地文件 / 网络快照）、
+  **载入前是否已有车辆**（`Vehicle::Iterate()` 计数）、载入后 veh87/88 的 `pri/fol/unb`。
+  这一条即可把三个分支砍到唯一一个。属读档路径的一次性日志（`DEBUG(sl, ...)` 级），
+  可留在代码里，不是探针。
+
+- **临时钩子已清除**：`R3RDbgDumpAll` grep 计数 0，
+  `src/sl/vehicle_sl.cpp` 已 `git checkout` 还原为无改动（此前仅行尾噪音）；
+  干净版重编 `RC=0`，加载存档进程存活、无 `r3r_load.txt`/`r3r_s.txt` 残留。
+
+### 第 538 轮续十一 · 玩家澄清「拖拽是导火索」+ 定位到自反馈，加时序轨迹
+
+**玩家原话**：「我澄清，拖拽就算不直接导致了不同步，也是引爆它的导火索。我让地图里的
+所有载具停运，然后再将两段合链，我数三下之后客户端控制台就开始写不同步日志，
+再数两下服务端开始写。很多次都这样」
+
+- **撤回 §24「拖拽致病不成立」**：我据 `Last sync 5000 > 拖拽 4590` 推出「拖拽后同步通过」。
+  该推断**作废** —— `Last sync at` 是同步计数/存档记录值，不是「该帧真实完成过校验」的证据，
+  且与「数三下就报」的实测**直接矛盾**。约 3 秒 ≈ 90 tick，与「+100 帧失配」常数吻合
+  ⇒ **合链当场就已分叉，只是要等下次周期校验才报**。
+  （同一个「用帧号反推因果」的错误在 §17.4 犯过一次，这是第二次。）
+  **玩家的稳定复现观察优先于我对日志时间线的反推。**
+
+- **「所有载具停运」的价值**：排除运行中列车 tick 干扰 ⇒ 分叉**必然由那次合链产生**。
+
+- **静态定位到自反馈点**：`R3RSyncChainAfterDepotEdit()`（`:8278`）三步 ——
+  ① `R3RRenumberPriorities()` 稳定重排；② `R3RReelectControlSegment()`；
+  ③ `R3RSyncDrivingOrders()`。而 ② 内部取
+  `ol = cur->GetEffectiveOrders()`（`:7311`），该函数在**借用态**下返回 `r3r_follow_orders`。
+  ⇒ 若链头**未借用**：`ol` = 自己的表 ⇒ `holder == cur` ⇒ return 不改；
+  **若链头已借用**：`ol` = 被跟随者那张表 ⇒ `holder` = 被跟随者 ≠ `cur`
+  ⇒ `holder.pri = 0` ⇒ 重排后**被跟随者升为第 1、链头降为第 2**。
+  **这正好产出实测形态**（服务端 87:1/88:2，客户端 88:1/87:2）。
+  ⇒ 客户端的 veh87 在进入第 ② 步时**已经处于借用态**；`fol` 唯一可能更早被设上的地方是
+  `ArrangeTrains()` 之后的 DEPOT-PARK 块（`:4555` 附近的 `R3RBeginBorrow`）。
+
+- **本轮新增（KI-740）：`depot-edit` 时序轨迹**
+  在 `R3RSyncChainAfterDepotEdit()` 的**入口/出口**各记录一行段快照
+  （每段 `pri / bor / fol / ol / eff`），存入内存环形缓冲（上限 64 行，一次拖拽约 4 行），
+  在 desync 报告里以 `depot-edit trace:` 段输出。
+  **纯只读、不进任何判定、不写额外文件**；玩家**无需改启动参数、无需额外步骤**，
+  正常复现即可 —— 下次日志会带上「合链过程中每一步的段状态」，
+  两端逐行对比即可判定差异发生在 ① 之前、② 之中还是 ③。
+  已实测：编译 `RC=0`、`error C|warning C` 0；摘要中新字段按
+  `pri!=1:` → `depot-edit trace:` → `chain order:` 顺序正确输出；
+  读档不触发 depot-edit 时显示 `(none)`（符合预期）；临时钩子 grep 计数 0，
+  干净版无残留文件。
+
+### 第 538 轮续十二 · **根因确定并修复（KI-741）**：陈旧 `pri` 参与排序导致控制段翻转
+
+- **决定性读数**（`desync-*220655Z` / `*220704Z`，两份互为主备、内容一致）：
+  两端**各自**记录的同一次 `depot-edit` 轨迹 ——
+  | | `in`（进入时） | `out`（退出时） |
+  |---|---|---|
+  | 服务端 | `[87 **pri=1**] [88 pri=1]` | `[87 pri=1] [88 **pri=2**]` |
+  | 客户端 | `[87 **pri=3**] [88 pri=1]` | `[87 **pri=2 bor=1 fol=5**] [88 pri=1]` |
+  **差异在进入函数之前就已存在**；两端 `chain order` 都是 `[87>88]`（**只有两段**）。
+
+- **`pri=3` 是非法值**：N 个段的合法优先级只能是 `1..N`，两段链不可能是 3。
+  ⇒ 客户端那个 3 是**上一次编辑遗留的空洞**（某次曾有三段，重排给过 1/2/3，
+  之后一段被拖走，而没有任何一次 `R3RRenumberPriorities()` 覆盖到该链）。
+
+- **根因**：旧实现"按现有 pri 从小到大重赋 1..N"，把**陈旧值当排序键**：
+  - 服务端 `{1,1}` ⇒ 并列 ⇒ 按物理序 ⇒ `87=1, 88=2` ⇒ 87 当控制段、不借用；
+  - 客户端 `{3,1}` ⇒ 88 更小 ⇒ `88=1, 87=2` ⇒ `R3RGetPriorityHead()` 取到 88
+    ⇒ `owner != chain` ⇒ 走 else 分支 ⇒ `87.borrowed=1, fol=88 的表`。
+  之后 `R3RReelectControlSegment` 因 87 已借用、`GetEffectiveOrders()` 返回 88 的表，
+  判定 holder=88 ⇒ `88.pri=0` 再重排 ⇒ 终态 `88=1/87=2`（与实测完全一致）。
+
+- **修法（已落地，仅 `src\train_cmd.cpp`）**：`R3RRenumberPriorities()` 增加输入自洽性检查 ——
+  收集现有 pri 排序后若不是 `{1..N}` 的排列，则**弃用这些值、改用链的物理顺序**
+  （`segs` 本身即 `chain->Next()` 顺序）；是则走原稳定排序，**逐字不变**。
+  | | 修复前输出 | 修复后 |
+  |---|---|---|
+  | 服务端 `{1,1}` | `87=1, 88=2` | `87=1, 88=2`（**不变**） |
+  | 客户端 `{3,1}` | **`88=1, 87=2`（翻转）** | **`87=1, 88=2`（与服务端一致）** |
+  ⇒ 两端从同一语义出发得到相同控制段，不再产生 `bor=1 fol=5`。
+  **对合法输入零语义变化**，只修正"输入已不自洽"的情形。
+
+- **验证**：`[2/3] train_cmd.cpp.obj` → `[3/3] Linking`、`RC=0`、`error C|warning C` 0；
+  加载 `desync-server-...202531Z.sav` 运行 85 秒，进程存活、日志 0 字节、无 crash/assert；
+  `std::sort` 本文件已用 24 处，无需新增头文件包含。
+
+- **仍未根治（KI-742，未实施）**：空洞本身仍会产生 ——
+  `R3RSyncChainAfterDepotEdit()` 只对传入的 `src_head`/`dst_head` 各重排一次，
+  **拆出来的另一条链可能没有被传进去**。本轮只做到"陈旧值不再影响结果"。
+  根治需在每次拖拽/拆分后对**所有**结果链各重排一次（改动面更大）。
+
+- **复测判据**：① `depot-edit in` 两端逐字相同（尤其 `pri`）；
+  ② `depot-edit out` 两端 `bor`/`fol` 均为 0；③ 不再出现 `pri > 段数`；
+  ④ 无新的 desync 报告。
+
+### 第 538 轮续十三 · KI-741 已生效（`out` 两端一致），但**仍有第二个独立不同步**
+
+日志：`desync-*223147Z` / `*223155Z`（均晚于 06:17 的 exe ⇒ 修复版）。
+
+- **KI-741 验证通过**：
+  | | `in` | `out` |
+  |---|---|---|
+  | 服务端 | `[87 pri=1][88 pri=1]` | `[87 pri=1][88 pri=2] bor=0 fol=0` |
+  | 客户端 | `[87 pri=**3**][88 pri=1]` | `[87 pri=1][88 pri=2] bor=0 fol=0` |
+  ⇒ **`out` 两端完全一致**，`bor`/`fol` 均为 0。上一轮那个
+  「控制段翻转 → 链头变跟随者 → `bor=1 fol=5`」的机制**已被修掉**。
+  客户端 `in` 仍是 `pri=3`（KI-742 的空洞仍产生），但**不再影响结果**。
+
+- **剩余的不同步与 KI-741 无关**：全文逐行 diff 后，**车辆行 98 vs 98 全部相同**、
+  段行相同、`pri!=1:` 相同、`chain order` 相同、会话计数相同。
+  ⇒ **在各自报错的时刻，两端 R3R 状态完全一致** ⇒ 剩余分叉**不在 R3R 状态里**。
+
+- **⚠ 自我更正**：我一度把 `seam ... hold=550` 对 `hold=390` 当成"唯一实质差异"，
+  **这是错的**。客户端在帧 12900 报错、服务端在帧 13224 报错，**相差 324 帧**；
+  `hold_calls` 每 `R3R_DECOMP_PROBE_INTERVAL(=4)` tick 自增一次，差 160 次 = 640 tick，
+  而 324 帧在 `DL:16` 下推进量正好与之吻合 ⇒ **纯粹是取样时刻不同的假象**。
+  （这是第三次犯「跨时刻快照对比」的错误：§十一的 `tile`、§16.4、以及本次。
+  **纪律：两份 desync 报告帧号不同时，任何字段差异都必须先按时间折算，否则不得作为证据。**）
+
+- **剩余分叉的位置**（按可能性排序）：
+  1. 原生模拟量（预留状态、信号、缓存）—— 用户已让所有载具停运，
+     坐标/速度都是静止值且相同，所以只能在其中动态更新、但不显示的部分；
+  2. `kind=13`（`R3RDSK_DEPOT_SELF_RELEASE`）这类"入了档却疑似没进校验和"的会话态 ——
+     注意：该表**实际有遍历**（`:19052-19066`，标记 `0x1A`/`0x2B`）且**已登记**，
+     所以 `coverage: MISSING` 这一行本身可能是诊断项的一个异常（只出现在服务端），
+     需要单独核实，**不能据此断定该表未覆盖**。
+
+- **可用工具（已确认）**：`src/core/checksum_func.hpp:47` 的
+  `DEBUG_UPDATESTATECHECKSUM` / 类别 `statecsum` 能**逐项**打印
+  「日期; 帧号; 公司; 当前校验和; 文件:行号 具体分量」。
+  但它被 `#ifdef RANDOM_DEBUG` 包裹 —— **需确认当前构建是否定义**；
+  未定义则要重编，且 `RANDOM_DEBUG` 会改变随机数行为，**不宜用于复现**。
+
+- **建议**：先核实 `coverage kind=13` 为何出现（若真是漏覆盖，补上即可让分叉被点名）；
+  若确已覆盖，则说明剩余分叉在原生预留/信号层，需另立题目，
+  与「车库拖拽合链」这条线**解耦**推进。
+
+### 第 538 轮续十四 · KI-743：链头无驾驶室却不受 no-cab 限制（玩家确认属 (a)）
+
+**玩家原话**：「链头是不能领车的假引擎真车底，链尾反而是真引擎。列车正向行驶，
+movingfront等于链头等于不能领车的真车底。按你的说法就是A。」
+
+- **现场形态**：`First()`（链头）= 假引擎车厢、无驾驶室；`Last()`（链尾）= 真引擎；
+  **正向行驶** ⇒ `GetMovingFront() == First() == 不能领车那节`。
+
+- **缺陷位置**：`ConsistChanged()`（`train_cmd.cpp:639`）只判反向：
+  ```cpp
+  if (driving_backwards && !R3RLeadingEndHasDrivingCab(this->Last())) {
+      tcache.cached_tflags |= TCF_NO_DRIVING_CAB;
+  }
+  ```
+  **正向分支完全不检查前端有没有驾驶室**。而 `CanLeadTrain()` 的兜底是 `IsEngine()`
+  （`:24030`），假引擎车厢会返回 true ⇒ 整列被当作"有驾驶室"。
+  `R3RLeadingEndHasDrivingCab()`（KI-331 引入）**只挂在反向那一支**。
+
+- **影响面（不只是限速）**：`TCF_NO_DRIVING_CAB` 改变模拟分支 ——
+  `order_cmd.cpp:5240`（订单条件 `DrivingBackwards`，决定是否跳过订单）、
+  `tracerestrict.cpp:826`（路由限制状态）、`train_cmd.cpp:1627`（32 km/h 限速）。
+
+- **同步属性是三重缺失**：①**不在任何校验和里**（`R3RUpdateStateChecksum()` 无
+  `tcache`/`tflags` 项，原生校验和也不覆盖）；②**随 VENC 入档**（`vehicle_sl.cpp:1775`）；
+  ③**读档时用存档旧值覆盖重算值**（`CheckVehicleVENCProp()`，`:1888-1895`：
+  `v_prop = venc_prop`），且只写进 desync msg log、不进 desync 报告
+  ⇒ 与 KI-737/738 同类的"无声分叉"通道。
+
+- **但**：本次实测（玩家 `Tredean Transport, 1953-01-04.sav`）**61 辆车的 `cached_tflags`
+  全部不含 `0x10`**（`tf` 取值只有 `0`/`8`/`a`）⇒ 该标志在两端都是"未置位"。
+  由于它由链状态**确定性地**算出、且两端链状态已确认相同，
+  ⇒ **它不构成本次不同步的直接原因**（机制成立、因果未证实）。
+
+- **已落地（零风险）**：desync 摘要车辆行新增 **`tf={:x}`**（`tcache.cached_tflags`），
+  与 `fl=` 同款纯只读。已编译 `RC=0`、`error C|warning C` 0；
+  用玩家存档实测输出 61 行全部带 `tf=`，取值合理。
+  ⇒ 下次复现可直接目视两端 `tcache.cached_tflags` 是否不同（`0x10` = 无驾驶室）。
+
+- **未落地（需玩家拍板，因为会改变玩法）**：把 `R3RLeadingEndHasDrivingCab()`
+  也用于**正向**分支。后果是：目前"假引擎车厢领头、全速行驶"的编组会被限制到
+  **32 km/h**。这是**功能性变更**（不是纯 bug 修复），必须玩家确认是否要。
+  可选方案：①完全对齐上游语义（加限速）；②只让订单条件/路由限制看到"无驾驶室"、
+  但不受 32 km/h 限速（R3R 自定义语义）；③维持现状、仅保留 `tf=` 观测。
+
+### 第 538 轮续十五 · KI-744：**零操作 desync 的根因 = `unitnumber_backup` 读档被清零**
+
+**玩家原话**：「这回我把所有列车都停止了，还重新连接了两次。这两次中间没有任何人进行
+任何操作，只是游戏在正常的时间流动tick。合链与否不记得了。但总之，还有一个合链之外的问题」
+
+- **决定性读数**：`desync-client-...232208Z.log`
+  ```
+  Last sync at:  1920-02-26 (58,13), 00001CD5   ← 载入帧
+  Desync at:     1920-02-26 (59,13), 00001CE5   ← = 载入帧 + 16
+  ```
+  **载入后 16 tick 就失配，零命令、全停。**
+
+- **存档层面铁证**（用 `R3VP` 解析器读两端各自写出的 .sav）：
+  | | veh=0 `unitnumber_backup` | 其余 60 辆 |
+  |---|---|---|
+  | client `...232018Z.sav` | **0** | 全同 |
+  | server `...232026Z.sav` | **1** | 全同 |
+  ⇒ **61 辆车里只有这一个字段不同**；`pri`/`seg`/`bor`/`fol` 全一致。
+
+- **机制**：① `unitnumber_backup` **在校验和里**（`R3RUpdateStateChecksum()` 的 `<< 16`）
+  ⇒ 必报失配；② **实测确认读档会把 1 变成 0**（加载 server 那份 `unb=1` 的存档后，
+  veh0 变成 `num=0`）⇒ 载入即与服务端内存不同；③ 服务端从不重载 ⇒ 永远保留 1
+  ⇒ **每次重连必报**，与玩家观察完全一致。
+
+- **H2 已否证**：那 4 处"未排序遍历"实际是 `btree::btree_map`（有序容器），
+  迭代确定 ⇒ 不存在"校验和顺序不确定导致误报"。
+
+- **修法尝试一（已做但未生效）**：给 `R3RReleaseStaleNonSegmentUnitNumbers()`
+  （`:7429`）加 `if (!keep_saved_segment_state)` 保护 —— 它与同函数内其余改动本应同源却漏了。
+  **实测仍 `num=0` ⇒ 不是它（或不止它）**。该保护与 `:7401-7407` 的既有设计意图一致，故保留，
+  但**没有解决本次问题**。
+
+- **下一步（一条即可定位）**：在 `R3RRebuildCouplePriorities()` 入口打印
+  `keep_saved_segment_state`。若为 **false**，则 `R3RSettleChainSegments(chain,"load")` 会跑，
+  `R3RRestoreUnitNumber()`（`:4245`）、`R3RBorrowControlTraitsLive()`（`:8318`）
+  三处清零点全部可达 —— 与实测吻合。
+
+- **保守备选**：把 `unitnumber_backup` 移出校验和（只收下游 `unitnumber`，KI-737 已收）。
+  代价=失去号备份分叉的检出；收益=立刻消除这类误报。**不建议先做。**
+
+### 第 538 轮续十六 · **KI-744 已修复并经本地验证**：读档单边撤销借用态
+
+- **精确定位**（全部在本地用玩家已有存档，无需玩家复跑）：
+  加探点加载 `desync-server-...232026Z.sav`（`veh0 unb=1 unit=5`）：
+  ```
+  phase2:entry      veh0 unb=1 unit=5
+  keep_saved=TRUE   veh0 unb=1 unit=5
+  after:Rebuild     veh0 unb=0 unit=1     ← 在此被改
+  ```
+  排除了两个候选：①`keep_saved_segment_state` **为 TRUE**，故所有带保护的 settle 已跳过；
+  ②`R3RRestoreUnitNumber()` **一次都没被调用**（加打印确认）。
+  **真正改它的是 `R3RBorrowControlTraitsLive(chain,"load")`（`:7610`）内部的「脱下」分支**：
+  `unitnumber = unitnumber_backup; unitnumber_backup = 0;` —— **读档时撤销了借用态**。
+
+- **为什么是病根**：服务端从不重载 ⇒ 保留 `unit=5 unb=1`；客户端每次载入撤销成 `unit=1 unb=0`。
+  而 **`unitnumber`（KI-737）与 `unitnumber_backup` 都在校验和里**。
+  两端存档逐字节对比：`veh0` 行只在 `offset 11`（5 vs 1）与号备份处不同，**其余 60 辆完全相同**。
+  ⇒ 与"零操作 / 全停 / 重连两次仍必报 / 载入后 16 tick 即报"完全吻合。
+
+- **修法（已落地，仅 `src\train_cmd.cpp`）**：把 `R3RRebuildCouplePriorities()` 里
+  **三处** `R3RBorrowControlTraitsLive(chain,"load")`（`:7505` / `:7536` / `:7610`）
+  全部纳入与 settle 相同的 `if (!keep_saved_segment_state)` 保护；
+  连同上一轮 `R3RReleaseStaleNonSegmentUnitNumbers()`（`:7429`）共 4 处。
+  口径与 `:7401-7407` 既有设计意图一致：**"读档是状态还原，不是状态规范化"**。
+
+- **本地验证（两个方向）**：
+  | 载入存档 | 读档前 | 读档后 |
+  |---|---|---|
+  | server（`unb=1 unit=5`） | 1 / 5 | **1 / 5（不变）** |
+  | client（`unb=0 unit=1`） | 0 / 1 | **0 / 1（不变）** |
+  ⇒ 读档不再改写，客户端载入后与服务端内存一致，该失配通道关闭。
+  编译 `RC=0`、`error C|warning C` 0、探点清零。
+
+- **关于玩家问的「重构能否解决」**：**能，但非必需**。重构之所以有效，是因为它让
+  "借用态"这个读档无法原样还原的状态从根上消失；而本轮查明病根是**读档单边撤销**，
+  关掉撤销即可让借用态原样过档，改动仅 4 处保护。
+  重构（去掉 `unitnumber_backup`）仍是更好的长期方向（少一份副本、少 6 处借/还分支），
+  但涉及 Couple/Decouple/depot-edit 的行为变更，需完整联机回归 ⇒ **建议先稳住同步，重构另行排期**。
+
+### 第 538 轮续十七 · KI-744 补完：读档**双向幂等**验证通过（96 辆车）
+
+- **再补两处**：读档重建里两处无条件写 `r3r_orders_borrowed = true`
+  （`:7486` / `:7504`，分别来自 `orders_backup != nullptr` 与 `r3r_follow_orders != nullptr` 分支）
+  也纳入 `keep_saved_segment_state` 保护。该字段在**校验和**里。
+  至此 `R3RRebuildCouplePriorities()` 内**所有**写同步状态的语句（共 6 处）都在保护之下。
+
+- **双向幂等验证**（本地导出 `R3RRebuildCouplePriorities` 入口/出口的全车 R3R 状态）：
+  | 加载的存档 | 结果 |
+  |---|---|
+  | 客户端（借用态 `veh87 seg=4 pri=2 bor=1 unb=2 fo=1 fown=88`） | IN = OUT，**逐字段一致** |
+  | 服务端（非借用态 `veh87 seg=4 pri=1 bor=0 unb=0 fo=0`） | IN = OUT，**逐字段一致** |
+  | 程序化比对 | **96 辆车，IN vs OUT 差异 = 0**（两份存档都是） |
+  ⇒ **"读档不改变任何 R3R 同步状态"现在真正成立，包括借用态。**
+
+- **KI-744 全部改动（6 处，均在 `src\train_cmd.cpp`）**：
+  `:7429` 清理函数加保护、`:7486`/`:7504` 的 `bor` 置位加保护、
+  `:7505`/`:7536`/`:7610` 三处 `R3RBorrowControlTraitsLive(chain,"load")` 加保护
+  （其中 **`:7610` 是主因**：它内部的"脱下"分支会执行
+  `unitnumber = unitnumber_backup; unitnumber_backup = 0;`）。
+
+- **可确定**：读档对 `unitnumber` / `unitnumber_backup` / `r3r_orders_borrowed` /
+  `follow_orders` / `pri` / `seg` **一个字段都不改** ⇒ "重连后载入若干 tick 即失配"这条通道**
+  已关闭**（本地实测，未依赖玩家复跑）。
+- **仍不能确定**：拖拽场景（06:32 形态）是否仍失配 —— 那轮**存档未保存**，
+  且日志显示"车辆行 98 vs 98 逐行相同"，与已知两条通道均不吻合 ⇒ **可能是第三条通道**。
+
+- **方法论沉淀**：本轮确立 **"逐行原始字节对比"** 为最可靠取证手段 ——
+  只用 `R3VP` 行边界（`gamma(len+1)`，§17 已校准）、按稀疏索引配对、逐字节 diff，
+  **不依赖任何字段偏移**。四对存档结果极其干净：**每次失配只涉及 1–2 辆车、1–7 个字节**。
+  同轮曾用字段解析器得出"veh60 `seg` 5 vs 0"的错误结论，原始字节一验即露馅（实际完全相同）
+  ⇒ **凡要给结论，必须先用原始字节法交叉验证。**
+
+### 第 538 轮续十八 · **KI-745：`R3RSyncChainAfterDepotEdit()` 收到中间段**（解答"拖前方才不同步"）
+
+**玩家原话**：「车库内拖动两段合链有：将一链拖动到另一链后方不造成不同步，
+但把一链拖动到另一链前方就会造成不同步」
+
+- **从"前/后"条件推出唯一候选**（依据 `ArrangeTrains()` `:3948`，`move_chain=true` 时）：
+  | 操作 | `*src_head` | `*dst_head` | 结果 |
+  |---|---|---|---|
+  | 拖到**后方** | 置空 | **仍是真链头** | 正常 |
+  | 拖到**前方** | 置空 | **已是中间段**（dst 被顶到后面） | **缺陷** |
+
+- **致命处**：`R3RGetSegmentHeads(chain)` **把入参无条件当作第一个段头、只往后遍历**：
+  ```cpp
+  segs.push_back(chain);
+  for (Train *w = chain->Next(); ...) if (w->IsSegmentFront()) segs.push_back(w);
+  ```
+  ⇒ 收到中间段时**前半条链的段全部丢失**，且若该中间段本身不是 ★，
+  连它自己也会被当成段头。`R3RRenumberPriorities()` / `R3RSettleChainSegments()`
+  全部以这个**残缺集合**为输入 ⇒ 只给后半段重赋 1..N、前半段保留旧值
+  ⇒ 优先级不再紧凑（**这就是 KI-742 空洞的来源**）；
+  两端历史旧值若不同，重排结果就不同 ⇒ 控制段选举不同 ⇒ 失配。
+
+- **修法（已落地，仅 `src\train_cmd.cpp`）**：`R3RSyncChainAfterDepotEdit()` 入口归一化：
+  ```cpp
+  const bool r3r_was_head = (chain->First() == chain);
+  chain = chain->First();
+  ```
+  幂等：传链头时 `First()` 就是自身，**行为与修复前逐字相同**；传中间段时回到链头，
+  段集合恢复完整。三个调用点（`:4692` src_head、`:4693` dst_head、`:4839` new_head）
+  全部受益，且 `src_head` 为 nullptr 的情形不受影响（前一行已早退）。
+
+- **取证标记**：`depot-edit trace` 的 `in` 行在传入非链头时显示 **`in-nonhead`**，
+  用于下次复现时确认该路径确实被走过。
+
+- **本轮顺带证伪（均有实测）**：
+  | 假设 | 证据 | 结论 |
+  |---|---|---|
+  | 会话表 `R3DS` 分叉 | 加载两端存档 dump：**3 行逐字节完全相同** | **否定** |
+  | `R3VP` / 段表 `R3SG` 分叉 | 98 辆 R3VP 全同、R3SG 全同、摘要车辆行 98 行全同 | **否定** |
+  | `unitnumber` 分叉（KI-737） | VEHS 差异位里**没有 offset 11** | **否定** |
+  | VEHS 126 辆全不同 | 差异集中在 offset 76/78（x_pos/y_pos 类） | **日期/时刻差噪音**（两端报告相差 385 帧） |
+
+- **⚠ 再次自我更正**：本轮初用自写字段解析器读 `R3DS`，得出"C=155KB vs S=202KB、
+  大面积不同"，后用 `Load_R3DS` 真实 dump 验证**只有 3 行** —— 155/202KB 是
+  **我的 chunk 边界切错**（`find(b'R3VP')` 截尾，而 R3VP 可能出现在 R3DS 之前）。
+  **这是第二次"没验证解析器就下结论"**（前一次是 veh60 的 `seg`）。
+  ⇒ **新规矩：凡要给结论的存档读数，优先用代码内 dump，不用自写解析器。**
+
+- **验证**：编译 `RC=0`、`error C|warning C` 0；加载玩家存档 80 秒无 crash/assert；
+  环境无污染（`build\save` 未生成）。
+  **仍需一次实机复现**确认"拖到前方"不再失配 —— 这是唯一需要玩家跑的验证。
+
+### 第 538 轮续十九 · KI-745 **失败**；KI-746：归一化挪到 `R3RRenumberPriorities()` 根位置
+
+- **KI-745 失败（已验证）**：19:40 日志的两端 `depot-edit trace` **全是 `in head=87`/`in head=88`**，
+  **`in-nonhead` 一次都没出现** ⇒ §36 的「中间段入参」假设错误，该修复打不到真实路径。
+  （本次会话第 4 次归因失败，记录在案。）
+
+- **真正的时间线**（两端命令列表完全相同，3 条 `CmdMoveRailVehicle`）：
+  | # | frame | 参数 | trace | 两端 |
+  |---|---|---|---|---|
+  | 1 | `0x1FE0` | `88,100,1` | `head=87 [87][88]` | **一致** |
+  | 2 | `0x20F0` | `88,1048575,1` | `head=87 [87]` + `head=88 [88]` | **一致** |
+  | 3 | `0x21C0` | `88,100,1` | `in head=87` | 客户端 **87 pri=3** / 服务端 **pri=1** |
+  ⇒ **差异产生在命令2 与命令3 之间的 208 帧内，且当时无任何命令（列车全停）。**
+
+- **关键认知：`pri=3` 是瞬态**。两端存档（失配后写出）扫描：`veh87` 都是 `pri=1 seg=4`、
+  `veh88` 都是 `pri=2 seg=5`，**没有任何 `pri>2` 的车**。
+  ⇒ `pri=3` 在写档前已被 KI-741 的兜底拉回，但**校验和已取过快照**。
+  **这解释了本会话反复出现的「摘要/存档两端一致却仍失配」** —— 差异是瞬态的。
+  **⇒ 今后判断"是否真分叉"必须以校验和口径为准，不能以失配后的存档/摘要为准。**
+
+- **`pri=3` 的唯一来源**：`r3r_priority` 的写入点全文件只有三处，
+  能凭空产生 3 的只有 `R3RMergePriorities()`（`active.pri += passive_segs.size()`），
+  唯一调用点是 `Couple()`（`:12179`），紧跟 `R3RRenumberPriorities(v)`。
+  ⇒ **`Couple()` 后那次 Renumber 没能压实 87** ⇒ 它看到的段集合不含 87
+  ⇒ **入参不是真链头**（`R3RGetSegmentHeads()` 只往后遍历）。
+  **与 §36 同一种错误，但发生在 Couple/DecoupleTrain，KI-745 在 depot-edit 处加归一化打不到。**
+
+- **KI-746 修法（已落地）**：把归一化放到根位置 ——
+  ```cpp
+  if (chain->First() != chain) { _r3r_renumber_nonhead_calls++; chain = chain->First(); }
+  ```
+  幂等；**所有**调用点一次性受益；并新增计数器在 desync 摘要输出
+  **`renumber non-head calls: N`** —— **非零即证明该路径被走过**，为零即假设错。
+
+- **状态**：编译 `RC=0`、0 警告；字段输出正常（读档不触发 Renumber ⇒ 本地读到 0，符合预期）。
+  **KI-745 失败、KI-746 未证实**，在拿到 `renumber non-head calls > 0` 之前**不得声称修好**。
+
+### 第 538 轮续二十 · KI-747：**优先级不变量**（玩家纠正"我们应该要有 pri=2"）
+
+**玩家原话**：「你说"客户端 87 pri=3 / 服务端 pri=1"，但实际上我们应该要有 pri=2」
+
+- **这条纠正改变了判据**：两段链的合法值只有 `{1,2}`，而实测：
+  | | veh87 | veh88 | 集合 | 合法？ |
+  |---|---|---|---|---|
+  | 客户端 | **3** | 1 | `{1,3}` | ❌ 缺 2、多 3 |
+  | 服务端 | 1 | 1 | `{1,1}` | ❌ 重复 1、缺 2 |
+  | **应为** | 1 或 2 | 2 或 1 | **`{1,2}`** | ✅ |
+  **⇒ 两端都不合法，只是错法不同。**
+  我此前一直在问"哪一端对"，那是错误的提问方式：**这类缺陷的正确判据是
+  "这个量是否满足不变量"，不是"两端是否相同"。** 两端可以"同样非法"
+  （那时不报失配，但模拟已经错了）。
+
+- **不变量**：一条链上每个段头的 `r3r_priority` 必须恰好构成 `{1..N}` 的排列。
+  破坏来源：`R3RMergePriorities()` 故意 `active.pri += passive.size()` 制造越界值、
+  依赖紧随其后的 Renumber 一次性修复；一旦那次 Renumber 少看一个段，非法值即被持久化
+  （`{1,3}` = 漏掉被动段；`{1,1}` = 漏掉被加 offset 的那段）。
+
+- **新增 `pri-invalid` 检查（第一次运行就逮到真实违反）**：
+  ```
+  pri-invalid: head=0 nseg=1 got=[2]
+  ```
+  **一条单段链的 pri 是 2** —— 单段链唯一合法值是 1。说明它曾是链、某段被拖走后
+  **没有任何一次 Renumber 覆盖到它**（KI-742 查不到的"空洞来源"有了第一个实证样本）。
+  ⇒ 该检查**不需要两端对比就能发现错误**，比 diffs 强。
+
+- **KI-747 修法（已落地）**：在 `R3RSettleChainSegments()` **收口末尾**加
+  `R3RRenumberPriorities(chain)`。
+  · 放末尾的原因：上面的 `R3RResyncSegmentFronts()` 会改写 ★，段集合在那之前可能仍是旧的；
+  · 放 settle 的原因：它是所有提交点（couple/decouple/depot-edit/clone）的必经之路
+    ⇒ 内存恒合法 ⇒ **写档恒合法** ⇒ 客户端读到的就是合法值，无需在读档时再修
+    （那会违反 KI-744 口径）；
+  · 确定性：稳定排序，两端执行同一命令流 ⇒ 结果相同，不引入新失配。
+
+- **三条改动的分工**：
+  | 改动 | 作用 | 状态 |
+  |---|---|---|
+  | KI-746 Renumber 入口归一化 + 计数器 | 防"入参中间段 ⇒ 段集合残缺" | **未证实**（等 `renumber non-head calls`） |
+  | KI-747 settle 收口压实 | 不变量恒成立、非法值不入档 | 已编译、已本地验证 |
+  | KI-747 `pri-invalid` 检测 | 直接报告不变量破坏 | **已实测命中** |
+
+- **重要区分**：`pri-invalid` 在读档时**仍会出现**（旧档本就有非法值），这是**预期**的 ——
+  读档路径的 settle 被 `keep_saved_segment_state` 跳过。**判断修复是否生效，
+  要看"新写出的存档"是否还有 `pri-invalid`，不是看读档时的报告。**
+
+- **验证**：编译 `RC=0`、0 警告；加载玩家存档 70 秒无 crash/assert。
+
+### 第 538 轮续二十一 · **KI-748：车库拖拽合链缺少「被动方优先」**（玩家："控制段应为第二段"）
+
+**玩家原话**：「修复似乎还没有生效，控制段应为第二段的服务端还是显示第一段」
+
+- **新日志（20:32）读数**：
+  | | `in` | `out` |
+  |---|---|---|
+  | 客户端 | `[87 pri=**3**][88 pri=1]` | `[87 pri=1][88 pri=2]` |
+  | 服务端 | `[87 pri=**1**][88 pri=1]` | `[87 pri=1][88 pri=2]` |
+  **`renumber non-head calls: 0`** ⇒ **KI-746 假设证伪**（该路径从未被走过）。
+  **两端 `out` 完全一致 —— 但玩家指出这本身就错**：控制段应为**第二段（88）**，两端都选了 87。
+  ⇒ **§38 教训的完美实例：两端一致 ≠ 正确。**
+
+- **根因**：`R3RRenumberPriorities()` 按"现有 pri / 物理顺序"排序，链序 `[87>88]`
+  ⇒ **87 永远拿到 1**。`pri` 的数值从来不是"谁该当控制段"的正确表达。
+  而 `Couple()` 有一条明确规则（`R3RMergePriorities()` 注释）：
+  **"passive list first, active list appended" —— 被挂接方成为控制段**。
+  **车库拖拽合链是同一语义，却从来没有这条规则** ⇒ 拖到前方时**被拖动的 src 成了控制段**，
+  被插入的 dst 排程被顶掉。
+
+- **KI-748 修法（已落地，仅 `src\train_cmd.cpp`）**：
+  1. `ArrangeTrains()` **之前**采集两侧段头快照
+     （之后两链已合并，`original_dst_head` 变中间段，`R3RGetSegmentHeads()` 会丢段）：
+     `passive = original_dst_head` 一侧、`active = original_src_head` 一侧；
+     条件 `move_chain && original_dst_head != nullptr` 天然排除"同一链内移动"与"拖到空处"。
+  2. 确认成功后、`R3RSyncChainAfterDepotEdit()` 之前，按 passive→active 重编 1..N。
+     **不用 `Merge` 的 `+=`**：它要求调用前 pri 已紧凑（车库拖拽不满足），否则造出并列、
+     Renumber 又按物理序排回原样。
+
+- **为什么只影响"拖到前方"**：
+  | 操作 | 物理序 | 改动前 | 改动后 |
+  |---|---|---|---|
+  | 拖到**后方** | dst, src | dst=1 | **dst=1（不变）** |
+  | 拖到**前方** | src, dst | **src=1 ❌** | **dst=1 ✅** |
+  ⇒ 与"后方不失同步、前方才失同步"完全对应：**后方碰巧是对的，前方一直错。**
+
+- **编译**：`[4/4] Linking`、`RC=0`、`error C|warning C` 0；加载玩家存档 65 秒无 crash/assert。
+  编译坑：`R3RGetSegmentHeads` 定义在后 ⇒ 需**文件作用域**前置声明
+  （`static` 函数不允许块作用域声明，会报 C2267）。
+
+### 第 538 轮续二十二 · **命令传输已证清白；R3R 状态已不是本次 desync 的病因**
+
+**玩家原话**：「还是报不同步。你确定拖动到链前面的操作会正确传输吗」
+
+- **回答：传输是正确的，有数据**（20:52 日志 `desync-*T125140Z`）：
+  | 检查项 | 客户端 | 服务端 |
+  |---|---|---|
+  | 命令参数 | `88, 100, 1` | `88, 100, 1` ✓ |
+  | 执行帧 | `0x0F47` | `0x0F47` ✓ |
+  | `chain order` | `[87>88]` | `[87>88]` ✓ |
+  | `depot-edit in/out` | `[87 pri=1][88 pri=2]` | 同 ✓ |
+  客户端多出的 `0x0F43` 条目标志位是 `----ms----`；
+  按 `src/command.cpp:141-143` 字母表解码：`m = CLEF_MY_CMD`、**`s = CLEF_ONLY_SENDING`**
+  —— 那是**同一条命令的"已发送"记录**，服务端执行后客户端在 `0x0F47` 补上 `m--n`（已执行+网络）。
+  （服务端自己的 `CmdPause` 也是 `ms` → `m--n` 成对，同一模式。）⇒ **不是多发命令。**
+
+- **KI-748 生效**：本次 `depot-edit in == out`（两端都是 `[87 pri=1][88 pri=2]`），
+  R3R 的 depot-edit 记账已**幂等且两端一致**。
+
+- **`loop_memo` 盲区假设已证伪**：代码内 dump 分别加载两端存档 ⇒ **两端都是 `loop_memo=0`**，
+  且**两份存档导出的 R3R 摘要逐行相同**。（仍保留该表的打印 —— 它是唯一"进校验和却不进摘要"
+  的表，补上只是几行只读代码，以后不会再看漏。）
+
+- **重要结论：剩余 desync 已不在 R3R 模型里**。证据：
+  | 证据 | 结果 |
+  |---|---|
+  | 两端 desync 报告的 R3R 摘要 | **逐行相同**（仅 `seam hold=` 取样差） |
+  | 两端存档的 R3R 摘要 | **逐行相同** |
+  | `loop_memo` | 两端 **0** |
+  | `depot-edit in/out`、`chain order`、`pri-invalid` | **完全相同** |
+  ⇒ **失配那一刻，两端所有可观测 R3R 状态都相同** ⇒ 分叉在**原生状态（或其校验和分量）**里。
+
+- **下一步（换工具，不再猜 R3R）**：新增一个**不依赖 `RANDOM_DEBUG`** 的校验和序列输出
+  —— 每个同步帧（`_frame_counter % 16 == 0`）打印 `_state_checksum.state` 与帧号，
+  两端各出一份 ⇒ **直接定位第一个分叉的帧号**，再按分量（车辆/站台/城镇/公司/订单）二分。
+  （`checksum_func.hpp` 的 `DEBUG_UPDATESTATECHECKSUM` 被 `#ifdef RANDOM_DEBUG` 包着，
+  而 `RANDOM_DEBUG` 会改变随机数行为，**不能直接启用**。）
+
+- **验证**：编译 `RC=0`、0 警告；探针清零。
