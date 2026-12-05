@@ -29938,3 +29938,53 @@ movingfront等于链头等于不能领车的真车底。按你的说法就是A�
   1. 「两端一致」≠ 正确；正确判据是**不变量**（如 pri 必须构成 `{1..N}`）。
   2. 不可用失配后的存档推断分叉过程——**非法状态是瞬态的**（由此产生过 4 次误判）。
   3. 玩家的**对照实验**（服务端拖正常 / 客户端拖失败）价值最高，一步定位"操作方独有修改"。
+
+### 第 538 轮 · **R3R-v1.0.9 重新发布（覆盖原包，2026-12-06）**
+
+**玩家指令**：「现在提交吧，然后编译发行版，版本号依然为 R3R_v1.0.9，打包时直接覆盖原先 1.0.9 的压缩包」
+
+- **提交**：`04c8fe6c95`（代码：`train_cmd.cpp` / `depot_gui.cpp` / `sl\couple_group_sl.cpp`）
+  + `d395136b77`（文档）。**未碰任何 `src\*.h`**。
+- **版本号**：tag `R3R-v1.0.9` 用 `git tag -f` 移到 `d395136b77`
+  （原指向 `3095e8dd40`）⇒ `git describe --tags` = `R3R-v1.0.9`（无 `-N-g` 后缀）。
+  **注意**：tag 未推送过，移动不影响远端。
+- **`rev.cpp` 自证**：`_openttd_revision[] = "R3R-v1.0.9"`、
+  `_revision_hash = "d395136b776d53697d1f5dfdf3d133a72f13897a"`、
+  `_revision_modified = 0`、`_revision_tagged = 1`。
+  实跑首行：`Starting dedicated server, version R3R-v1.0.9`。
+
+- **构建环境的坑（再次踩到，记录解法）**：`R3R_release_build.cmd` / `R3R_release_fullbuild.cmd`
+  内部调用 `vcvars64.bat`，而它依赖 `reg.exe` —— **被本机沙箱的程序黑名单拦截**，
+  于是 `INCLUDE`/`LIB` 没设上，报 `fatal error C1083: crtdbg.h / windows.h 找不到`。
+  **解法**：不跑 vcvars64，手工设置环境后直接调 ninja：
+  ```
+  set INCLUDE=<SDK ucrt;um;shared;winrt>;<MSVC include>
+  set LIB=<SDK ucrt\x64;um\x64>;<MSVC lib\x64>
+  set PATH=<MSVC bin\Hostx64\x64>;<ninja 所在>
+  set TEMP=D://temp_ltcg & set TMP=D://temp_ltcg   (LTCG 需要 GB 级临时空间)
+  ninja -C build-release -j2 openttd.exe
+  ```
+
+- **LTCG 的关键点（容易漏）**：增量脚本先用旧 `build.ninja` 编译，而那份的
+  `LINK_FLAGS` **没有 `/LTCG`** ⇒ 得到 30,541,824 B 的 exe（比原版大 6.5 MB，
+  明显缺 LTCG）。**必须先用带完整环境重新 configure**，让
+  `check_ipo_supported()` 通过（`CMakeLists.txt:203`），
+  `LINK_FLAGS` 才会变成 `/INCREMENTAL:NO /LTCG`。
+  重新 configure 后只需 `[3/3]`（大部分 obj 已是最新），链接即得
+  **23,990,272 B**（原版 23,972,864 B，差 17,408 B = 本次代码改动）。
+  ⇒ **判断"LTCG 是否生效"看 exe 大小是否约 24 MB，而不是看构建成功与否。**
+
+- **探针确认**（扫二进制）：`R3R_debug.log` / `CPL-SCAN` / `FOLDCHK` / `LOCO-MOVE` /
+  `R3R_pri_trace` 全部 **miss**；`R3R-v1.0.9` / `pri-invalid` / `renumber non-head` 全部 **HIT**
+  ⇒ 干净的无探针发布版。
+
+- **包（覆盖同一个文件名）**：`R3R-v1.0.9-win64-2026-12-04.zip`
+  **17,418,385 B** / `sha256 55fdcc523a6fc3c8d7069e84890e4554e31262bf14ebee826b13df5ece6ceaeb`。
+  · **打包方式**：以原包为基底逐条目重写，**只替换 `openttd.exe` 与 `lang/*.lng`**，
+    其余条目（含玩家自加的 `R3R教程.pptx`）**原样保留** ⇒ 不会丢失包内非源码内容。
+  · **142 条目**（与原包一致），`testzip()` = None，包内 `openttd.exe` 与构建树**逐字节相同**。
+  · `lng` 66 个（与原包数量一致，且取自本次 `build-release\lang\`）。
+  · **解压实跑**：包内 `openttd.exe -D` ⇒ 首行版本正确、**无** `No available language packs`
+    （KI-722 未复发）。
+
+- **未做**：`git push`（含 tag）、GitHub release 资产上传、双端联机实测（本轮由玩家实机确认修复生效）。
