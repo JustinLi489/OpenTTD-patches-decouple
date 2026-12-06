@@ -30386,3 +30386,35 @@ liblzma 存档线程崩溃保留"同族内存破坏"判断，未单独证明；�
   H-3 `Station::R3RDispatchPoolPrune()`（`station_cmd.cpp:2334`）当前**无调用者**，
   若将来接到窗口刷新里会直接改 `issued`，必须先改成命令或只读。
 - **状态**：分析完成，零逻辑改动（仅注释/文档）。
+
+### 第 544 轮 · **KI-768：R3R-v1.0.9γ 发布（2026-12-07）**
+
+**玩家指令（原话）**：「请执行发布版编译，版本号为R3R-v1.0.9(后缀接第三个希腊字母，即α和β后面的)，
+随后打包压缩包（依然覆盖原有包并更改压缩包名称上面的时间日期）」。
+
+- **版本**：`R3R-v1.0.9γ`（γ = U+03B3）。标签 `R3R-v1.0.9γ` 指在构建提交 `365de2a34f` 上，
+  `git describe --tags` = `R3R-v1.0.9γ`；`rev.cpp` 的
+  `_openttd_revision_hash` = `365de2a34f...`、`_revision_modified = 0`、`_revision_tagged = 1`。
+- **先修了构建缺陷（同 `365de2a34f`）**：首次编译得到 `R3R-v1.0.9纬` —— Windows 上 CMake
+  用系统 ANSI 代码页解码子进程 stdout，γ 的 UTF-8 字节 `CE B3` 被当 GBK 解成「纬」。
+  修法：`cmake\scripts\FindVersion.cmake` 改 `OUTPUT_FILE` + `file(READ)`（原始字节直通）；
+  `src\os\windows\ottdres.rc.in` 加 `#pragma code_page(65001)`。
+  **已知限制**：rc.exe 10.0.10011 不支持 UTF-8 资源，FileVersion/ProductVersion 显示
+  `R3R-v1.0.9Î³`；游戏内/控制台/日志的版本串正确。
+- **编译**：`R3R_release_build.cmd` 因 vcvars64 调 `reg.exe` 被沙箱拦截不可用；
+  改手工 INCLUDE/LIB + `ninja -C build-release -j2 openttd.exe`：
+  `[366/366] Linking`、`RC=0`、0 错 0 警、`build-release\openttd.exe`
+  **23,990,272 B**（与上一版同尺寸 ⇒ LTCG 生效）。
+- **自证**：二进制扫描 `R3R-v1.0.9` 后紧跟 `CE B3`、无「纬」；探针
+  `R3R_debug.log` / `CPL-SCAN` / `FOLDCHK` / `LOCO-MOVE` / `RESV-NOBOOK` / `DISP-POOL` 全 0；
+  解压实跑首行 `Starting dedicated server, version R3R-v1.0.9γ`，无 `No available language packs`。
+- **包**：以旧包为基底逐条目重写，只换 `openttd.exe` + `lang\*.lng`（66 个），
+  其余（含 `R3R教程.pptx`）原样保留；包内根目录 `OpenTTD-R3R-v1.0.9\` → `OpenTTD-R3R-v1.0.9γ\`。
+  新包 **`R3R-v1.0.9γ-win64-2026-12-07.zip`** 17,419,808 B /
+  `sha256 3c07ecd861eeccc1ec977daf9e7b4d4de30a4df6300536154e82c126a3fa8140`；
+  142 条目、`testzip()` = None、66 `lng`、包内 exe 与构建树逐字节相同。
+  **旧包 `R3R-v1.0.9-win64-2026-12-06.zip` 已按「覆盖原有包」删除**（回退用标签 `R3R-v1.0.9` 重编）。
+- **本版包含**：KI-764（车底链头出库）、KI-765（正向无驾驶室）、KI-766（seam 只限同向）、
+  KI-763（挂接冲进第三方预留）、并行 KI-759（`RemoveFromShared` 空指针写）。
+- **未做**：`git push`（含标签）、双端联机实测。
+- 详见 `R3R_release_v109gamma_20261207_memo.md`。
