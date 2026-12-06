@@ -30387,34 +30387,42 @@ liblzma 存档线程崩溃保留"同族内存破坏"判断，未单独证明；�
   若将来接到窗口刷新里会直接改 `issued`，必须先改成命令或只读。
 - **状态**：分析完成，零逻辑改动（仅注释/文档）。
 
-### 第 544 轮 · **KI-768：R3R-v1.0.9γ 发布（2026-12-07）**
+### 第 544 轮 · **KI-768：R3R-v1.0.9gama 发布（2026-12-07）**
 
-**玩家指令（原话）**：「请执行发布版编译，版本号为R3R-v1.0.9(后缀接第三个希腊字母，即α和β后面的)，
-随后打包压缩包（依然覆盖原有包并更改压缩包名称上面的时间日期）」。
+**玩家指令（原话）**：
+①「请执行发布版编译，版本号为R3R-v1.0.9(后缀接第三个希腊字母，即α和β后面的)，
+随后打包压缩包（依然覆盖原有包并更改压缩包名称上面的时间日期）」；
+②「啊这，你还改了构建内容啊。其实我想如果这样你直接写一个英文"gama"上去就完事了，能改吗」。
 
-- **版本**：`R3R-v1.0.9γ`（γ = U+03B3）。标签 `R3R-v1.0.9γ` 指在构建提交 `365de2a34f` 上，
-  `git describe --tags` = `R3R-v1.0.9γ`；`rev.cpp` 的
-  `_openttd_revision_hash` = `365de2a34f...`、`_revision_modified = 0`、`_revision_tagged = 1`。
-- **先修了构建缺陷（同 `365de2a34f`）**：首次编译得到 `R3R-v1.0.9纬` —— Windows 上 CMake
-  用系统 ANSI 代码页解码子进程 stdout，γ 的 UTF-8 字节 `CE B3` 被当 GBK 解成「纬」。
-  修法：`cmake\scripts\FindVersion.cmake` 改 `OUTPUT_FILE` + `file(READ)`（原始字节直通）；
-  `src\os\windows\ottdres.rc.in` 加 `#pragma code_page(65001)`。
-  **已知限制**：rc.exe 10.0.10011 不支持 UTF-8 资源，FileVersion/ProductVersion 显示
-  `R3R-v1.0.9Î³`；游戏内/控制台/日志的版本串正确。
+⇒ 最终取**纯 ASCII 的 `R3R-v1.0.9gama`**；构建系统改动**已全部撤回**。
+
+- **版本**：`R3R-v1.0.9gama`。标签 `R3R-v1.0.9gama` 指在提交 `ce9701c850`（文档提交，含撤回）上，
+  `git describe --tags` = `R3R-v1.0.9gama`；`rev.cpp` 的 `_openttd_revision_hash` 与之一致、
+  `_revision_modified = 0`、`_revision_tagged = 1`。旧标签 `R3R-v1.0.9γ` 已删除（从未推送）。
+- **构建系统撤回（`a36c3a5006`）**：第一版为了非 ASCII 标签改过
+  `cmake\scripts\FindVersion.cmake`（`OUTPUT_FILE`）与 `src\os\windows\ottdres.rc.in`
+  （`#pragma code_page`）。改用 ASCII 后两者都不需要，
+  已 `git checkout 8b9da74b3f --` 恢复原状，当前对这两个文件 `git diff` 为空。
+  **附带收益**：rc.exe 的 ANSI 解码问题随之消失 ——
+  `FileVersion` / `ProductVersion` 正确显示 `R3R-v1.0.9gama`
+  （第一版 γ 显示的是 `R3R-v1.0.9Î³`）。
 - **编译**：`R3R_release_build.cmd` 因 vcvars64 调 `reg.exe` 被沙箱拦截不可用；
   改手工 INCLUDE/LIB + `ninja -C build-release -j2 openttd.exe`：
   `[366/366] Linking`、`RC=0`、0 错 0 警、`build-release\openttd.exe`
-  **23,990,272 B**（与上一版同尺寸 ⇒ LTCG 生效）。
-- **自证**：二进制扫描 `R3R-v1.0.9` 后紧跟 `CE B3`、无「纬」；探针
+  **23,990,272 B**（与 v1.0.9 同尺寸 ⇒ LTCG 生效）。
+- **自证**：二进制版本区 `R3R-v1.0.9gama\0\0` 且**无非 ASCII 字节**；探针
   `R3R_debug.log` / `CPL-SCAN` / `FOLDCHK` / `LOCO-MOVE` / `RESV-NOBOOK` / `DISP-POOL` 全 0；
-  解压实跑首行 `Starting dedicated server, version R3R-v1.0.9γ`，无 `No available language packs`。
-- **包**：以旧包为基底逐条目重写，只换 `openttd.exe` + `lang\*.lng`（66 个），
-  其余（含 `R3R教程.pptx`）原样保留；包内根目录 `OpenTTD-R3R-v1.0.9\` → `OpenTTD-R3R-v1.0.9γ\`。
-  新包 **`R3R-v1.0.9γ-win64-2026-12-07.zip`** 17,419,808 B /
-  `sha256 3c07ecd861eeccc1ec977daf9e7b4d4de30a4df6300536154e82c126a3fa8140`；
+  解压实跑首行 `Starting dedicated server, version R3R-v1.0.9gama`，无 `No available language packs`。
+- **包**：以 v1.0.9 完整包为基底逐条目重写，只换 `openttd.exe` + `lang\*.lng`（66 个），
+  其余（含 `R3R教程.pptx`）原样保留；包内根目录 → `OpenTTD-R3R-v1.0.9gama\`。
+  新包 **`R3R-v1.0.9gama-win64-2026-12-07.zip`** 17,420,393 B /
+  `sha256 4b24881291e25ef9e26c216496a53ad803f111e564ec25f70c3f47818de157f2`；
   142 条目、`testzip()` = None、66 `lng`、包内 exe 与构建树逐字节相同。
-  **旧包 `R3R-v1.0.9-win64-2026-12-06.zip` 已按「覆盖原有包」删除**（回退用标签 `R3R-v1.0.9` 重编）。
+  **旧包 `R3R-v1.0.9-win64-2026-12-06.zip` 与第一版 `R3R-v1.0.9γ-...zip` 均已删除**，
+  工作区只留本包（回退用标签 `R3R-v1.0.9` 重编）。
 - **本版包含**：KI-764（车底链头出库）、KI-765（正向无驾驶室）、KI-766（seam 只限同向）、
   KI-763（挂接冲进第三方预留）、并行 KI-759（`RemoveFromShared` 空指针写）。
 - **未做**：`git push`（含标签）、双端联机实测。
-- 详见 `R3R_release_v109gamma_20261207_memo.md`。
+- **命名备注**：玩家原话拼作 `gama`（单 m），标准英文为 `gamma`。本版严格按玩家原话使用
+  `gama`；如需改为 `gamma` 只需重打标签并重编，不影响游戏逻辑。
+- 详见 `R3R_release_v109gama_20261207_memo.md`。
