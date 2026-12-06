@@ -68,27 +68,12 @@ if(GIT_FOUND AND EXISTS "${CMAKE_SOURCE_DIR}/.git")
     string(REGEX REPLACE ".*/" "" BRANCH "${BRANCH}")
 
     # Get the tag
-    #
-    # R3R: read git's answer through a file instead of OUTPUT_VARIABLE.
-    #
-    # On Windows, CMake decodes the stdout of a child process using the system
-    # ANSI code page (here CP936), so a tag containing non-ASCII characters came
-    # back re-encoded: the UTF-8 bytes of "γ" (CE B3) were decoded as GBK "纬"
-    # and written to rev.cpp as its UTF-8 form, i.e. the binary reported
-    # "R3R-v1.0.9纬" instead of "R3R-v1.0.9γ". OUTPUT_FILE writes the raw bytes
-    # and file(READ) keeps them, so the tag survives verbatim.
-    set(R3R_TAG_FILE "${FIND_VERSION_BINARY_DIR}/_r3r_git_describe.txt")
     execute_process(COMMAND ${GIT_EXECUTABLE} -C "${CMAKE_SOURCE_DIR}" describe --tags --abbrev=9 --dirty=-m
-                    OUTPUT_FILE "${R3R_TAG_FILE}"
+                    OUTPUT_VARIABLE TAG
+                    OUTPUT_STRIP_TRAILING_WHITESPACE
                     WORKING_DIRECTORY ${CMAKE_SOURCE_DIR}
                     ERROR_QUIET
     )
-    set(TAG "")
-    if(EXISTS "${R3R_TAG_FILE}")
-        file(READ "${R3R_TAG_FILE}" TAG)
-        string(STRIP "${TAG}" TAG)
-    endif()
-    file(REMOVE "${R3R_TAG_FILE}")
     string(REGEX REPLACE "\^0$" "" TAG "${TAG}")
 
     if(REV_MODIFIED EQUAL 0)
