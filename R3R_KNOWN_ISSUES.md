@@ -30396,7 +30396,7 @@ liblzma 存档线程崩溃保留"同族内存破坏"判断，未单独证明；�
 
 ⇒ 最终取**纯 ASCII 的 `R3R-v1.0.9gama`**；构建系统改动**已全部撤回**。
 
-- **版本**：`R3R-v1.0.9gama`。标签 `R3R-v1.0.9gama` 指在提交 `ce9701c850`（文档提交，含撤回）上，
+- **版本**：`R3R-v1.0.9gama`。标签 `R3R-v1.0.9gama` 指在提交 `802a896056`（文档提交，含撤回）上，
   `git describe --tags` = `R3R-v1.0.9gama`；`rev.cpp` 的 `_openttd_revision_hash` 与之一致、
   `_revision_modified = 0`、`_revision_tagged = 1`。旧标签 `R3R-v1.0.9γ` 已删除（从未推送）。
 - **构建系统撤回（`a36c3a5006`）**：第一版为了非 ASCII 标签改过
@@ -30415,8 +30415,8 @@ liblzma 存档线程崩溃保留"同族内存破坏"判断，未单独证明；�
   解压实跑首行 `Starting dedicated server, version R3R-v1.0.9gama`，无 `No available language packs`。
 - **包**：以 v1.0.9 完整包为基底逐条目重写，只换 `openttd.exe` + `lang\*.lng`（66 个），
   其余（含 `R3R教程.pptx`）原样保留；包内根目录 → `OpenTTD-R3R-v1.0.9gama\`。
-  新包 **`R3R-v1.0.9gama-win64-2026-12-07.zip`** 17,420,393 B /
-  `sha256 4b24881291e25ef9e26c216496a53ad803f111e564ec25f70c3f47818de157f2`；
+  新包 **`R3R-v1.0.9gama-win64-2026-12-07.zip`** 17,420,390 B /
+  `sha256 d0314efa66061f590aa9ac942257455b1eba8551dcee5078cff539cc90fe46d9`；
   142 条目、`testzip()` = None、66 `lng`、包内 exe 与构建树逐字节相同。
   **旧包 `R3R-v1.0.9-win64-2026-12-06.zip` 与第一版 `R3R-v1.0.9γ-...zip` 均已删除**，
   工作区只留本包（回退用标签 `R3R-v1.0.9` 重编）。

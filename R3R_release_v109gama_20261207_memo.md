@@ -10,11 +10,11 @@
 ## 一、版本与标签
 
 - 版本串 = **`R3R-v1.0.9gama`**（全 ASCII）。
-- 基线提交 **`ce9701c850`**（文档提交，含撤回与发布记录），标签 `R3R-v1.0.9gama` 指在该提交上，
+- 基线提交 **`802a896056`**（文档提交，含撤回与发布记录），标签 `R3R-v1.0.9gama` 指在该提交上，
   `git describe --tags` = `R3R-v1.0.9gama`（无 `-N-g` 后缀）。
 - `build-release\generated\rev.cpp` 自证：
   - `_openttd_revision[] = "R3R-v1.0.9gama"`；
-  - `_openttd_revision_hash[] = "ce9701c85002057beb45c21e9bf2ac20f513d95d"`（与标签逐字一致）；
+  - `_openttd_revision_hash[] = "802a8960563eed3a1ffffa1f9b3bf91b2f743287"`（与标签逐字一致）；
   - `_openttd_revision_modified = 0`、`_openttd_revision_tagged = 1`。
 - 旧的 `R3R-v1.0.9γ` 标签**已删除**（从未推送）。
 
@@ -67,7 +67,7 @@ ninja -C build-release -j2 openttd.exe
   其余条目（含玩家自加的 `R3R教程.pptx`）原样保留。
 - 包内根目录随版本改名：`OpenTTD-R3R-v1.0.9\` → `OpenTTD-R3R-v1.0.9gama\`。
 - 新包：**`R3R-v1.0.9gama-win64-2026-12-07.zip`**
-  **17,420,393 B** / `sha256 4b24881291e25ef9e26c216496a53ad803f111e564ec25f70c3f47818de157f2`。
+  **17,420,390 B** / `sha256 d0314efa66061f590aa9ac942257455b1eba8551dcee5078cff539cc90fe46d9`。
   - **142 条目**、`testzip()` = None、66 个 `lng`、
     包内 `openttd.exe` 与构建树**逐字节相同**。
 - 按玩家「覆盖原有包」的口径：旧包 `R3R-v1.0.9-win64-2026-12-06.zip` 与
