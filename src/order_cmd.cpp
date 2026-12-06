@@ -4834,10 +4834,28 @@ void DeleteVehicleOrders(Vehicle *v, bool keep_orderlist, bool reset_order_indic
 	}
 	v->r3r_orders_borrowed = false;
 
-	if (v->IsOrderListShared()) {
+	if (v->IsOrderListShared() && r3r_borrow_is_shared) {
 		/* Remove ourself from the shared order list. */
 		UpdateDeparturesWindowVehicleFilter(v->orders, false);
 		v->RemoveFromShared();
+		v->orders = nullptr;
+	} else if (v->IsOrderListShared()) {
+		/* R3R (第 540 轮, KI-759): `orders` 指着一张**共享**表，但这辆车不在环上
+		 * （`previous_shared == nullptr` 且 `first_shared != v`）。
+		 *
+		 * 现场（`crash-20261206T163755Z.log`，发行版 v1.0.9，与朋友联机）：
+		 *   `Vehicle::RemoveFromShared (:4812)` ← `DeleteVehicleOrders (:4841)`
+		 *   ← `PreDestructor (:1275)` ← `DeleteLastWagon (:21802)`，
+		 *   `C0000005` **write**，故障地址 `0x68`（空基址 + `next_shared` 偏移）。
+		 *
+		 * `:4812` 写的是 `this->previous_shared->next_shared`，进入条件是 `!were_first`；
+		 * 而 `were_first` 来自 `FirstShared()`（即 `orders->first_shared`）。只要这辆车的
+		 * `orders` 指着**别人的**表，两边就会同时成立：`FirstShared()` 返回人家，
+		 * `previous_shared` 仍是空 ⇒ 空指针写。
+		 *
+		 * 这类状态只有 R3R 的借用/直接赋值能造出来（原生 `AddToShared()` 三个指针
+		 * 一起接）。此时正确的动作是**只摘指针**：表归真正的主人，既不能
+		 * `RemoveFromShared()`（会崩），也不能 `FreeChain()`（会毁掉别人的排程）。 */
 		v->orders = nullptr;
 	} else {
 		CloseWindowById(GetWindowClassForVehicleType(v->type), VehicleListIdentifier(VehicleListType::VehicleSharedOrders, v->type, v->owner, v->index).ToWindowNumber());

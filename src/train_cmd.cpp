@@ -334,6 +334,33 @@ static bool R3RLeadingEndHasDrivingCab(const Train *last)
 }
 
 /**
+ * R3R (第 540 轮, KI-765): does the *forward* leading end really carry a driver?
+ *
+ * Upstream never had to ask this: a chain driving forwards always had a real
+ * locomotive at the front, so the no-cab restriction was only ever evaluated for
+ * the backwards case (Last()). R3R's segment / fake-engine layer breaks that
+ * assumption -- `[fake-engine wagon][...][real locomotive]` is a legal formation
+ * and it drives forwards with the fake engine in front, i.e. with nobody looking
+ * out of that end. The 32 km/h limit means exactly "this end has no cab", so it
+ * has to apply there as well (player decision U-540-1, 2026-12-06).
+ *
+ * Only R3R's own fake engine (engine bit + Wagon prototype + no HasCab) counts:
+ *  - a real locomotive, a dual-head rear half, or a NewGRF wagon with HasCab has
+ *    a cab and must keep the exemption;
+ *  - a plain free-wagon chain head (no engine bit) is left exactly as upstream
+ *    and is not flagged here: native never flagged it and a free wagon chain is
+ *    not ticked at all.
+ * @param head Chain head (FrontEngine / FrontWagon / FreeWagon).
+ * @return True when the forward end has no cab.
+ */
+static bool R3RForwardLeadingEndLacksDrivingCab(const Train *head)
+{
+	if (head == nullptr || !head->IsEngine()) return false;
+	if (RailVehInfo(head->engine_type)->railveh_type != RailVehicleType::Wagon) return false;
+	return !head->GetEngine()->info.extra_flags.Test(ExtraEngineFlag::HasCab);
+}
+
+/**
  * R3R (C-2, depot reversal): which vehicle represents the consist?
  *
  * A real articulated vehicle is a single NewGRF object: its parent section is the
@@ -636,7 +663,25 @@ void Train::ConsistChanged(ConsistChangeFlags allowed_changes)
 	this->tcache.cached_curve_speed_mod = min_curve_speed_mod;
 	this->tcache.cached_max_curve_speed = this->GetCurveSpeedLimit();
 
-	if (driving_backwards && !R3RLeadingEndHasDrivingCab(this->Last())) {
+	/* R3R (第 540 轮, KI-765): 行进端无驾驶室 —— 正向也要判。
+	 *
+	 * 玩家 2026-12-06 报告：「链头是无动力车底的假引擎，链尾却是一台机车。列车
+	 * 没有进入 DB 状态，但行进前方无法 lead train！」原生只需判倒车，因为正向
+	 * 链头必定是真机车；R3R 的假引擎层让 `[假引擎车底][…][机车]` 可以正向行驶，
+	 * 而 32 km/h 限速的本意（"行进这一端没人看路"）对它同样成立。
+	 * 玩家拍板 U-540-1：正向无驾驶室也置位。
+	 *
+	 * 副作用（有意接受，已登记在 KI-765 / 备忘）：该标志同时被
+	 *  - `GetCurrentMaxSpeedInfoInternal()` 的 32 km/h 限速（本函数下方）；
+	 *  - `order_cmd.cpp:5240` 的 `OrderConditionVariable::DrivingBackwards`；
+	 *  - `tracerestrict.cpp:826` 的 `TRTSVF_DRIVING_BACKWARDS_NO_CAB` 状态位
+	 * 读取 ⇒ 这三处对"正向 + 假引擎车底领跑"的编组也会读到"无驾驶室"，
+	 * 这正是这三处原本想要的语义（不是倒车专属，而是行进端无 cab）。
+	 */
+	const bool r3r_leading_lacks_cab = driving_backwards
+			? !R3RLeadingEndHasDrivingCab(this->Last())
+			: R3RForwardLeadingEndLacksDrivingCab(this);
+	if (r3r_leading_lacks_cab) {
 		this->tcache.cached_tflags |= TCF_NO_DRIVING_CAB;
 	}
 
@@ -1623,7 +1668,7 @@ Train::MaxSpeedInfo Train::GetCurrentMaxSpeedInfoInternal(bool update_state) con
 
 	if (this->current_order.IsType(OT_LOADING_ADVANCE)) max_speed = std::min<int>(max_speed, _settings_game.vehicle.through_load_speed_limit);
 
-	/* If the train is going backwards, without a leading cab, restrict its speed. */
+	/* If the leading end (either direction) has no driving cab, restrict the speed. */
 	if (this->tcache.cached_tflags & TCF_NO_DRIVING_CAB) {
 		/* R3R DEBUG: log the no-cab limit once per driving-backwards state, so a
 		 * stale flag (db already 0 but NO_CAB lingering) is distinguishable from
@@ -1637,8 +1682,10 @@ Train::MaxSpeedInfo Train::GetCurrentMaxSpeedInfoInternal(bool update_state) con
 				logged = true;
 			}
 		}
-		constexpr int BACKWARDS_NO_CAB_SPEED_LIMIT = 32;
-		max_speed = std::min<int>(max_speed, BACKWARDS_NO_CAB_SPEED_LIMIT);
+		/* R3R (KI-765): the name lost the "backwards" qualifier -- the flag now also
+		 * covers a forward chain led by a fake-engine wagon (see ConsistChanged). */
+		constexpr int NO_DRIVING_CAB_SPEED_LIMIT = 32;
+		max_speed = std::min<int>(max_speed, NO_DRIVING_CAB_SPEED_LIMIT);
 	}
 
 	int advisory_max_speed = max_speed;
@@ -3002,6 +3049,51 @@ static bool R3RPlatformClearForConsist(const Train *consist)
 	return true;
 }
 
+/**
+ * R3R（第 540 轮, U-540-7）: 这条后车是朝前车那一侧开的吗（「同向脱离」）？
+ *
+ * 玩家 2026-12-06 原话：「我需要让 seam 只限制于同向脱离，往相反方向脱离的可以不
+ * seam 卡住」。
+ *
+ * 解挂互锁（KI-335）要解决的是"两半同时起步、后车撞进前车"的观感问题，它的前提
+ * 是后车**沿原链方向继续向前**追上前车。但 R3R 允许后车解挂后立刻反向脱离（订单
+ * 要求折返，或玩家手动掉头，表现为 `VehicleFlag::DrivingBackwards`）：那时它的
+ * 行进前端是链尾、朝远离前车的一侧，根本不会碰到前车，却仍被"等本到发线清空"
+ * 钉在站台上。若 kept 恰好是没有牵引力的车底链（KI-764 / KI-766），
+ * `R3RPlatformClearForConsist()` 永远不成立 ⇒ 死锁。
+ *
+ * 判据：让后车沿自己的行进方向再走一格，看它与解挂面那节车（`seam_car`，紧贴在
+ * 前车车尾）的距离是变近还是变远/不变：
+ *  - 变近 ⇒ 同向脱离 ⇒ true（继续设卡）；
+ *  - 变远或平行 ⇒ 反向脱离 ⇒ false（放行）。
+ *
+ * 用几何而不是比较两车的 `DrivingBackwards` 位：前车也可能在倒车让路，"两位相同"
+ * 并不等于"不会相撞"，而"朝不朝那节车走"才是真正要问的问题。
+ *
+ * 保守项：库内/隧道（`VehicleExitDir` 返回无效）、两车同格、或行进前端取不到时
+ * 一律按同向处理（继续设卡）——宁可多等一会儿，也不放一列朝前车开的车出去。
+ *
+ * 只读：不改任何车辆/地图状态，可每 tick 调用。
+ * @param consist  后车（刚解出来的那一半）的链头。
+ * @param seam_car 前车的尾车，也就是解挂面上的那一节。
+ * @return True 表示"同向脱离"，需要继续设卡。
+ */
+static bool R3RSeamFollowerHeadsForLeader(const Train *consist, const Train *seam_car)
+{
+	if (consist == nullptr || seam_car == nullptr) return true;
+	const Train *const moving_front = consist->GetMovingFront();
+	if (moving_front == nullptr) return true;
+	const DiagDirection exit = VehicleExitDir(moving_front->GetMovingDirection(), moving_front->track);
+	if (exit == DiagDirection::Invalid) return true;
+
+	const TileIndexDiffC step = TileIndexDiffCByDiagDir(exit);
+	const int dx = (int)TileX(seam_car->tile) - (int)TileX(moving_front->tile);
+	const int dy = (int)TileY(seam_car->tile) - (int)TileY(moving_front->tile);
+	/* 同格：无从判断方向，保守按同向。 */
+	if (dx == 0 && dy == 0) return true;
+	return (dx * step.x + dy * step.y) > 0;
+}
+
 /** R3R (KI-335, 第 270 轮改口径): 这个常量**不再是放行判据**。
  *
  *  第 269 轮及以前它是"等太久就强制放行"的兜底；2026-10-21 玩家拍板 C-3
@@ -3297,6 +3389,19 @@ static bool R3RDecoupleInterlockWait(Train *consist)
 		return false;
 	}
 	const bool leader_left = !IsRailStationTile(seam_car->tile);
+
+	/* R3R（第 540 轮, U-540-7；玩家 2026-12-06 拍板「只限制同向脱离」）:
+	 * 后车若把行进端朝向远离解挂面的一侧（反向脱离），它不会开到前车身上，
+	 * 本互锁对它就只是无谓的等待 —— 而 kept 若是没有牵引力的车底链，这个等待
+	 * 永远不结束（KI-766）。此时直接放行。
+	 *
+	 * 刻意**不 erase** 条目：方向是可以再翻回来的（订单折返、玩家手动掉头），
+	 * 翻回同向时这条保护必须自动恢复；条目本身由"后车离开站台 / 前车尾车消失 /
+	 * 车辆槽位复用"这些既有分支回收，不会泄漏。
+	 *
+	 * 位置在两道门之前：方向判据是纯几何、零副作用，比站台扫描更便宜，也更早
+	 * 表达"这条车根本不会撞上去"这一事实。 */
+	if (!R3RSeamFollowerHeadsForLeader(consist, seam_car)) return false;
 
 	/* 判据（玩家 2026-10-21 拍板 C-1 + C-2 + C-3）：本到发线上除了本链，没有别的列车。
 	 *
@@ -16760,8 +16865,49 @@ const Track r3r_same_tile = FindFirstTrack(tracks);
 				 * 注意：本块整体位于 `if (path_found == INVALID_TRACK)` 内，进来就已经
 				 * 是 found=0，所以不能拿"寻路是否成功"当判据 —— 那也恒假。 */
 				const Train *const r3r_own_front = consist->GetMovingFront();
-				const PBSTileInfo own_resv = FollowTrainReservation(consist, nullptr, FollowTrainReservationFlag::IgnoreLookahead);
-				const bool has_own_resv = r3r_own_front != nullptr && own_resv.tile != r3r_own_front->tile;
+				Vehicle *r3r_own_other = nullptr;
+				const PBSTileInfo own_resv = FollowTrainReservation(consist, &r3r_own_other, FollowTrainReservationFlag::IgnoreLookahead);
+				bool has_own_resv = r3r_own_front != nullptr && own_resv.tile != r3r_own_front->tile;
+				/* R3R（第 542 轮, KI-763）：`has_own_resv` 必须校验**归属**。
+				 *
+				 * 现场（玩家 2026-12-07 报告）：「执行挂接寻路的列车可能会存在冲进别人
+				 * （不是配对伙伴）的预留里面，导致列车撞毁」。
+				 *
+				 * 病根：`FollowTrainReservation()` → `FollowReservation()`
+				 * （pbs.cpp:909-918）只检查 `HasReservedTracks()`，**从不校验预留的主人**
+				 * —— 原生能这样写，是因为 PBS 互斥保证"一条预留链只属于一列车"。
+				 * 挂接打破了这个前提：机车在第三方预留前订不上（`R3RReservePathSequence()`
+				 * 的 booked 部分成功 / 为 0），**断点之后紧接着就是别人的长预留**。
+				 * 跟随会穿过断点一路走到第三方预留的末端 ⇒ `tile != 车头格` ⇒ 判成
+				 * "手上有自己的预留" ⇒ 返回 keep_track（本格第一条可走轨）继续前进。
+				 *
+				 * 于是 `TrainController` 进入新格时 `TryReserveRailTrack()`（:21367）
+				 * 返回 false 却被忽略，`assert(chosen_track & (bits |
+				 * GetReservedTrackbits(new_tile)))`（:21285）又只要求"该格有**任何**预留"
+				 * ⇒ 车真的开进第三方的格 ⇒ 撞毁。
+				 *
+				 * 判据（两条，任一不成立即视为"没有自己的预留"）：
+				 *   ① 跟随链末端格上若有车，必须是本链（FollowTrainReservation 的
+				 *      out 参数，站台段它还会沿平台逐格扫车）；
+				 *   ② 末端是普通轨且被预留时，沿这一位两向找到的**最近**车体必须是本链
+				 *      （GetR3RReservationOwnerNearby，KI-210 的邻近口径）；
+				 *      站台整格位用 GetTrainForWholeTileReservation() 复核。
+				 * 判成"没有"的后果是落到下面的 KI-316（撤预留 + 停车等待），与玩家
+				 * 「预留失败时原地保号、等待重试」的口径一致 —— 保守方向正确。 */
+				if (has_own_resv) {
+					if (r3r_own_other != nullptr && Train::From(r3r_own_other)->First() != consist->First()) {
+						has_own_resv = false;
+					} else if (own_resv.trackdir != INVALID_TRACKDIR) {
+						const Track own_track = TrackdirToTrack(own_resv.trackdir);
+						if (IsPlainRailTile(own_resv.tile) && HasReservedTracks(own_resv.tile, TrackToTrackBits(own_track))) {
+							const Train *const r3r_owner = GetR3RReservationOwnerNearby(own_resv.tile, own_track);
+							if (r3r_owner == nullptr || r3r_owner->First() != consist->First()) has_own_resv = false;
+						} else if (IsRailStationTile(own_resv.tile) && HasStationReservation(own_resv.tile)) {
+							const Train *const r3r_owner = GetTrainForWholeTileReservation(own_resv.tile);
+							if (r3r_owner == nullptr || r3r_owner->First() != consist->First()) has_own_resv = false;
+						}
+					}
+				}
 				if (has_own_resv) return { keep_track, result_flags };
 
 				/* 不依赖调用方传进来的 mark_stuck：这里明确是「车在动、却无路可走」，
@@ -17029,6 +17175,26 @@ const Track r3r_same_tile = FindFirstTrack(tracks);
 			}
 		}
 	};
+
+	/* R3R（第 539 轮, KI-757）：**`res_dest` 无效时绝不能进安全位延伸循环。**
+	 *
+	 * 现场（`crash-20261206T043321Z.log` / `crash-20261206T104240Z.log`，v1.0.9）：
+	 * `IsSafeWaitingPosition` 在 `pbs.cpp:2571` 读 `_m[0xFFFFFFFF]`，异常 `C0000005`。
+	 * 寄存器证据：`RBX = 0xFFFFFFFF`、故障地址 = `RSI - 8`，指令 `movzx edi,[rsi+rbx*8]`
+	 * ⇒ 传进去的就是 `INVALID_TILE`。
+	 *
+	 * 来源：`:16996` 的兜底守卫为
+	 *   `res_dest.tile == INVALID_TILE && (!OT_GOTO_COUPLE || r3r_couple_depot)`
+	 * 非车库挂接订单在无效格时既不进兜底、**也不返回**，于是直落 `:17045`。
+	 * 而 `:16420` 处 KI-457 对"停住的挂接机车"有意放行无效 `res_dest`（好让它落到
+	 * 挂接寻路），挂接寻路一旦失败，`r3r_couple_path_found` 为假、`res_dest` 仍是无效格
+	 * ⇒ 必崩。嵌套入口是 `:17179 → :16060` 递归回来的 `ChooseTrainTrack()`，
+	 * 以及 `R3REnsureCouplePair → R3RTryPathReserveCore`（两份崩溃各占一条）。
+	 *
+	 * 这里返回当前 `best_track`：对非车库挂接即 R-535-A 注释所说的
+	 * "落到函数末尾返回挂接分支给出的 best_track"，语义不变；对普通订单，
+	 * `:16996` 的兜底已经尝试过且失败，同样不应在无效格上继续算。 */
+	if (res_dest.tile == INVALID_TILE) return { best_track, result_flags };
 
 	check_destination_seen(res_dest.tile);
 
@@ -17435,7 +17601,17 @@ static bool R3RIsParkedWaiting(Train *consist, const char **reason)
 		return true;
 	}
 
-	if (R3RIsCarOnlyFormation(consist)) {
+	/* R3R (第 540 轮, KI-764): a car-only *head* is not the same thing as a chain
+	 * without traction. `[fake-engine wagon][...][real locomotive]` is a legal
+	 * formation the depot editor can build; its head is a Wagon prototype but the
+	 * chain is driven by the locomotive behind it. KI-630 fixed exactly this in
+	 * the TrainLocoHandler "park it" gate (:22945) but the reservation gate was
+	 * left behind: at rest (cur_speed == 0, i.e. always in a depot) such a chain
+	 * was refused a route with reason=parked-caronly, so CheckTrainStayInDepot()
+	 * could never book one and the train stood there "waiting for free track"
+	 * forever. Use the same test here: only a chain with no real traction at all
+	 * is a parked car-only formation. */
+	if (R3RIsCarOnlyFormation(consist) && !R3RChainHasRealTraction(consist)) {
 		*reason = "parked-caronly";
 		return true;
 	}
@@ -18667,8 +18843,78 @@ void R3RSessionStateReset()
  * 调用点：`sl/afterload.cpp` 的 `AfterLoadVehiclesPhase2(true)` 之后
  * （车辆与订单都已就绪；用 extern 声明避免改 `src\*.h`）。
  */
+/**
+ * R3R (第 540 轮, KI-761): 「键是链头」的三张会话表 —— 统一判据、统一时机。
+ *
+ * 这三张表的键一律是**链头**（写入端用 `consist->index`）：
+ *  - `_r3r_waiter_purged`：这列已做过"首次停驻清理"；
+ *  - `_r3r_just_reversed`：掉头后还要让开一 tick；
+ *  - `_r3r_couple_autoreserve`：允许自动预留一次。
+ *
+ * 车一旦被并入别的链、不再是 `v->First()`，服务端的 `TrainLocoHandler()` 就再也
+ * 拿不到它（那个函数只对链头跑），行**永久残留**；客户端读档时
+ * `R3RPruneStaleCoupleSessionRows()` 却会把它们清掉。两张表都进校验和
+ * （`:19494-19497`），于是**新加入的客户端在第一个 FRAME_DONE 就失配**。
+ *
+ * 本地回环现场（2026-12-06 17:05~17:08）6 次 desync 逐次复现：
+ *   S: `waiter_purged=6` → `veh=33 60 87 119 226 299`；C: `waiter_purged=0`，
+ *   其余摘要（含 `wbar=4`、`seg id=1..7`、所有车辆行）两端逐字相同。
+ *
+ * 因此清理必须发生在**两端同时执行的同一位置**：每 tick 的校验和入口
+ * （`R3RUpdateStateChecksum()`）与存档入口（`Save_R3DS()`）。
+ */
+static void R3RPruneNonHeadSessionRows()
+{
+	auto not_head = [](VehicleID id) -> bool {
+		const Vehicle *const v = Vehicle::GetIfValid(id);
+		if (v == nullptr) return true;
+		return v->First() != v;
+	};
+	for (auto it = _r3r_waiter_purged.begin(); it != _r3r_waiter_purged.end(); ) {
+		if (not_head(*it)) {
+			it = _r3r_waiter_purged.erase(it);
+		} else {
+			++it;
+		}
+	}
+	for (auto it = _r3r_just_reversed.begin(); it != _r3r_just_reversed.end(); ) {
+		if (not_head(*it)) {
+			it = _r3r_just_reversed.erase(it);
+		} else {
+			++it;
+		}
+	}
+	for (auto it = _r3r_couple_autoreserve.begin(); it != _r3r_couple_autoreserve.end(); ) {
+		if (not_head(*it)) {
+			it = _r3r_couple_autoreserve.erase(it);
+		} else {
+			++it;
+		}
+	}
+}
+
 void R3RPruneStaleCoupleSessionRows()
 {
+	/* R3R (第 540 轮, KI-761): **"键是链头"的三张表改走统一判据、统一时机**。
+	 *
+	 * 现场（本地回环，2026-12-06 17:05~17:08，6 次 desync 逐次复现）：
+	 *   S: `waiter_purged=6` → `veh=33 60 87 119 226 299`
+	 *   C: `waiter_purged=0`
+	 * 其余每一行摘要、包括 `wbar=4` 和 `seg id=1..7`，两端**逐字相同**。
+	 *
+	 * 成因（由排除法确定）：这三张表的键是**链头**，写入端用 `consist->index`；
+	 * 车一旦被并入别的链、不再是 `v->First()`，服务端的 `TrainLocoHandler()`
+	 * 就再也拿不到它（那个函数只对链头跑）⇒ 行**永久残留**；而客户端读档时
+	 * 这段代码会把"不是链头"的行全部清掉 ⇒ 两端立刻不同。
+	 * 而 `_r3r_waiter_purged` / `_r3r_just_reversed` / `_r3r_couple_autoreserve`
+	 * **都进校验和**（`:19494-19497`）⇒ 新加入的客户端在第一个 FRAME_DONE 就失配，
+	 * 被踢，重连再失配（现场正是"3 分半钟 6 次"）。
+	 *
+	 * 修法：把这三张表的清理抽成 `R3RPruneNonHeadSessionRows()`，在
+	 * **每 tick 的校验和入口**与**存档入口**都调用 —— 两端跑的是同一条判据、
+	 * 同一 tick，残留行两边同时消失，历史差异不再能污染校验和。 */
+	R3RPruneNonHeadSessionRows();
+
 	/* 车已经不在挂接流程里 ⇒ 服务端那边这条记录一定已被 erase 过。 */
 	auto stale = [](VehicleID id) -> bool {
 		const Vehicle *const v = Vehicle::GetIfValid(id);
@@ -18723,34 +18969,10 @@ void R3RPruneStaleCoupleSessionRows()
 	 *    的计数，`force_replan` 由 `R3RConsumeForceReplan()` 一次性消费，
 	 *    `commit_fail`/`wait_heals` 有上限语义；清掉要么无影响、要么让它重试次数
 	 *    重置（可能多绕几圈）。既然无害就没必要动 —— 少改一处就少一处风险。
+	 *
+	 * 第 540 轮（KI-761）：判据 `v->First() != v` 与三段循环已由
+	 * `R3RPruneNonHeadSessionRows()` 统一承担，见本函数开头的调用。
 	 */
-	auto not_head = [](VehicleID id) -> bool {
-		const Vehicle *const v = Vehicle::GetIfValid(id);
-		if (v == nullptr) return true;
-		/* 这三张表的键写入端就是链头（`consist->index`），所以只剩链头才算有效。 */
-		return v->First() != v;
-	};
-	for (auto it = _r3r_waiter_purged.begin(); it != _r3r_waiter_purged.end(); ) {
-		if (not_head(*it)) {
-			it = _r3r_waiter_purged.erase(it);
-		} else {
-			++it;
-		}
-	}
-	for (auto it = _r3r_just_reversed.begin(); it != _r3r_just_reversed.end(); ) {
-		if (not_head(*it)) {
-			it = _r3r_just_reversed.erase(it);
-		} else {
-			++it;
-		}
-	}
-	for (auto it = _r3r_couple_autoreserve.begin(); it != _r3r_couple_autoreserve.end(); ) {
-		if (not_head(*it)) {
-			it = _r3r_couple_autoreserve.erase(it);
-		} else {
-			++it;
-		}
-	}
 }
 
 /** R3R (第 526 轮, KI-694): 往稀疏块里追加一行。 */
@@ -18778,6 +19000,10 @@ void Save_R3DS()
 	uint i = 0;
 	/* R3R (第 537 轮续, L-11): 本轮体检从头计数，见文件上方的覆盖率自检说明。 */
 	_r3r_saved_kinds = 0;
+
+	/* R3R (第 540 轮, KI-761): 存档前先把"已经不是链头"的会话行清掉，让**写进档的
+	 * 状态本身就是规范形**，读档端（单机读档、客户端中途加入）不必再猜历史。 */
+	R3RPruneNonHeadSessionRows();
 
 	/* kind 0. 解挂缝：键是后车（见 R3RRecordDecoupleSeam），a 是前车链头。 */
 	for (const auto &kv : _r3r_decomp_seams) {
@@ -19226,6 +19452,13 @@ void R3RUpdateStateChecksum()
 #endif
 
 	R3RDbgTracePriorityInvariant();
+
+	/* R3R (第 540 轮, KI-761): **每 tick、两端、同一条判据**清掉"键已不是链头"的
+	 * 会话行，然后再算校验和。服务端过去只在 `TrainLocoHandler()` 里按
+	 * `consist->index` 清，车一旦被并入别的链就再也轮不到它；客户端却在读档时
+	 * 全清 ⇒ 两端必然不同，而这三张表都进校验和 ⇒ 新加入的客户端第一个
+	 * FRAME_DONE 就失配（本地回环 3 分半 6 次，见函数定义处的现场）。 */
+	R3RPruneNonHeadSessionRows();
 
 	/* R3R (第 537 轮续, L-11): 声明本函数覆盖哪些 R3DS kind。
 	 *
@@ -21171,8 +21404,25 @@ bool TrainController(Train *v, Vehicle *nomove, bool reverse)
 							v->force_proceed == TFP_NONE) {
 						goto reverse_train_direction;
 					} else {
-						
-						TryReserveRailTrack(gp.new_tile, TrackBitsToTrack(chosen_track), false);
+						/* R3R（第 542 轮, KI-763）：**挂接机车进格必须真的拿到这一格。**
+						 *
+						 * 上游这里忽略 `TryReserveRailTrack()` 的返回值，靠
+						 * `assert(chosen_track & (bits | GetReservedTrackbits(new_tile)))`
+						 * （:21326）保证"这一格已经有我的预留或者本来就是空的"。
+						 * 该断言只要求"该格有**任何**预留" —— 第三方的位同样满足，
+						 * 于是挂接寻路一旦返回一条只落在别人预留上的轨（KI-763 的
+						 * 归属误判，见 :16909 一带的修法），断言放行、订位失败被忽略，
+						 * 列车就真的开进别人已经订下的格子里，随即与那列车相撞。
+						 *
+						 * 只对**非车库型 GOTO_COUPLE** 收紧：这类车每一格都必须由自己
+						 * （或配对伙伴，走 TryReserveRailTrack 内部的 air 豁免）持有；
+						 * 订不上说明那条轨属于第三方 ⇒ 原地不动（`return false` 与
+						 * :21357 的 Stuck 早退同款，位置不更新、不触发倒车）。
+						 * 全部其它订单保持上游"忽略返回值"的行为，逐字不变。 */
+						const bool r3r_couple_entry = first->current_order.IsType(OT_GOTO_COUPLE) &&
+								!first->current_order.GetCoupleIsDepot();
+						const bool r3r_entry_reserved = TryReserveRailTrack(gp.new_tile, TrackBitsToTrack(chosen_track), false);
+						if (!r3r_entry_reserved && r3r_couple_entry) return false;
 
 						if (IsPlainRailTile(gp.new_tile) && HasSignals(gp.new_tile) && IsRestrictedSignal(gp.new_tile)) {
 							const Trackdir dir = FindFirstTrackdir(trackdirbits);

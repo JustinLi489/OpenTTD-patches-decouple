@@ -29988,3 +29988,360 @@ movingfront等于链头等于不能领车的真车底。按你的说法就是A�
     （KI-722 未复发）。
 
 - **未做**：`git push`（含 tag）、GitHub release 资产上传、双端联机实测（本轮由玩家实机确认修复生效）。
+---
+
+### 第 539 轮 · **KI-757：崩溃 —— 挂接订单 `res_dest = INVALID_TILE` 直落安全位循环（`pbs.cpp:2571`）**
+
+**玩家报告**：「今天执行联机测试的时候，产出了一些不同步日志和崩溃日志」。
+
+- **两份崩溃，同点同指令**（`crash-20261206T043321Z.log` / `crash-20261206T104240Z.log`，v1.0.9）：
+  `C0000005` read，栈 `IsSafeWaitingPosition (pbs.cpp:2571)` ← `ChooseTrainTrack (:17045)`
+  ← `TryLongReserveChooseTrainTrack (:16060)` ← `...FromReservationEnd (:16079)`
+  ← `R3RTryPathReserveCore (:18044/:18047)`。两份 `Within context` 都是 `veh: 194`（Train 26）、
+  `tile 33DF12B (4395x6639)`。
+- **寄存器级证据**：故障地址 `0x...5038`、`RSI=0x...5040`、`RBX=0xFFFFFFFF`；
+  RIP 处 `0F B6 3C DE` = `movzx edi,[rsi+rbx*8]` ⇒ 取 `_m[0xFFFFFFFF]`。
+  **`tile == INVALID_TILE` 被传进 `IsSafeWaitingPosition()`**，`IsRailDepotTile` 读 `_m[-1]`。
+- **根因**：`:16996` 的守卫写成
+  `res_dest.tile == INVALID_TILE && (!OT_GOTO_COUPLE || r3r_couple_depot)`，
+  非车库挂接订单在 `INVALID_TILE` 时既不进兜底、**也不返回**，直落 `:17045` 的
+  `while (!IsSafeWaitingPosition(...))`。嵌套来源是 `:17179` → `:16060` 的递归
+  `ChooseTrainTrack()`，内层 `ExtendTrainReservation` 对挂接订单返回无效格（KI-711 dry_run +
+  KI-457 的放行），挂接寻路又失败时必崩。
+- **修法（待落地）**：`:17031` 之前补 `if (res_dest.tile == INVALID_TILE) return { best_track, result_flags };`。
+  仅改 `src\train_cmd.cpp`，不碰 `.h`。不要改成 `IsSafeWaitingPosition` 内 `return false`。
+- **复现**：`crash-20261206T104240Z.sav` 是崩溃前 1 state tick 的急存档（日志自述
+  `1 state ticks ago`），载入再跑 1 tick 应确定复现。
+- **状态**：待落地 + 待复现验证。取证详见 `R3R_mp_desync_crash_round539_memo.md` §二。
+
+### 第 539 轮 · **KI-758：联机不同步（`00011E37, FRAME_DONE, state checksum`）—— 暂未定位**
+
+- **报告**：`desync-server-20261206T015835Z.log`（1359 行，同一文件里含服务端 + 客户端两份报告）。
+  服务端检测帧 `0x11E37`；客户端报告 `Flags: S`、帧 `0x11E54`、`Last sync 0x11DF0`，
+  中途加入（`Game loaded 01:55:55`，5862 tick 前），`Graphics set OpenGFX (7393)`（服务端 7938）。
+- **两份 R3R 转储 diff 结果**：仅三类差异 —— ①服务端多 10 行 `depot-edit in/out` 轨迹；
+  ②`veh=218` tile `53604691` vs `53604692`；③`veh=345` tile `53309828` vs `53318020`。
+  其余全部逐字相同（含 `pri!=1: 268:2`、`seg id=1..7`、`session` 计数）。
+- **判读**：两份转储**不是同一帧**（相差 29 帧），且两车 `spd=100`，
+  1 格差**可能只是采样时刻不同**，不能直接当分叉证据（吸取第 538 轮"用失配后存档推断分叉"的教训）。
+  R3R 状态两端一致 ⇒ 本次不是 KI-736/737/738/741/744/751/752/754/755/756 那族状态分叉的直接复发。
+- **待取证**：U-539-1 `depot-edit` 轨迹写入层与是否两端都写；U-539-2 客户端 baseset 版本差；
+  U-539-3 中途加入/重同步路径是否漏做；U-539-4 索要客户端 `desync-client-*.sav/.log`；
+  U-539-5 与 KI-757 暂不并案。
+- **状态**：开放，证据不足。取证详见同备忘 §三。
+
+### 第 539 轮续 · **KI-757 已落地 + 复现失败（负结果）**
+
+- **代码**：`src\train_cmd.cpp:17051`，`check_destination_seen()` 之前：
+  `if (res_dest.tile == INVALID_TILE) return { best_track, result_flags };`，未碰 `.h`。
+- **构建**：`R3R_fullbuild.cmd inc` 因 vcvars64/沙箱（`reg.exe`）丢 `INCLUDE/LIB` 报
+  `C1083 windows.h / crtdbg.h`（`EXIT_CODE=1`）；改用**手工 INCLUDE/LIB + 直接 ninja**：
+  `[2/3] train_cmd.cpp.obj → [3/3] Linking`、`RC=0`、`build\openttd.exe` 19:16:53 / 53,368,320 B、
+  `read_lints` 0。修复版另存 `build\openttd_fixed_539.exe`。
+- **A/B 复现（失败）**：对 `crash-20261206T104240Z.sav`，
+  A 组（`if (false && ...)` 去掉守卫）与 B 组（守卫）都用 `-D -g` 专用服务器载入并跑 ≥45 s
+  （A 组跑到 90 s，CPU 9→16.7 s），**两组都不崩**、无新 crash 日志。
+  ⇒ 急存档复现不了该崩溃；推断是"崩溃 tick 已部分推进"或依赖客户端网络上下文。
+  **禁止再拿该存档反复尝试**。
+- **状态**：已实现 + 已编译，**实机联机复测待做**；判据：不再出现 `pbs.cpp:2571` 崩溃。
+
+### 第 539 轮续 · **KI-758 判读收窄：R3R 摘要无可判读差异**
+
+- `depot-edit` 轨迹差异已解释：`R3RTraceDepotEdit()` 为每端独立环形缓冲（64 行上限），
+  客户端中途加入（01:55:55），服务端多出的 10 行是**加入前**的车库编辑 ⇒ 正常，非分叉。
+- 两份 R3R 转储采样帧不同（服务端 `0x11E37` / 客户端 `0x11E54`），veh=218/345 的一格差
+  （两车 `spd=100`）同样不能作为分叉证据。
+- ⇒ 本次 desync 用现有文件**无法定位**；必须在同一帧比对，需客户端（冻鱼）侧的
+  `desync-client-20261206T0158*.sav/.log`。
+- 旁证记录：客户端 `OpenGFX (7393)` vs 服务端 `(7938)`（不进 state checksum，先记录）。
+
+### 第 540 轮 · **KI-764：车底链头 + 机车链尾的列车出库卡死（一直"等待空余轨道"）**（高，已修 + 已编译，待实机复测）
+
+**玩家报告**：「链头是无动力车底的假引擎，链尾却是一台机车……列车出库被卡住，一直等待空余轨道」。
+
+- **根因（已定位）**：`R3RIsParkedWaiting()` 的 `parked-caronly` 分支（`src\train_cmd.cpp:17458`）
+  只问 `R3RIsCarOnlyFormation(consist)`（链头是引擎位 + Wagon 原型，`:2426`），**不看链上有没有真牵引力**。
+  该分支位于 `cur_speed != 0` 速度门（`:17451`）之后，库内停稳的车 `cur_speed == 0` ⇒ 必然命中。
+  于是 `TryPathReserveWithResultFlags()` 在 `:17626` 直接返回 `TPRRF_NONE`，
+  `CheckTrainStayInDepot()` 的 `:14586` 订路失败 ⇒ `MarkTrainAsStuck()` ⇒ 永远等待，且与库外
+  是否真的空闲无关。
+- **为何是漏改**：KI-630（第 434 轮）只把 `TrainLocoHandler()` 的自走闸门（`:22945`）改成
+  `R3RIsCarOnlyFormation() && !R3RChainHasRealTraction()`，没把同一把尺子补到预留闸门；
+  `R3RChainHasRealTraction()`（`:2447`）早已存在。
+- **修法**：同一分支改为 `if (R3RIsCarOnlyFormation(consist) && !R3RChainHasRealTraction(consist))`。
+  仅 `src\train_cmd.cpp`，不碰 `.h`、不碰 DB / `TCF_*` / 订单。
+- **复测判据**：①库内 `[假引擎车底][…][机车]` 普通 GOTO 链能订路出库，不再出现
+  `RESV-NOBOOK ... reason=parked-caronly`；②真纯车底链仍不订路（`reason=parked-caronly`），
+  `COUPLE-OK` 无回归；③纯车底链点启动仍报"没有电力"；④出库后能正常加速（功率来自链尾机车）；
+  ⑤联机 `tf=` / 校验和逐字不变。
+- **构建（2026-12-06）**：`R3R_fullbuild.cmd inc detach` 因 vcvars64/沙箱（`reg.exe`）失败
+  （`EXIT_CODE=5`、日志无 ninja 输出）；改手工 INCLUDE/LIB + 直接 ninja：
+  `[2/3] train_cmd.cpp.obj → [3/3] Linking`、`RC=0`、`build\openttd.exe` 20:23（53,368,320 B）、
+  `read_lints` 0。`build\R3R_incbuild.done` 已改写为 `EXIT_CODE=0`。
+- 取证与推导详见 `R3R_caronly_head_traction_round540_memo.md` §二 S1 / §三 / §四。
+
+### 第 540 轮 · **KI-765：正向行驶时"链头无驾驶室"无人判定（`TCF_NO_DRIVING_CAB` 只覆盖倒车）**（中，**已修 + 已编译，待实机复测**；玩家拍板 U-540-1）
+
+**玩家报告**：「列车没有进入DB状态，但行进前方无法lead train！」——即链头是假引擎车底、
+链尾是真机车、DB=0 的编组，模拟层仍按"有驾驶室"处理。
+
+- **玩家拍板（2026-12-06 原话）**：「KI-760，我要"U-540-1：正向无驾驶室也置 TCF_NO_DRIVING_CAB（限 32 km/h）"」。
+  （原话里的编号是当时的临时编号；提交前发现 KI-759/760/761 与并行的另一组工作
+  （`RemoveFromShared` 崩溃 / liblzma 崩溃 / 会话行清理）撞号，本条目已改为 **KI-765**，
+  另两条改为 KI-764 / KI-766。原话按规矩不改。）
+- **代码事实**：`ConsistChanged()` 原来只在 `if (driving_backwards && !R3RLeadingEndHasDrivingCab(this->Last()))`
+  时置位（`src\train_cmd.cpp:639`），**正向分支不看链头**；`Train::CanLeadTrain()`（`:24532`）
+  兜底 `IsEngine()`，假引擎车厢返回 true。
+- **修法（仅 `src\train_cmd.cpp`）**：
+  1. 新增 `static bool R3RForwardLeadingEndLacksDrivingCab(const Train *head)`：只认 R3R 假引擎
+     （`IsEngine()` + Wagon 原型 + `!HasCab`）；真机车 / 双头后半 / `HasCab` 车厢 / 散链链头一律 false。
+  2. `ConsistChanged()` 改为双向判定：
+     `driving_backwards ? !R3RLeadingEndHasDrivingCab(Last()) : R3RForwardLeadingEndLacksDrivingCab(this)`。
+  3. 限速处局部常量 `BACKWARDS_NO_CAB_SPEED_LIMIT` → `NO_DRIVING_CAB_SPEED_LIMIT`（值仍 32），注释改为"行进端"。
+- **影响面（有意接受）**：同一标志被三处读取 —— 32 km/h 限速（`train_cmd.cpp:1671` 起）、
+  `order_cmd.cpp:5240` 的 `OrderConditionVariable::DrivingBackwards`、`tracerestrict.cpp:826` 的
+  `TRTSVF_DRIVING_BACKWARDS_NO_CAB`（非 invert 分支）⇒ 语义从"倒车无 cab"扩展为"**行进端**无 cab"。
+  订单条件/路由限制的界面文案仍叫 "Driving backwards"（未改 `lang/*.txt`，见 U-540-6）。
+- **读档一致性（已核对，无新分叉面）**：`SlProcessVENC()`（`sl\afterload.cpp:4685`，客户端用存档值覆盖）
+  早于 `AfterLoadVehiclesPhase2()`（`:4771`），后者对每个链头调 `ConsistChanged(CCF_SAVELOAD)`
+  （`sl\vehicle_sl.cpp:546`）⇒ 该位按新规则重算，旧存档自动生效、两端一致。
+- **构建**：手工 INCLUDE/LIB + 直接 ninja（`R3R_fullbuild.cmd inc` 的 vcvars64/沙箱问题未变）：
+  `[2/3] train_cmd.cpp.obj → [3/3] Linking`、`RC=0`、`build\openttd.exe` 2026-12-06 20:31
+  （53,368,320 B）、`read_lints` 0、`build\R3R_incbuild.done` = `EXIT_CODE=0`。
+- **复测判据**：①正向假引擎车底领跑限 32 km/h 且 `tf` 带 `0x10`；②改由机车端领跑（DB）不限速；
+  ③普通列车/双头/`HasCab` 车厢速度逐字不变；④库内散链不出现 `tf=0x10`；⑤旧存档载入即生效；
+  ⑥订单条件与路由限制读到"真"属预期，不是回归。
+- **仍开放**：U-540-2（是否应把真机车换到链头，而不是让车底链头限速领跑）；
+  U-540-6（界面文案仍叫 Driving backwards）。详见同备忘 §二 S2 / §四之二 / §六。
+
+### 第 540 轮 · **KI-766："解下尾部段的机车之后脱离也有问题"（首选假设 H-540-A：留下的前半不会跑，后车被判据永久钉住）**（中，开放，待日志）
+
+**玩家报告**：同上原话末句。
+
+- **首选假设 H-540-A（已核对代码，待现场确认）**：
+  - `R3RRecordDecoupleSeam(v, u)`（`src\train_cmd.cpp:10206`）中 **v = kept = 留着原链头的前半（保留原订单表/身份）**、
+    **u = follower = 解出的尾段**（`:10199-10205` 注释明确）；登记条件只排掉"后车自己是纯车底"
+    （`:3034`），**不检查前半会不会跑**。
+  - `[假引擎车底][…][机车]` 在站台上解掉尾部机车 ⇒ kept = 无牵引力的车底链（按设计永不动），
+    follower = 机车（会跑）⇒ 登记 seam。
+  - `R3RDecoupleInterlockWait(follower)`（`:3246`）的放行判据是
+    `R3RPlatformClearForConsist()`（`:3327`，本到发线除后车外无车）；kept 永不离开
+    ⇒ 判据永不成立；超时强制放行已按玩家 C-3 拍板删除（`:3289-3292`）⇒ **后车永久停住**。
+- **待定修法（两条互斥方向，需先确认现场）**：① kept 不会跑时不登记 seam，让后车走原生
+  "尽头掉头"退出；② 仍登记但判据识别 kept 不动，立刻放行并强制后车反向。
+- **需要**：该次操作的 `build\R3R_debug.log`（`DECOUPLE-INTERLOCK` / `platform-busy` /
+  `DECOUPLE` / `SEGTR-SNAP` / `RESV-NOBOOK` 行）与存档；并确认解挂是否发生在站台、
+  后车是机车还是车底段。
+- 详见同备忘 §二 S3 / §六 U-540-5。
+
+#### KI-766 部分落地：**U-540-7 seam 只限制「同向脱离」**（2026-12-06 玩家拍板，已修 + 已编译）
+
+**玩家原话**：「我需要让 seam 只限制于同向脱离，往相反方向脱离的可以不 seam 卡住」。
+
+- **问题**：`R3RDecoupleInterlockWait()` 的放行判据是 `R3RPlatformClearForConsist()`
+  （第 270 轮 C-1/C-2/C-3），**完全不看后车往哪边走**。KI-335 互锁真正要防的是
+  "后车沿原链方向继续向前、撞进刚解下来的前车"；后车若解挂后立刻反向脱离
+  （订单折返 / 手动掉头 ⇒ `VehicleFlag::DrivingBackwards`），行进端是链尾、朝远离前车的一侧，
+  物理上不会碰到前车，却仍被钉住；kept 若是没有牵引力的车底链，判据永远不成立 ⇒ 死锁。
+- **修法（仅 `src\train_cmd.cpp`，不改结构体、不改存档字段）**：
+  1. 新增 `static bool R3RSeamFollowerHeadsForLeader(const Train *consist, const Train *seam_car)`：
+     取后车 `GetMovingFront()`（内建 DB 处理）+ `VehicleExitDir(GetMovingDirection(), track)`，
+     把"指向 `seam_car` 的格差"投影到该方向；点积 > 0 ⇒ 同向 ⇒ true，≤ 0 ⇒ 反向/平行 ⇒ false。
+     保守项（行进前端取不到 / `VehicleExitDir` 为 `Invalid` / 两车同格）一律按同向处理。
+  2. `R3RDecoupleInterlockWait()` 在 `leader_left` 之后、站台判据之前：
+     `if (!R3RSeamFollowerHeadsForLeader(consist, seam_car)) return false;`
+- **刻意不 erase 条目**：方向可以再翻回来（订单折返、玩家掉头），保留条目使同向时保护自动恢复；
+  条目仍由既有分支回收（后车离开站台 / `seam_car` 或 `leader` 消失 / `R3R_DECOMP_WAIT_LIMIT` 剪枝）。
+- **为什么用几何而不是比较两车的 `DrivingBackwards`**：前车也可能倒车让路，"两位相同"不等于
+  "不会相撞"；要问的是"后车朝不朝那节车走"。判别样本：前车 DB=1 倒车朝后车开来 + 后车正向
+  ⇒ 两位不同但正在靠近，必须设卡。
+- **校验和/联机**：`_r3r_decomp_seams` 的存档字段（key/head/seam_car/seam_tile/tick）一个没动，
+  新判据每 tick 由两端相同的活状态推导 ⇒ 不新增分叉面。
+- **构建**：手工 INCLUDE/LIB + 直接 ninja，`[2/3] train_cmd.cpp.obj → [3/3] Linking`、`RC=0`、
+  0 错误 0 警告、`build\openttd.exe` 2026-12-06 20:42:50（53,368,320 B）、`read_lints` 0、
+  `build\R3R_incbuild.done` = `EXIT_CODE=0`。
+- **复测判据**：①后车反向起步不再等待（kept 是车底链也一样）；②后车同向仍照旧等清空 + 成功预留；
+  ③先同向被卡 → 掉头成反向 ⇒ 下一 tick 放行；④两车相互靠近时仍设卡（验证几何口径）；
+  ⑤库内解挂不受影响。
+- **仍开放**：U-540-5（kept 永不动 + 后车**同向**的死锁）仍需现场日志与拍板；U-540-8（方向翻回后的迟滞）。
+- 详见同备忘 §四之三。
+
+### 第 540 轮 · **KI-759：崩溃 —— `Vehicle::RemoveFromShared` 空指针写（`previous_shared` 为空但 `were_first` 为假）**
+
+**玩家报告**：「今晚又用 1.0.9 的最新发行版和朋友跑了一次联机，产生了一份崩溃日志」
+（`crash-20261206T163755Z.log`，UTC 16:37:55，v1.0.9 Build 2026-12-06 01:16:16）。
+
+- **栈**：`Vehicle::RemoveFromShared (:4812)` ← `DeleteVehicleOrders (order_cmd.cpp:4841)`
+  ← `Vehicle::PreDestructor (vehicle.cpp:1275)` ← `DeleteLastWagon (train_cmd.cpp:21802)`
+  ← `TrainLocoHandler (:22356)`。`C0000005` **write**，Fault addr **`0x68`**（空基址 + 小偏移）。
+- **`Within context`**：`veh 86`（Train `[N/A]`, c:0, st:W, trk 0x01, tile EAF551 = 5457x1879）；
+  另一辆 `veh 196`（Train 4）。
+- **矛盾点**：`:4812` 是 `this->previous_shared->next_shared = this->NextShared();`，
+  进入条件是 `!were_first`。但原生语义下 `previous_shared == nullptr` ⇒ 沿链回溯的
+  `FirstShared()` 必定是 `this` ⇒ `were_first` 必真。**两者不可能同时成立**。
+- **猜测根因（待验证）**：R3R 排程借用把 `v->orders` 指向**另一条链**的 `OrderList`，
+  却没有同步维护 `previous_shared`/`next_shared`。于是 `FirstShared()` 顺着别人的
+  `first_shared` 找到别的车 ⇒ `were_first=false`，而 `previous_shared` 仍为空 ⇒ 解引用崩溃。
+- **更危险的旁支（REG-540-A）**：`:4808` 的 `this->orders->RemoveVehicle(this)` 在崩溃前已执行，
+  若 `orders` 是借来的表，就会把**不属于该表的车**从别人的排程里摘掉 —— 静默污染。
+- **状态**：已定位到行，根因待验证（需查借用处是否维护 shared 链 + 日志 `ORD-*` 痕迹）。
+  取证见 `R3R_mp_night_round540_memo.md` §三。
+
+### 第 540 轮 · **KI-760：崩溃 —— 存档线程在 liblzma 内部访问违例**
+
+- **现场**：`crash-20261206T170553Z.log`（UTC 17:05:53，本地回环期间）：
+  `hc_find_func (lz_encoder_mf.c:273)` ← `lzma_mf_hc4_find` ← ... ←
+  `LZMASaveFilter::WriteLoop (sl\saveload.cpp:3643)` ← `SaveFileToDisk (:4020)`，
+  非主线程 `ottd:savegame`。`C0000005` read，`Fault addr 000001DFB36B991C`。
+- **判读**：崩在压缩器内部而非 OpenTTD 逻辑 ⇒ 最可能是**堆已被踩坏**，压缩时读到坏指针。
+- **猜测根因（待验证）**：与 KI-759 同族 —— `RemoveFromShared`/`DeleteVehicleOrders`
+  对共享排程链的错误操作写坏内存，随后在存档线程暴露。两起相隔 28 分钟、同版本、同一晚。
+- **状态**：待验证。取证见同备忘 §四。
+
+### 第 540 轮 · **KI-758 追证：拿到客户端日志包 `descyn.rar`**
+
+- 玩家原话：「我向朋友要来了 `C://Download//descyn.rar`」。
+  **实际路径** `%USERPROFILE%\Downloads\descyn.rar`（29,794,526 B，2026-12-07 01:21），
+  `C://Download` 不存在。
+- 另：本地回环 3 分半钟内连爆 **6 次 desync**（17:05:35 / 17:05:57 / 17:06:49 / 17:07:12 /
+  17:07:50 / 17:08:46 UTC）+ 1 次崩溃（KI-760），两端 log/sav 齐全 ⇒
+  **本轮首次具备"同机同帧比对"的条件**，KI-758 应在此收口。
+
+### 第 540 轮续 · **KI-761：不同步根因 = 会话行清理两端不对称（已修 + 已编译）**
+
+- **现场**：本地回环 2026-12-06 17:05:35 / 17:05:57 / 17:06:49 / 17:07:12 / 17:07:50 / 17:08:46
+  六份报告，**6/6 同一形态**：
+  服务端 `waiter_purged=6`（`veh=33 60 87 119 226 299`）、客户端 `waiter_purged=0`，
+  **其余摘要逐字相同**（含 `wbar=4`、`seg id=1..7`、全部车辆行）。
+- **机制**：这三张表（`_r3r_waiter_purged` / `_r3r_just_reversed` / `_r3r_couple_autoreserve`）
+  的键是**链头**；车被并入别的链后服务端 `TrainLocoHandler()` 再也轮不到它 ⇒ 行永久残留，
+  而客户端**读档**时 `R3RPruneStaleCoupleSessionRows()` 会清掉 ⇒ 两端不同。
+  三张表都进校验和（`:19494-19497`，`0x11/0x13/0x14`）⇒ 新加入客户端第一个 FRAME_DONE 必失配。
+  `wbar` 不参与该清理且两端一致 ⇒ 反证 R3DS 块读写正常。
+- **修法**（仅 `src\train_cmd.cpp`）：抽出 `R3RPruneNonHeadSessionRows()`，
+  在 `R3RUpdateStateChecksum()` 入口（每 tick、两端）、`Save_R3DS()` 入口、
+  `R3RPruneStaleCoupleSessionRows()` 三处调用；判据 `GetIfValid==nullptr || v->First()!=v`。
+- **旁证**：朋友两次 desync（`153510` / `153529`）同一签名：服务端 2 / 客户端 1。
+- **编译**：`[2/4] order_cmd.obj → [3/4] train_cmd.obj → [4/4] Linking`、`RC=0`、
+  `build\openttd.exe` 01:35:14 / 53,368,320 B、`read_lints` 0。发布树未编。
+- **状态**：已实现 + 已编译；**双端实测未完成**（本地回环 headless 无法确认客户端加入，
+  基线组同样没复现 ⇒ 不能算验证）。复测判据见备忘 §7.6。
+
+### 第 540 轮续 · **KI-759 已修（防御性）：`RemoveFromShared` 只在"确实在环上"时调用**
+
+- `order_cmd.cpp:4837` 原判据只有 `IsOrderListShared()`（`num_vehicles > 1`），
+  忽略了 `:4818` 早已算好的 `r3r_borrow_is_shared`（= 环上成员：`PreviousShared != nullptr || FirstShared == v`）。
+- 修法：`if (v->IsOrderListShared() && r3r_borrow_is_shared)` 才 `RemoveFromShared()`；
+  新增 `else if (v->IsOrderListShared())` 分支**只摘指针**（表归真正的主人，既不
+  `RemoveFromShared()` 也不 `FreeChain()`）。仅改 `src\order_cmd.cpp`。
+- 与 `:4812` 空指针写（`write, addr 0x68`）的因果链已在上一条说明；实机复测待做。
+
+### 第 540 轮续 · **KI-760 状态：待 KI-759 修好后观察是否复发**
+
+liblzma 存档线程崩溃保留"同族内存破坏"判断，未单独证明；判据=修复后不再出现
+`lz_encoder_mf.c` 栈。
+
+### 第 540 轮续 · **KI-758 收口材料：`descyn.rar` 已解压**
+
+- `%USERPROFILE%\Downloads\descyn.rar`（29,794,526 B）→ `build\_descyn\`，6 个文件 3 组：
+  `015834`（对应上一轮 KI-758，两端 `waiter_purged=5` 一致）、
+  `153510`、`153529`（均服务端 2 / 客户端 1）。
+- 结论：上一轮那份"R3R 摘要无可判读差异"的判断被本轮推翻 —— **A 类差异（会话行数量）
+  一直存在，只是当时用了不同的取样帧、且 `waiter_purged` 恰好相等**。
+
+### 第 540 轮续 · 最终构建
+
+去空 lambda 后重编：`[2/3] train_cmd.cpp.obj → [3/3] Linking`、`RC=0`、0 warning；
+`build\openttd.exe` 2026-12-07 01:41:19 / 53,368,320 B；`read_lints` 0。
+发布树未编（仍为 v1.0.9，不含 KI-759/KI-761）。
+
+### 第 541 轮 · **KI-762：挂接寻路 vs 原生寻路的差异登记（只读分析，零代码改动）**（参考条目）
+
+**玩家要求**：「分析挂接寻路与原生寻路的不同处」。完整清单与锚点见新增备忘
+`R3R_couple_vs_native_pathfinding_round541_memo.md`（D1~D8 + 相同部分 + 日志判读速查）。
+
+- **总图**：自第 531 轮（R-531-A）起两者**共用同一条 YAPF 管线** —— 同一 follower
+  `CYapfFollowRailT`、同一 TrackFollower、同一段缓存、同一回溯与预留代码，
+  **唯一分叉点是目的地类**（`src\pathfinder\yapf\yapf_rail.cpp:2157-2170`）：
+  `CYapfRail` 用 `CYapfDestinationTileOrStationRailT`，`CYapfCoupleRail` 用
+  `CYapfDestinationTrainRailT`。差异全部由「目的地是一格、且由另一列车快照而来」派生。
+- **D1 目的地形**：原生 = 目的地格/该站任意站台格（集合）；挂接 = 会合点**单格**
+  （车底近端车格沿轴向外一格，`yapf_destrail.hpp:598` 的 `R3RComputeMeetTile`，KI-687/518）。
+- **D2 目的地来源**：挂接在 `SetDestination()` 时把对端冻结成快照
+  （`R3RTakeStaticTargetSnapshot`，`:376`：配对锁 + WAIT_COUPLE + 站台 + 排号）；
+  第 528 轮已删动态回退链 ⇒ 快照失效 = 不可达（`:728-746`）。原生无此概念。
+- **D3 接受闸门**：挂接额外评估四道（`R3RCoupleAllowed` / `TrainFitStation` /
+  `R3RIsCoupleTarget` / 订单 load·cargo·num）成 `snap_rej` 0..3；原生没有。
+- **D4 启发锚**：挂接把 `dest_tile` 钉到会合点（接受格/启发/截断点三源合一，`:362-368`）。
+- **D5 预留边界**：共享 `FindSafePositionOnSafePositionNodes()`（`yapf_rail.cpp:688`）里
+  挂接注入 `min(安全位, 会合点)` 钩子（`R3RMeetTile`，`:702`，第 531 轮修法 C）⇒
+  最后一段允许越过 `IsSafeWaitingPosition()`；原生恒停在第一个安全位。
+- **D6 预留粒度**：挂接单段分支走"两遍法"（只读摸路 `r3r_resv_path` → 逐格
+  `R3RReservePathSequence`，`:418`），部分成功保留已订格、一格未订报 blocked（`:1735`）；
+  答案本 `record_answer=false`（`:1780`/`:2049`），段缓存照常启用。
+- **D7 失败语义**：8 tick 空搜索节流（`:2429`，`R3RCoupleSearchSkipped`）≠ 失败；
+  被第三方挡 ⇒ 原地等（不降级）；真失败 ⇒ 兜底一次普通寻路（`train_cmd.cpp:16701`）；
+  兜底也失败 + 链为空 ⇒ 清预留 + `MarkTrainAsStuck`（`:16724`，KI-717 步 2）。
+- **D8 早退豁免**：停住的挂接车不吃"下一格有预留"捷径（`:16244`）、不吃 quick exit
+  （`:16265`）、预留归属判据（`:16299`）。
+- **相同部分**（勿误判为差异）：follower / TrackFollower / `forbid_90_deg` / 段缓存 /
+  PBS 信号与预留规则 / 起点 `FollowTrainReservation()` / 邻居展开与代价函数 / 回溯结构 /
+  stuck 惩罚机制。
+- **未确认**：U-541-1 两遍法只在单段分支，节点链分支仍 `atomic=true`；
+  U-541-2 兜底普通寻路不保证朝会合点；U-541-3 快照粒度是"每次 SetDestination"而非每 tick 缓存。
+- **状态**：分析完成，无源码改动。当前内测 exe（2026-12-07 01:41:19）含 KI-764/765/766 与 U-540-7；
+  发布树仍为 v1.0.9（不含上述修复）。
+
+### 第 542 轮 · **KI-763：挂接寻路冲进第三方预留导致撞毁（已修 + 已编译，待实机复测）**（高）
+
+**玩家报告**：「我注意到，执行挂接寻路的列车可能会存在冲进别人（不是配对伙伴）的预留里面，
+导致列车撞毁。我正是需要你修复这个问题。」
+
+- **根因（两层同时失守）**：
+  1. **记账层** `src\train_cmd.cpp:16867` 起（KI-479 的 `has_own_resv`）：
+     `FollowTrainReservation()` → `FollowReservation()`（`pbs.cpp:909-918`）**只查
+     `HasReservedTracks()`，从不校验预留主人**。挂接逐格订位在第三方预留前停住
+     （`R3RReservePathSequence()` 部分成功或 0 格），**断点之后紧接着就是别人的长预留**，
+     跟随会穿过断点走到第三方预留末端 ⇒ 判成"手上有自己的预留" ⇒ 返回 `keep_track`
+     继续前进。原生能这样写是因为 PBS 互斥保证"一条预留链只属于一列车"，挂接的
+     "一次摸完整条路再逐格订"打破了这个前提。
+  2. **执行层** `src\train_cmd.cpp:21408`：`TrainController` 进格时
+     `TryReserveRailTrack()` 的返回值被忽略，而 `assert(chosen_track & (bits |
+     GetReservedTrackbits(new_tile)))`（`:21326`）只要求"该格有**任何**预留"，
+     第三方的位同样满足 ⇒ 订位失败被忽略，车真的开进别人的格 ⇒ 撞毁。
+- **修法（仅 `src\train_cmd.cpp`）**：
+  1. `has_own_resv` 增加归属校验：①跟随链末端格上若有车必须本链（
+     `FollowTrainReservation` 的 out 参数）；②末端是普通轨时，沿这一位两向找到的
+     **最近**车体必须本链（`GetR3RReservationOwnerNearby`，KI-210 口径）；
+     ②'末端是站台整格位时用 `GetTrainForWholeTileReservation()` 复核。
+     判成"没有"⇒ 落既有 KI-316（撤预留 + `MarkTrainAsStuck` 原地等）。
+  2. `TrainController` 进格硬防线：非车库型 `OT_GOTO_COUPLE` 的 `TryReserveRailTrack()`
+     失败时 `return false`（位置不更新、不触发倒车，与 `:21357` 的 Stuck 早退同款）。
+     其它订单保持上游"忽略返回值"的行为逐字不变。
+- **刻意不做**：不改 `FollowReservation()`/`FollowTrainReservation()` 本身（全局原语，
+  原生各处依赖其"链只属一列车"的语义）；不改预留失败时 `res_dest_*` 的落点
+  （U-542-1，KI-719 同族，留给下一轮单独归因）。
+- **构建**：手工 INCLUDE/LIB + 直接 ninja，`[2/3] train_cmd.cpp.obj → [3/3] Linking`、
+  `RC=0`、0 错误 0 警告、`build\openttd.exe` 2026-12-07 02:47:18（53,368,320 B）、
+  `read_lints` 0、`build\R3R_incbuild.done` = `EXIT_CODE=0`。发布树未编。
+- **复测判据**：①挂接机车遇到第三方长预留时停在断点、不再越过；②断点后方格子上没有
+  本车留下的预留；③正常挂接仍能铺满到会合点、`COUPLE-OK` 照常、不进 `Stuck`；
+  ④普通订单与车库型挂接行为逐字不变；⑤联机不新增存档字段/分叉面。
+- 详见 `R3R_couple_third_party_reservation_round542_memo.md` §三~§七。
+
+#### KI-763 设计约束：**不引入预留账本**（玩家 2026-12-07 明确担心）
+
+**玩家原话**：「我害怕的一点在你说记账，会不会把屎山的"预留账本"请回来」。
+
+- 旧账本 `_r3r_resv_ledger`（两代）已于第 303 轮整体删除，`src\pbs.cpp:66-67` 自陈
+  "The ledger (both generations) is gone, so this is now purely a defensive release"。
+  死因是"影子副本与地图失同步"——地图预留位是唯一事实，副本只会给出错误答案。
+- 本轮四处判定全部**现场问、零存储**：
+  `FollowTrainReservation()` 的 out 参数 / `GetR3RReservationOwnerNearby()` /
+  `GetTrainForWholeTileReservation()` / `TryReserveRailTrack()` 的返回值。
+  本轮 diff 新增符号只有 `static bool/void` 函数，**没有**新增 static 容器、
+  成员变量或存档字段。
+- 语义上这是**减少**推断依赖：旧写法用 `FollowReservation()`「链只属于一列车」的
+  隐式假设推断归属，本轮改为显式询问"这根轨最近的车是谁"。
+- 边界：只在挂接寻路失败 + 车仍在动 + 配对已建立时执行（低频）；车停即不进。
+- 结论：**不得以任何理由在后续轮次为挂接预留引入第二份账本**（影子副本）。
