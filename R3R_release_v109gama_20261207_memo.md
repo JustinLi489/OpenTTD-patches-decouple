@@ -93,3 +93,13 @@ ninja -C build-release -j2 openttd.exe
 玩家给出的拼写是 **"gama"**（单 m）。标准英文拼写是 "gamma"。
 本版严格按玩家原话使用 `gama`；若之后希望改成 `gamma`，只需重打标签并重编，
 不影响任何游戏逻辑。
+
+## 九、回退口径（重要）
+
+- 标签 **`R3R-v1.0.9gama`** 指向 **`802a896056`**，这正是 `build-release\openttd.exe`
+  构建所用的提交（exe 内 `_openttd_revision_hash` 逐字等于它）。
+  想回到本版二进制对应的源码：`git checkout R3R-v1.0.9gama`。
+- 其后的 `23abb5819f` 是**纯文档提交**（只补写包体积与 sha256），不参与构建；
+  因此在该提交上 `git describe --tags` 会显示 `R3R-v1.0.9gama-1-g23abb5819f`，
+  这只影响"下次内测构建的版本串"，对已发布的 exe 没有任何影响。
+- 旧版本回退：`R3R-v1.0.9` 标签仍在，可重编复现上一版。
