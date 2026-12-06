@@ -30345,3 +30345,44 @@ liblzma 存档线程崩溃保留"同族内存破坏"判断，未单独证明；�
   隐式假设推断归属，本轮改为显式询问"这根轨最近的车是谁"。
 - 边界：只在挂接寻路失败 + 车仍在动 + 配对已建立时执行（低频）；车停即不进。
 - 结论：**不得以任何理由在后续轮次为挂接预留引入第二份账本**（影子副本）。
+
+### 第 543 轮 · **KI-767：调度分配机制的联机不同步风险（只读分析，零逻辑改动）**（参考条目）
+
+**玩家问题（原话）**：「我想要了解，调度分配机制有关内容会造成联机不同步吗，包括无主排程编辑，
+站场调度池，排程分配规则与排程分配等等」。完整取证见
+`R3R_dispatch_desync_round543_memo.md`（§二 四条尺子 / §三 代码锚点 / §五 F-1~F-4）。
+
+- **总判定**：当前版本（基线提交 `d5b4f91ef1`）**没有**发现"调度分配机制本身会导致不同步"的
+  活动路径。四类东西逐条查过：
+  - **无主排程编辑**：`InsertR3RLooseOrder` / `Delete` / `Move` / `Duplicate` / `Modify`
+    五个专用命令（`src\command_type.h:805-809`），`r3r_schedule_gui.cpp` 只有 `Post`
+    （`:388/429/470/482/661`），无任何直接写表。
+  - **站场调度池**：增删改走 `Add/Remove/SetLimit/SetRule/SetProgram` 命令
+    （`command_type.h:793-797`，实现 `station_cmd.cpp:3046/3077/3098/3121/3156`）；
+    领取/归还（`issued++/--`）在 tick 内（`train_cmd.cpp:8249/8332`）。
+  - **分配规则（三元组 + 程序）**：命令改；求值 `R3RDispatchProgramRun()`
+    （`station_cmd.cpp:2603`）是纯函数（无随机、无 `_settings_client`、无 `_local_company`）。
+  - **排程分配**：`TrainDispatchHandler()`（`train_cmd.cpp:8163`，调用点 `:22770`）每 tick
+    每个链头执行、在"停止即冻结"门之前、无本地公司守卫；池遍历是 `std::vector` 物理序；
+    判据全取同步缓存（`cached_power` / `cached_max_te` / `reliability` / `engclass`）。
+- **正面结论（第 537 轮 KI-727 的成果）**：池条目（`schedule/issued/limit/host/rule_*`）、
+  场属性（`shared_with/is_workshop`）、规则程序（逐条 `kind/var/op/result/value/extra`）
+  **已经进 R3R 状态校验和**（`train_cmd.cpp:19695-19750`），所以"池状态分叉"会直接产出
+  desync 日志，不再是静默通道。
+- **F-1（中，当前安全但脆弱）**：两条 GUI 预测路径会**临时修改实时** `DispatchSchedule` ——
+  `timetable_gui.cpp:136-146`（备份 + scope_guard）→ `:243/:254` 改字段；
+  `departures.cpp:1872-1905` 同款。`DispatchSchedule::PositionBackup`（`order_base.h:1437-1440`）
+  只含 `start_tick` + `last_dispatch`，恰好是它们唯一改的字段 ⇒ 现在安全。
+  **硬约束**：将来任何允许 GUI 临时修改的 `DispatchSchedule` 字段，必须同步进 `PositionBackup`，
+  否则就是"客户端单边改状态"（KI-756 同族）。
+- **F-2（低）**：每车 `dispatch_records`（`base_consist.h:64`）入档、决定 `DispatchSlot`
+  条件单，但**不在** R3R 校验和里；写点全在 tick/命令 ⇒ 确定但静默。
+- **F-3（低）**：`scheduled_dispatch_start_tick` / `last_dispatch` 同样不在校验和
+  （上游就如此），由 tick/命令推进，GUI 只临时改并还原。
+- **F-4（无害，边界约束）**：`_r3r_dispatch_no_slot` / `_r3r_dispatch_empty_notified`
+  （`train_cmd.cpp:8146/8150`）是本地 `std::set`，只用于日志/弹窗节流；
+  **不得**用它们 gate 任何状态变更。
+- **可选加固（未实施）**：H-1 给 F-2/F-3 补校验和；H-2 把 PositionBackup 的约束写成注释；
+  H-3 `Station::R3RDispatchPoolPrune()`（`station_cmd.cpp:2334`）当前**无调用者**，
+  若将来接到窗口刷新里会直接改 `issued`，必须先改成命令或只读。
+- **状态**：分析完成，零逻辑改动（仅注释/文档）。
