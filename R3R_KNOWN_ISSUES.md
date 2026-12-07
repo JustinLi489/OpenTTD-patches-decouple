@@ -30484,3 +30484,41 @@ liblzma 存档线程崩溃保留"同族内存破坏"判断，未单独证明；�
   U-545-2（硬防线"不动不清速"的观感兜底：是否在连续 N tick 失败时置 `Stuck`）；
   U-545-3（`HeldByCouplePartner` 对"一端伙伴、一端没人"的覆盖）。
 - 取证与推导详见 `R3R_couple_waypoint_reverse_stall_round545_memo.md`。
+
+### 第 546 轮 · **KI-770："订不到路照样走行、只是不铺预留" —— 早退谎报预留成功 + 进格守卫不标卡住**（高，已修 + 已编译，待实机复测）
+
+**玩家报告（原话）**：「我在修复后的版本注意到列车明明无法成功订路也会走行，只是不铺设预留。
+或许你应该最大程度移植原生对此怎么marktrainasstuck的」。
+
+- **原生基准（已取证）**：
+  - `MarkTrainAsStuck()`（`src\train_cmd.cpp:5196`）：首次命中即
+    `flags.Set(Stuck)` + `wait_counter = 0` + **`cur_speed = 0` / `subspeed = 0` + `SetLastSpeed()`**
+    ⇒ 原生"标卡住"的效果就是当场停住。
+  - 调用者：`TrainController()` 以 `CTTF_MARK_STUCK | CTTF_NON_LOOKAHEAD` 调 `ChooseTrainTrack()`
+    （`:21305` 一带），后者在各条订路失败出口 `if (mark_stuck) MarkTrainAsStuck(consist);`；
+    运动层还有一处直接写（`:21860`，`CHANGED_NORMAL_TO_PBS_BLOCK` + 订位/寻路失败）。
+  - **原生不变量**：出口只有两种 —— 「`CTTRF_RESERVATION_MADE`」或「订不到 ⇒ 标卡住（速度清零）」，
+    **不存在"没有预留、车还在跑"**。
+- **根因 1（谎报成功）**：第 539 轮 KI-757 为堵崩溃加的守卫
+  `if (res_dest.tile == INVALID_TILE) return { best_track, result_flags };` 位于
+  `result_flags |= CTTRF_RESERVATION_MADE;` **之后** ⇒ 一格未订却上报预留成功，
+  `R3RTryPathReserveCore()` 据此报 OK，`TrainController()` 继续推进 ⇒ 玩家看到的
+  "订不到路照样走、只是不铺预留"。
+- **根因 2（静默冻住）**：第 542 轮 KI-763 的进格硬防线只 `return false`
+  （本 tick 不前进、不清速度）⇒ 界面"速度正常但车不动"（KI-769 的伴生观感，U-545-2）。
+- **修法（仅 `src\train_cmd.cpp`，未改 `.h`）**：
+  1. 把 `result_flags |= CTTRF_RESERVATION_MADE;` **移到守卫之后**；守卫内补原生
+     "probably lost" 处置：无预留时 `FreeTrainTrackReservation(...)` +
+     `if (mark_stuck || consist->cur_speed != 0) MarkTrainAsStuck(consist);`
+     （挂接寻路真成功时标志已在挂接分支 `:16963` 置过，守卫原样返回，不会误停）。
+  2. 进格硬防线失败时改为 `MarkTrainAsStuck(first); return false;` —— 逐字照抄原生
+     `:21860` 的处置，界面显示"等待空余轨道"并由 stuck 重试接管（同时收口 U-545-2）。
+  3. 判据用 `mark_stuck || cur_speed != 0`（与 `:16732` 同款）：**在动的车一律停住，
+     停着的车保持"原地等"**，不波及 `mark_as_stuck=false` 的重试入口。
+- **构建**：手工 INCLUDE/LIB + 直接 ninja，`[5/5] Linking`、`RC=0`、0 错 0 警、
+  `build\openttd.exe` 2026-12-07 23:23:20（53,370,880 B）、`read_lints` 0、
+  `build\R3R_incbuild.done` = `EXIT_CODE=0`。发布树未编（v1.0.9gama 不含 KI-769/770）。
+- **复测判据**：①订不到路的挂接机车当场停住（速度归零）并显示"等待空余轨道"；
+  ②订到路时行为不变（正常铺预留、前进、`COUPLE-OK`）；③停着的等待车不被强行标卡；
+  ④普通订单语义逐字不变；⑤第 542 轮防撞语义保持；⑥联机不新增存档字段。
+- 详见 `R3R_couple_noreserve_still_moving_round546_memo.md`（§三 原生基准 / §四 根因 / §五 修法）。

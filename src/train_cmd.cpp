@@ -17176,25 +17176,40 @@ const Track r3r_same_tile = FindFirstTrack(tracks);
 		}
 	};
 
-	/* R3R（第 539 轮, KI-757）：**`res_dest` 无效时绝不能进安全位延伸循环。**
+	/* R3R（第 539 轮, KI-757；第 546 轮, KI-770 改写）：
+	 * **`res_dest` 无效时绝不能进安全位延伸循环 —— 而且不能谎报"已预留"。**
 	 *
 	 * 现场（`crash-20261206T043321Z.log` / `crash-20261206T104240Z.log`，v1.0.9）：
 	 * `IsSafeWaitingPosition` 在 `pbs.cpp:2571` 读 `_m[0xFFFFFFFF]`，异常 `C0000005`。
 	 * 寄存器证据：`RBX = 0xFFFFFFFF`、故障地址 = `RSI - 8`，指令 `movzx edi,[rsi+rbx*8]`
 	 * ⇒ 传进去的就是 `INVALID_TILE`。
 	 *
-	 * 来源：`:16996` 的兜底守卫为
-	 *   `res_dest.tile == INVALID_TILE && (!OT_GOTO_COUPLE || r3r_couple_depot)`
-	 * 非车库挂接订单在无效格时既不进兜底、**也不返回**，于是直落 `:17045`。
-	 * 而 `:16420` 处 KI-457 对"停住的挂接机车"有意放行无效 `res_dest`（好让它落到
-	 * 挂接寻路），挂接寻路一旦失败，`r3r_couple_path_found` 为假、`res_dest` 仍是无效格
-	 * ⇒ 必崩。嵌套入口是 `:17179 → :16060` 递归回来的 `ChooseTrainTrack()`，
-	 * 以及 `R3REnsureCouplePair → R3RTryPathReserveCore`（两份崩溃各占一条）。
+	 * 来源：`res_dest.tile == INVALID_TILE && (!OT_GOTO_COUPLE || r3r_couple_depot)` 的兜底
+	 * 守卫把非车库挂接订单排除在外，既不进兜底、**也不返回**，于是直落安全位延伸循环。
 	 *
-	 * 这里返回当前 `best_track`：对非车库挂接即 R-535-A 注释所说的
-	 * "落到函数末尾返回挂接分支给出的 best_track"，语义不变；对普通订单，
-	 * `:16996` 的兜底已经尝试过且失败，同样不应在无效格上继续算。 */
-	if (res_dest.tile == INVALID_TILE) return { best_track, result_flags };
+	 * 第 539 轮只做了"别进循环"，**却把 `result_flags |= CTTRF_RESERVATION_MADE` 留在了
+	 * 守卫之前** ⇒ 一格都没订也上报"预留成功"。玩家 2026-12-07 的原话正是这个症状：
+	 * 「列车明明无法成功订路也会走行，只是不铺设预留」。
+	 *
+	 * 第 546 轮按玩家要求「最大程度移植原生对此怎么 MarkTrainAsStuck」改写：
+	 *  - 把 `result_flags |= CTTRF_RESERVATION_MADE` **移到守卫之后**
+	 *    （挂接寻路真成功时它已在挂接分支里置过位，不受影响）；
+	 *  - 走到这里且没有任何预留 ⇒ 走原生"no possible reservation target found,
+	 *    we are probably lost"那一支：`FreeTrainTrackReservation()` + `MarkTrainAsStuck()`。
+	 *    这与原生 `ChooseTrainTrack()` 被 `TrainController()` 以 `CTTF_MARK_STUCK` 调用时
+	 *    的处置同构：**订不到路就把车停住**，而不是让它带着速度空跑。
+	 *  - `consist->cur_speed != 0` 也触发停住：原生 `MarkTrainAsStuck()` 会把
+	 *    `cur_speed`/`subspeed` 清零并 `SetLastSpeed()`，运动中的车因此当场停住；
+	 *    停着的车保持原样，不影响"原地等待重试"的既有口径（与 :16732 同一写法）。 */
+	if (res_dest.tile == INVALID_TILE) {
+		if ((result_flags & CTTRF_RESERVATION_MADE) == 0) {
+			FreeTrainTrackReservation(consist, origin.tile, origin.trackdir);
+			if (mark_stuck || consist->cur_speed != 0) MarkTrainAsStuck(consist);
+		}
+		return { best_track, result_flags };
+	}
+
+	result_flags |= CTTRF_RESERVATION_MADE;
 
 	check_destination_seen(res_dest.tile);
 
@@ -21422,7 +21437,20 @@ bool TrainController(Train *v, Vehicle *nomove, bool reverse)
 						const bool r3r_couple_entry = first->current_order.IsType(OT_GOTO_COUPLE) &&
 								!first->current_order.GetCoupleIsDepot();
 						const bool r3r_entry_reserved = TryReserveRailTrack(gp.new_tile, TrackBitsToTrack(chosen_track), false);
-						if (!r3r_entry_reserved && r3r_couple_entry) return false;
+						/* R3R（第 546 轮, KI-770）：**订不上就照原生那样标卡住，不要静默冻住。**
+						 *
+						 * 第 542 轮这里只 `return false`（本 tick 不前进、不清速度），
+						 * 结果是界面上"速度正常但车不动"（KI-769 的现象之一；U-545-2）。
+						 * 原生在同族场景（`TrainController()` 里 `TrainMovedChangeSignal()`
+						 * 返回 `CHANGED_NORMAL_TO_PBS_BLOCK` 且订位/寻路失败）的处置是
+						 * `MarkTrainAsStuck(first)`（见 :21860 一带）——置 `Stuck`、
+						 * 清 `cur_speed`、`wait_counter = 0`，界面显示"等待空余轨道"，
+						 * 并且由 stuck 重试机制按 `path_backoff_interval` 反复重试。
+						 * 这里逐字照抄该处置。 */
+						if (!r3r_entry_reserved && r3r_couple_entry) {
+							MarkTrainAsStuck(first);
+							return false;
+						}
 
 						if (IsPlainRailTile(gp.new_tile) && HasSignals(gp.new_tile) && IsRestrictedSignal(gp.new_tile)) {
 							const Trackdir dir = FindFirstTrackdir(trackdirbits);
