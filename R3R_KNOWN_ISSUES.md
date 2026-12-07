@@ -30558,3 +30558,33 @@ liblzma 存档线程崩溃保留"同族内存破坏"判断，未单独证明；�
   （不出现每段末减速再起步）；③停住后路径放开 ⇒ stuck 重试自动续走、订单不丢；
   ④普通订单与库内挂接行为逐字不变；⑤第 542 轮防撞语义保持；⑥不引入分叉面。
 - 详见 `R3R_couple_waypoint_noreserve_not_stopping_round547_memo.md`（§三 取证 / §五 修法 / §五之三 续修）。
+
+### 第 548 轮 · **KI-772：等待时每 tick 在"等待空余轨道/准备起步"之间切换并狂冒粒子**（高，已修 + 已编译，待实机复测）
+
+**玩家报告（原话）**：「这次列车至少不会不按预期的移动了，但是，我注意到列车等待时一直在
+"等待空余轨道"和"前往挂接但速度为0准备起步"之间切换状态，同时机车狂喷粒子特效
+（蒸汽机车的蒸汽，内燃机车的黑烟和电力机车的电火花，这个现象在这里由机车起步造成），
+我希望机车能够安静的在无法订路的时候乖乖保持"等待空余轨道"，不每刻变状态，
+这样也就不会乱冒粒子特效」。
+
+- **根因**：`ChooseTrainTrack()` 主干尾部（`:17212`）**无条件**
+  `result_flags |= CTTRF_RESERVATION_MADE;`。这对普通订单正确（`ExtendTrainReservation()`
+  真的订了轨），但**挂接订单的 Extend 是 dry_run**（KI-711 只探路不写地图）⇒
+  一格没订也报成功。后果链每 tick 循环：
+  ① `R3RTryPathReserveCore()` 走成功路径 ⇒ `flags.Reset(VehicleRailFlag::Stuck)`（`:18287`）
+  清掉 KI-771 的标记；② 标记一清，车加速一次 ⇒ **冒一次粒子**、界面变"准备起步"；
+  ③ 下一 tick KI-771 的闸又发现无预留 ⇒ 再 `MarkTrainAsStuck` ⇒ 变回"等待空余轨道"。
+- **修法（仅 `src\train_cmd.cpp`）**：在 `ChooseTrainTrack()` **函数出口统一复核一次**
+  —— 非车库型 `OT_GOTO_COUPLE` 只有在"车头前方真的能看到本链的预留"
+  （`FollowTrainReservation(IgnoreLookahead)` ≠ 车头格）时才算成功；否则
+  `result_flags &= ~CTTRF_RESERVATION_MADE`、恢复信号、`FreeTrainTrackReservation`、
+  `MarkTrainAsStuck` —— 与原生 `CHANGED_NORMAL_TO_PBS_BLOCK` 同一结局。
+  假成功不再发生 ⇒ `Stuck` 不会被每 tick 清掉 ⇒ **状态稳定在"等待空余轨道"，不再起步、
+  不再冒粒子**。
+- **构建**：`[5/5] Linking`、`RC=0`、0 错 0 警；`src\train_cmd.cpp` 00:17:07 →
+  obj 00:17:46 → `build\openttd.exe` 2026-12-08 00:18:40（53,371,904 B）；
+  `read_lints` 0；`build\R3R_incbuild.done` = `EXIT_CODE=0`。发布树未编。
+- **复测判据**：①订不到路时界面稳定"等待空余轨道"、不切换、不冒粒子；②订得到路时行为不变；
+  ③路径放开后能自动续走、订单不丢；④普通订单与库内挂接逐字不变；⑤第 542 轮防撞语义保持；
+  ⑥不引入分叉面。
+- 详见 `R3R_couple_stuck_state_flicker_round548_memo.md`。

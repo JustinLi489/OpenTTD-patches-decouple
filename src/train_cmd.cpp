@@ -17377,6 +17377,40 @@ const Track r3r_same_tile = FindFirstTrack(tracks);
 		SetWindowWidgetDirty(WindowClass::VehicleView, consist->index, WID_VV_START_STOP);
 	}
 
+	/* R3R（第 548 轮, KI-772）：**挂接订单不许在这里"无条件宣称预留成功"。**
+	 *
+	 * 玩家 2026-12-08 原话：「列车等待时一直在"等待空余轨道"和"前往挂接但速度为0
+	 * 准备起步"之间切换状态，同时机车狂喷粒子特效……我希望机车能够安静的在无法订路
+	 * 的时候乖乖保持"等待空余轨道"，不每刻变状态」。
+	 *
+	 * 病根就在上面那句 `result_flags |= CTTRF_RESERVATION_MADE;`（`:17212`）：
+	 * 它对普通订单是对的（`ExtendTrainReservation()` 此时**真的**订了轨，`res_dest`
+	 * 有效即代表订上了），但挂接订单的 Extend 是 **dry_run**（KI-711：只探路不写地图），
+	 * 于是"一格都没订"照样置位成功。后果链：
+	 *   ① `R3RTryPathReserveCore()` 走成功路径 ⇒ `flags.Reset(Stuck)`（`:18287`）把 KI-771
+	 *      刚打上的卡住标记清掉 ⇒ 界面变回"准备起步"、`UpdateSpeed()` 让车加速一次
+	 *      ⇒ **冒一次粒子**（玩家看到的就是这个）；
+	 *   ② 下一 tick KI-771 的闸又发现"前方没有预留" ⇒ 再 `MarkTrainAsStuck`
+	 *      ⇒ 于是每 tick 在两种状态之间来回闪。
+	 *
+	 * 收口方式：**在函数出口统一复核一次**（比在每个 return 前各补一遍更可靠）。
+	 * 非车库型 `OT_GOTO_COUPLE` 只有在"车头前方真的能看到本链的预留"时才算成功；
+	 * 否则清掉标志、撤掉残留、标卡住 —— 与原生 `CHANGED_NORMAL_TO_PBS_BLOCK` 分支
+	 * 同一结局，而且标记不会被下一次假成功清掉，状态因此稳定。
+	 *
+	 * 判据复用 KI-479 / KI-771 早已验证的口径：`FollowTrainReservation(IgnoreLookahead)`
+	 * 在没有预留时停在车头格。只读、幂等。 */
+	if (consist->current_order.IsType(OT_GOTO_COUPLE) && !consist->current_order.GetCoupleIsDepot()) {
+		const Train *const r3r_tail_front = consist->GetMovingFront();
+		const PBSTileInfo r3r_tail_own = FollowTrainReservation(consist, nullptr, FollowTrainReservationFlag::IgnoreLookahead);
+		if (r3r_tail_front == nullptr || r3r_tail_own.tile == r3r_tail_front->tile) {
+			result_flags &= ~CTTRF_RESERVATION_MADE;
+			if (changed_signal != INVALID_TRACKDIR) SetSignalStateByTrackdir(tile, changed_signal, SignalState::Red);
+			FreeTrainTrackReservation(consist, origin.tile, origin.trackdir);
+			MarkTrainAsStuck(consist);
+		}
+	}
+
 	return { best_track, result_flags };
 }
 
