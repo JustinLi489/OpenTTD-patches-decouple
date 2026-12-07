@@ -30426,3 +30426,61 @@ liblzma 存档线程崩溃保留"同族内存破坏"判断，未单独证明；�
 - **命名备注**：玩家原话拼作 `gama`（单 m），标准英文为 `gamma`。本版严格按玩家原话使用
   `gama`；如需改为 `gamma` 只需重打标签并重编，不影响游戏逻辑。
 - 详见 `R3R_release_v109gama_20261207_memo.md`。
+
+### 第 545 轮 · **KI-769：挂接列车在路点掉头、走出路点格后突然停住（速度仍显示正常）**（高，已修 + 已编译，待实机复测）
+
+**玩家报告（原话）**：「我注意到，挂接寻路出现了新的问题。列车在路点转头之后会正常铺设预留，
+但走行出路点格之后就会突然不移动，但速度依然显示为正常移动时候的速度」。
+
+- **现象要点**：①掉头后预留铺设正常；②走出路点格后位置不再推进；③`cur_speed` 仍是行驶值
+  （未被清零）⇒ 不是 KI-348 那种 `cur_speed == 0` 恒走停驶分支的形态。
+- **取证结论**：
+  - `TrainController()` 的调用点（`src\train_cmd.cpp:23524`）**忽略返回值** ⇒ 第 542 轮
+    KI-763 的 `return false` 只是"本 tick 不前进"，**不清 `cur_speed`、不置 `Stuck`**
+    ⇒ 与"速度仍正常显示"逐字吻合。猜测根因 G-545-A **成立**。
+  - `TrainController()` 开头有 `R3RResvPhaseGuard r3r_resv_phase_guard("controller", R3RResvActorID(v))`
+    ⇒ G-545-A2（actor 不是本车）**证伪**。
+  - **根因（精确形态）**：挂接预留天然是「机车段 + 车底段」首尾相接的一条连续链。从机车要进的
+    那一格往两头走到尽头，一端是本链（自己），另一端是配对车底（伙伴）。
+    `R3RReservationHeldBySelf()`（`src\pbs.cpp:2157`）旧判据要求**两端都必须是本链**
+    （`:2201-2202`），而 `R3RReservationHeldByCouplePartner()`（`pbs.cpp:328`）要求**两头
+    碰到的第一个车体都是伙伴**（碰到自己就否）⇒ **两条豁免同时落空** ⇒
+    `TryReserveRailTrack()` 报失败 ⇒ 硬防线每 tick 拦停。
+  - "掉头"特别容易命中：掉头先释放整条预留再重铺，重铺出的首段往往正是这条混合链，
+    而路点格之后的第一格常是它。
+- **修法（仅 `src\pbs.cpp`，未改 `.h`）**：`R3RReservationHeldBySelf()` 的 plain rail 分支放宽为
+  「两端只允许 本链 / 配对伙伴 / 无人，且**至少一端是本链**」：
+
+  ```cpp
+  const Train *const r3r_pair = R3RGetCouplePairPartner(head);
+  auto r3r_self_or_pair = [&](const Train *t) -> bool {
+      if (t == nullptr) return true;
+      if (t->First() == head) return true;
+      return r3r_pair != nullptr && t->First() == r3r_pair;
+  };
+  if (!r3r_self_or_pair(a) || !r3r_self_or_pair(b)) return false;
+  const bool r3r_self_at_a = (a != nullptr && a->First() == head);
+  const bool r3r_self_at_b = (b != nullptr && b->First() == head);
+  return r3r_self_at_a || r3r_self_at_b;
+  ```
+
+  | a（一端） | b（另一端） | 结果 |
+  |---|---|---|
+  | 自己 | 伙伴 | **放行（本次修复）** |
+  | 自己 | 无人 | 放行（原有） |
+  | 伙伴 | 无人 / 伙伴 | 交 `CouplePartner` 豁免（原有分工） |
+  | 自己 / 伙伴 | 第三方 | **拦**（第 542 轮防撞不回退） |
+  | 无人 | 无人 | 上方库内特判 / 拦（原有） |
+
+  刻意不改 `R3RReservationHeldByCouplePartner()`：两条豁免职责分离，同时改无法归因。
+- **构建**：手工 INCLUDE/LIB + 直接 ninja，`[4/5] pbs.cpp.obj → [5/5] Linking`、`RC=0`、
+  0 错 0 警；`src\pbs.cpp` 22:58:06 → obj 22:59:13 → `build\openttd.exe` 23:01:12
+  （53,368,320 B）；`read_lints` 0；`build\R3R_incbuild.done` = `EXIT_CODE=0`。
+  发布树未编（v1.0.9gama 不含本修复）。
+- **复测判据**：①路点掉头后走出路点格能继续前进，不再"速度正常但不动"；②掉头重铺的首段
+  （机车→车底）不再引发订位失败；③第三方长预留仍被拦住（防撞不回退）；④普通订单与车库型挂接
+  行为逐字不变；⑤库口预留（KI-561）行为不变。
+- **未确认**：U-545-1（是否叠加 `chosen_track` 跨格取轨问题，需 `CPL-RET`/`TRP` 行）；
+  U-545-2（硬防线"不动不清速"的观感兜底：是否在连续 N tick 失败时置 `Stuck`）；
+  U-545-3（`HeldByCouplePartner` 对"一端伙伴、一端没人"的覆盖）。
+- 取证与推导详见 `R3R_couple_waypoint_reverse_stall_round545_memo.md`。

@@ -2198,9 +2198,35 @@ static bool R3RReservationHeldBySelf(TileIndex tile, Track track)
 				}
 				return false;
 			}
-			if (a != nullptr && a->First() != head) return false;
-			if (b != nullptr && b->First() != head) return false;
-			return true;
+			/* R3R（第 545 轮, KI-769）：**一端是自己、另一端是配对伙伴，也算自己的位。**
+			 *
+			 * 现场（玩家 2026-12-07）：「列车在路点转头之后会正常铺设预留，但走行出路点格
+			 * 之后就突然不移动，但速度依然显示为正常移动时候的速度」。
+			 *
+			 * 病根：挂接预留天然是「机车段 + 车底段」首尾相接的一条连续链 —— 从机车要进的
+			 * 那一格往两头走，一端碰到本链（自己），另一端碰到配对车底（伙伴）。旧判据要求
+			 * **两端都必须是本链**，于是这种最常见的形态被当成"不是我的"；而
+			 * R3RReservationHeldByCouplePartner() 又要求"两头碰到的第一个车体都是伙伴"，
+			 * 碰到自己就否 —— 两条豁免同时落空 ⇒ TryReserveRailTrack() 报失败。
+			 *
+			 * 结合第 542 轮 KI-763 在 TrainController() 里新增的进格硬防线
+			 * （`if (!r3r_entry_reserved && r3r_couple_entry) return false;`），
+			 * 该失败表现为"每 tick 都不前进、却不清 cur_speed" ⇒ 速度表照常显示、车却钉住。
+			 *
+			 * 判据放宽为：两端只允许「本链 / 配对伙伴 / 无人」，且**至少一端必须是本链**
+			 * （纯伙伴的位仍交给 CouplePartner 豁免，不在这里吞掉）。
+			 * 第三方仍然一律拒绝 —— 第 542 轮的防撞语义不回退。 */
+			const Train *const r3r_pair = R3RGetCouplePairPartner(head);
+			auto r3r_self_or_pair = [&](const Train *t) -> bool {
+				if (t == nullptr) return true;
+				if (t->First() == head) return true;
+				return r3r_pair != nullptr && t->First() == r3r_pair;
+			};
+			if (!r3r_self_or_pair(a) || !r3r_self_or_pair(b)) return false;
+			/* 至少一端是自己：两端都是伙伴（或都没人）时交给另一条豁免/冲突处理。 */
+			const bool r3r_self_at_a = (a != nullptr && a->First() == head);
+			const bool r3r_self_at_b = (b != nullptr && b->First() == head);
+			return r3r_self_at_a || r3r_self_at_b;
 		}
 
 		case TileType::Station: {
