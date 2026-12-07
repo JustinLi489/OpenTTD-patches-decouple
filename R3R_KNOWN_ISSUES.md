@@ -30588,3 +30588,43 @@ liblzma 存档线程崩溃保留"同族内存破坏"判断，未单独证明；�
   ③路径放开后能自动续走、订单不丢；④普通订单与库内挂接逐字不变；⑤第 542 轮防撞语义保持；
   ⑥不引入分叉面。
 - 详见 `R3R_couple_stuck_state_flicker_round548_memo.md`。
+
+### 第 549 轮 · **KI-773：KI-772 未收口 —— 等待时仍在"等待空余轨道/准备起步"间闪烁并冒粒子**（高，已修 + 已编译，待实机复测）
+
+**玩家报告（原话）**：
+①「刚才的"列车等待时一直在"等待空余轨道"和"前往挂接但速度为0准备起步"之间切换状态，
+同时机车狂喷粒子特效……"问题依然存在」；
+②「请讲讲你改动了什么，先别编译，因为我看了你好像动了原生」；
+③「先把 ② 那句回退成 if (mark_stuck)吧，然后再编译」。
+
+- **KI-772 为何无效**：复核加在 `ChooseTrainTrack()` 的**函数出口**，而挂接订单在
+  `res_dest.okay == false` 的"半截预留"分支（`:17110` 一带）就 `return` 了
+  ⇒ **永远走不到出口**，那段复核对挂接是死代码。
+- **真正的谎报源头**：`:16566`（"预留有效且不长"的快速出口）**无条件**写
+  `result_flags |= CTTRF_RESERVATION_MADE;`，紧随的 `:16576` 只对**非挂接**订单收工返回
+  （KI-710 让挂接继续往下走）⇒ 挂接订单**带着成功标志**继续执行，最后在"半截预留"出口
+  `R3RMarkCouplePartialReserve(); return { best_track, result_flags };` 把它带出去 ——
+  一格没订也报成功。挂接的 Extend 是 dry_run（KI-711），`okay == false` 可能就是"一格没订"。
+- **后果链（与玩家描述逐字吻合）**：每 tick ①成功路径 `flags.Reset(Stuck)`（`:18287`）
+  ②界面变"准备起步"、加速一次 ⇒ **冒一次粒子** ③下一 tick KI-771 的闸再 `MarkTrainAsStuck`
+  ⇒ 回到"等待空余轨道" ⇒ 每 tick 一个来回。
+- **修法（仅 `src\train_cmd.cpp`，全部落在挂接守卫内）**：
+  1. `ChooseTrainTrack()` 之前新增 `static auto r3r_couple_has_reservation_ahead(const Train *)`
+     —— **只定义、不执行**（口径沿用 KI-479/771：`FollowTrainReservation(IgnoreLookahead)`
+     无预留时停在车头格）。
+  2. `R3RTakeSelfLock`（自锁交叉 = 物理不可达）出口补 `result_flags &= ~CTTRF_RESERVATION_MADE;`
+     （`if (mark_stuck)` 按玩家指示**保持原生写法**）。
+  3. "半截预留"出口：`if (!r3r_couple_has_reservation_ahead(consist))` ⇒ 清标志 + 撤预留 +
+     `MarkTrainAsStuck`。真存在半截预留时判据为真，行为与改动前逐字一致。
+- **按玩家质询撤掉的误改**：原先加在共用"真失败"出口（**非挂接**兜底）上的
+  `result_flags &= ~CTTRF_RESERVATION_MADE;` 已删除 —— 挂接在那个 `if` 里早已 return，
+  那行只对普通订单生效，与本次问题无关。**现在原生路径上一字未改。**
+- **构建**：前两次 `error C3861`（lambda 定义在第一个挂接 `if` 块内、使用点在另一块，
+  作用域不足），改为文件内 static lambda 后通过。最终 `[2/2] Linking`、`RC=0`、0 错 0 警；
+  `src\train_cmd.cpp` 00:35:56 → obj 00:36:17 → `build\openttd.exe`
+  **2026-12-08 00:38:28**（53,372,928 B）；`read_lints` 0；
+  `build\R3R_incbuild.done` = `EXIT_CODE=0`。发布树未编。
+- **复测判据**：①订不到路时界面稳定"等待空余轨道"、不切换、不冒粒子；②订得到路时行为不变；
+  ③路径放开后自动续走、订单不丢；④普通订单与库内挂接**逐字不变**（已撤掉误改的原生出口）；
+  ⑤第 542 轮防撞语义保持；⑥不引入分叉面。
+- 详见 `R3R_couple_stuck_flicker_round549_memo.md`。

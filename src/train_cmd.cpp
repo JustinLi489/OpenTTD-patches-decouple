@@ -16629,6 +16629,31 @@ static ChooseTrainTrackResult ChooseTrainTrack(Train *consist, const TileIndex t
 		}
 	}
 
+	/* R3R（第 549 轮, KI-773）：**"我手上到底有没有自己的预留"的唯一判据。**
+	 *
+	 * 玩家 2026-12-08（第二次反馈）：「列车等待时一直在"等待空余轨道"和"前往挂接但
+	 * 速度为0准备起步"之间切换状态，同时机车狂喷粒子特效……问题依然存在」。
+	 *
+	 * KI-772 只在函数**出口**复核了一处，漏掉了更早的地方：`:16566`（"预留有效且不长"
+	 * 的快速出口）无条件写 `CTTRF_RESERVATION_MADE`，而紧随其后的 `:16576` 只对
+	 * **非挂接**订单收工返回（KI-710 让挂接继续往下走）⇒ 挂接订单**带着别人的成功标志**
+	 * 继续执行，最后在 `res_dest.okay == false` 的"半截预留"分支直接
+	 * `return { best_track, result_flags };` —— 一格没订也报成功。
+	 * ⇒ `R3RTryPathReserveCore()` 每 tick 走成功路径、`flags.Reset(Stuck)`、车加速一次
+	 * （**冒一次粒子**），下一 tick KI-771 的闸再停一次 ⇒ 每 tick 闪烁。
+	 *
+	 * 修法：把判据做成一个 lambda，在**每一个挂接出口**都用它核对，而不是只堵一处。
+	 * 口径沿用 KI-479 / KI-771：`FollowTrainReservation(IgnoreLookahead)` 在没有预留时
+	 * 停在车头格。只读、幂等。
+	 *
+	 * **只定义、不执行**：调用点全部落在挂接守卫之内，普通订单的行为与此函数无关。 */
+	static auto r3r_couple_has_reservation_ahead = [](const Train *consist) -> bool {
+		const Train *const front = consist->GetMovingFront();
+		if (front == nullptr) return false;
+		const PBSTileInfo own = FollowTrainReservation(const_cast<Train *>(consist), nullptr, FollowTrainReservationFlag::IgnoreLookahead);
+		return own.tile != front->tile;
+	};
+
 	if (consist->current_order.IsType(OT_GOTO_COUPLE) && !r3r_couple_depot) {
 		/* R3R (第 386 轮, KI-551): 「等待区路点预留截断」已整机制删除。
 		 *
@@ -17081,6 +17106,10 @@ const Track r3r_same_tile = FindFirstTrack(tracks);
 			extern bool R3RTakeSelfLock(VehicleID veh, TileIndex *tile);
 			TileIndex r3r_selflock_tile = INVALID_TILE;
 			if (R3RTakeSelfLock(consist->index, &r3r_selflock_tile)) {
+				/* R3R（第 549 轮, KI-773）：不可达 ⇒ 不算成功（见下方同一说明）。
+				 * `mark_stuck` 判据保持原生写法不变 —— 本轮只处理"谎报成功"，
+				 * 不夹带"在动的车也标卡住"这类额外行为变化。 */
+				result_flags &= ~CTTRF_RESERVATION_MADE;
 				FreeTrainTrackReservation(consist, origin.tile, origin.trackdir);
 				if (mark_stuck) MarkTrainAsStuck(consist);
 				return { best_track, result_flags };
@@ -17107,6 +17136,18 @@ const Track r3r_same_tile = FindFirstTrack(tracks);
 				* 回溯撞上等待车底造成的误判，CPL-RES-OK booked=3 才是真正的订主=本车）。记一笔，
 				* 让下一次出库尝试认得出"库口那格是我自己的"。 */
 				R3RMarkCouplePartialReserve(consist);
+				/* R3R（第 549 轮, KI-773）：**这个出口也必须核实"真的订到位了"。**
+				 *
+				 * 它是 `result_flags` 被上游 `:16566` 写过 `CTTRF_RESERVATION_MADE` 之后
+				 * 最容易走到的提前返回（`res_dest.okay == false` 的"半截预留"分支）：
+				 * 挂接的 Extend 是 dry_run，`okay == false` 完全可能是"一格都没订上"。
+				 * 不核实就照样报成功 ⇒ 每 tick 清一次 `Stuck` ⇒ 界面闪烁 + 冒粒子。
+				 * 真存在半截预留时判据为真，行为与改动前逐字一致。 */
+				if (!r3r_couple_has_reservation_ahead(consist)) {
+					result_flags &= ~CTTRF_RESERVATION_MADE;
+					FreeTrainTrackReservation(consist, origin.tile, origin.trackdir);
+					MarkTrainAsStuck(consist);
+				}
 				return { best_track, result_flags };
 		}
 		if (mark_stuck) MarkTrainAsStuck(consist);
