@@ -50,12 +50,15 @@ TEMP/TMP= D:\temp_ltcg
 ninja -C build-release -j2 openttd.exe
 ```
 
-- 结果：`RC=0`、0 错误 0 警告；`build-release\openttd.exe` 体积见 §五
-  （约 24 MB ⇒ LTCG 生效；未生效的形态是 30 MB 级）。
+- 结果：`[6/6] Linking CXX executable openttd.exe`、`RC=0`、0 错误 0 警告；
+  `build-release\openttd.exe` **23,991,296 B**（≈24 MB ⇒ **LTCG 生效**；未生效的形态是 30 MB 级）。
+- `rev.cpp` 自证：`_openttd_revision[] = "R3R-v1.0.9delta"`、
+  `_openttd_revision_hash[] = "21df56990b0eea2e06c387506cbf246c8ad05eaf"`（= 标签提交）、
+  `_revision_modified = 0`、`_revision_tagged = 1`。
 
 ## 四、发布版自证
 
-- 二进制版本区形如 `R3R-v1.0.9delta\0\0` 且该区域**无非 ASCII 字节**。
+- 二进制版本区 `R3R-v1.0.9delta\0` 且该区域**无非 ASCII 字节**（实测 `nonascii: False`）。
 - 探针全清（`R3R_debug.log` / `CPL-SCAN` / `FOLDCHK` / `LOCO-MOVE` / `RESV-NOBOOK` /
   `DISP-POOL` 均 0 命中）。
 - 资源 `FileVersion` / `ProductVersion` = `R3R-v1.0.9delta`。
@@ -68,7 +71,12 @@ ninja -C build-release -j2 openttd.exe
   只替换 `openttd.exe` 与 `lang\*.lng`（66 个，取自 `build-release\lang\`），
   其余条目（含玩家自加的 `R3R教程.pptx`）原样保留。
 - 包内根目录随版本改名：`OpenTTD-R3R-v1.0.9gama\` → `OpenTTD-R3R-v1.0.9delta\`。
-- 新包：**`R3R-v1.0.9delta-win64-2026-12-08.zip`**（体积/sha256 见交付时报告）。
+- 新包：**`R3R-v1.0.9delta-win64-2026-12-08.zip`**
+  **17,421,390 B** / `sha256 bf30f6dcce8ad6acee73dc7415cb2a0c9767e2ed2fea55ec92888016e493bd00`。
+  - **142 条目**、`testzip()` = None、66 个 `lng`、包内根目录 `OpenTTD-R3R-v1.0.9delta\`、
+    包内 `openttd.exe` 与构建树**逐字节相同**、`R3R教程.pptx` 保留。
+  - 解压实跑：`Starting dedicated server, version R3R-v1.0.9delta`，
+    无 `No available language packs`（KI-722 未复发）。
 - 按玩家「覆写到 gama 的压缩包」的口径：**`R3R-v1.0.9gama-win64-2026-12-07.zip` 已删除**，
   工作区只留本包。回退旧版用标签 `R3R-v1.0.9gama` 重编即可。
 

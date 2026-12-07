@@ -30650,8 +30650,15 @@ liblzma 存档线程崩溃保留"同族内存破坏"判断，未单独证明；�
   —— 订不到路时第 0 tick 停住；等待时不再在"等待空余轨道/准备起步"间每 tick 闪烁，
   机车不再狂喷粒子。
 - **编译**：手工 INCLUDE/LIB + 直接 ninja（`R3R_release_build.cmd` 的 vcvars64/沙箱问题未变），
-  `RC=0`、0 错 0 警、约 24 MB（LTCG 生效）、发布树自证见 `R3R_release_v109delta_20261208_memo.md`。
+  `[6/6] Linking`、`RC=0`、0 错 0 警、`build-release\openttd.exe` **23,991,296 B**
+  （LTCG 生效）；`rev.cpp` 的 `_openttd_revision_hash = 21df56990b…`（= 标签提交）；
+  二进制版本区纯 ASCII、探针全 0、资源 `FileVersion`/`ProductVersion` = `R3R-v1.0.9delta`。
 - **包**：以 gama 包为基底逐条目重写（只换 `openttd.exe` + 66 个 `lang\*.lng`，
-  其余含 `R3R教程.pptx` 保留），包内根目录 → `OpenTTD-R3R-v1.0.9delta\`；
-  新包 `R3R-v1.0.9delta-win64-2026-12-08.zip`，**gama 包已按"覆写"口径删除**。
+  其余含 `R3R教程.pptx` 保留），包内根目录 → `OpenTTD-R3R-v1.0.9delta\`。
+  新包 **`R3R-v1.0.9delta-win64-2026-12-08.zip`** 17,421,390 B /
+  `sha256 bf30f6dcce8ad6acee73dc7415cb2a0c9767e2ed2fea55ec92888016e493bd00`；
+  142 条目、`testzip()` = None、66 `lng`、包内 exe 与构建树逐字节相同。
+  解压实跑首行 `Starting dedicated server, version R3R-v1.0.9delta`，无语言包缺失。
+  **gama 包 `R3R-v1.0.9gama-win64-2026-12-07.zip` 已按"覆写"口径删除**，
+  工作区只留本包（回退用标签 `R3R-v1.0.9gama` 重编）。
 - **未做**：`git push`（含标签）、双端联机实测。
