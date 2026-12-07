@@ -97,12 +97,35 @@ if (consist->current_order.IsType(OT_GOTO_COUPLE) && !consist->current_order.Get
 刻意不做：不把这道闸套到全部订单上（会改变原生对"非 PBS 单格预订"的既有行为）；
 不改 `ChooseTrainTrack()` 里已有的各出口处置。
 
+## 五之三、续修（玩家 2026-12-07 第二次反馈）
+
+**玩家原话**：「我注意到路点转头但订不到路的挂接机车现在会等两tick然后走一小段路，
+等两tick然后走一小段路。或许你应该让订不到路的列车第0tick就mark as stuck」
+
+上一版的两个缺陷：
+1. **2 tick 迟滞**让车在等待期里照常推进 ⇒ "停两 tick → 蠕行一小段 → 再停两 tick"；
+2. **mark 之后仍然执行 `TrainController()`** ⇒ 即使这一 tick 刚标卡住，还会再挪一格。
+
+修正：
+- 迟滞删除（`r3r_nores_miss` 计数整体移除，不残留状态）；
+- 一读到"前方没有本链的预留"就 `MarkTrainAsStuck(consist)`，**紧接着 `return true`**，
+  本 tick 不再执行 `TrainController()`。
+
+为什么不误伤正常车：这道检查在 `TrainController()` **之前**，而正常 PBS 车每 tick 都在
+`TrainController()` 里把预留续到前方，进入移动分支时读数本就领先车头格。真正读到
+"等于车头格"的只有两种：①完全没有预留（要抓的）；②刚进移动分支、预留还没铺的瞬间 ——
+那正是原生 `CHANGED_NORMAL_TO_PBS_BLOCK` 也要停住的形态。若某条路真把正常车误停，
+它会在下一次 stuck 重试时自己走起来（订单不丢），可见、可复现、可再修，
+比"静默蠕行"好排查。
+
 ## 五之二、构建状态
 
-- `train_cmd.cpp` **编译通过**：`RC=0`、0 错误 0 警告，obj 23:33:26（13,501,730 B）。
-- **链接被阻塞**：`LINK : fatal error LNK1168: 无法打开 openttd.exe 进行写入` ——
-  游戏正在运行（`openttd.exe` PID 32400）。按规矩**不强杀玩家的游戏**，
-  关闭游戏后重跑即可（`R3R_fullbuild.cmd inc` 或手工 ninja）。
+- 第一版（2 tick 迟滞）编译通过但链接被运行中的游戏挡住（`LNK1168`）。
+- 第 0 tick 版：游戏已关闭，完整编译并链接成功 ——
+  `[5/5] Linking CXX executable openttd.exe`、`RC=0`、0 错误 0 警告；
+  `src\train_cmd.cpp` 00:02:58 → obj 00:03:50 → `build\openttd.exe`
+  **2026-12-08 00:04:58**（53,371,904 B）；`read_lints` 0；
+  `build\R3R_incbuild.done` = `EXIT_CODE=0`。发布树未编。
 
 ## 六、复测判据
 
@@ -112,10 +135,9 @@ if (consist->current_order.IsType(OT_GOTO_COUPLE) && !consist->current_order.Get
 
 ## 六、复测判据
 
-1. 正判据：路点掉头后订不到路的挂接机车**在 2 tick 内停住**（速度归零），
-   界面显示"等待空余轨道"，不再零预留前进。
-2. 正判据：订得到路时**不受影响** —— 沿自己的预留正常走完全程、不出现"每段末减速再起步"
-   （滞后 2 tick 就是为这一条留的余量）。
+1. 正判据：路点掉头后订不到路的挂接机车**当 tick 就停住**（速度归零），
+   不再出现"停两 tick → 蠕行一小段"的抖动；界面显示"等待空余轨道"。
+2. 正判据：订得到路时**不受影响** —— 沿自己的预留正常走完全程、不出现"每段末减速再起步"。
 3. 正判据：停住后路径放开（第三方车走开/信号转绿）⇒ stuck 重试自动订路，车自己继续走，
    订单不丢。
 4. 负判据：普通订单（非挂接）与库内挂接的速度/预留/卡住语义逐字不变。

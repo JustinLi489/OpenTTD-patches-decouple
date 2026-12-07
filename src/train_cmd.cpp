@@ -23568,22 +23568,38 @@ static bool TrainLocoHandler(Train *consist, bool mode)
 		 *
 		 * 判据用的是 KI-479 那套已被验证的"手上有预留"口径
 		 * （`FollowTrainReservation(IgnoreLookahead)`：无预留时它停在车头格）。
-		 * 滞后一 tick 是必要的：走到预留末端的下一 tick 才会续订，那一瞬间读数会短暂
-		 * 等于车头格，立刻判会打断 KI-719 修好的"达速"。滞后状态是同步状态的纯函数
-		 * （同 tick、同车、同订单 ⇒ 两端读数一致），不引入分叉面。
+		 *
+		 * R3R（第 547 轮续, KI-771 修正，玩家 2026-12-07 原话）：
+		 * 「路点转头但订不到路的挂接机车现在会等两tick然后走一小段路，等两tick然后
+		 *  走一小段路。或许你应该让订不到路的列车第0tick就mark as stuck」
+		 *
+		 * 上一版要求"连续 2 tick"才动手，理由是想避开"走到预留末端的那一 tick 读数
+		 * 短暂等于车头格、下一 tick 才续订"的常态。实测代价太大：两 tick 的迟滞期里
+		 * 车照常推进，于是变成"停两 tick → 蠕行一小段 → 再停两 tick"的抖动，
+		 * 而且 `mark` 之后本 tick 仍会执行 `TrainController()`，还要再挪一格。
+		 *
+		 * 现在按玩家口径改成**第 0 tick**：
+		 *   - 一读到"前方没有本链的预留"就 `MarkTrainAsStuck()`（置 Stuck + 清速）；
+		 *   - **紧接着 `return true`**，本 tick 的 `TrainController()` 一律不执行
+		 *     ⇒ 不再"mark 了还挪一格"。
+		 *
+		 * 为什么去掉迟滞不会误伤正常车：这道检查在 `TrainController()` **之前**，
+		 * 而正常 PBS 车每 tick 都在 `TrainController()` 里把预留续到前方，所以进入
+		 * 移动分支时读数本就领先车头格。真正会读到"等于车头格"的只有两类：
+		 * ①完全没有预留（本轮要抓的）；②刚进入移动分支、预留还没铺的瞬间 ——
+		 * 那正是原生 `CHANGED_NORMAL_TO_PBS_BLOCK` 分支也要停住的形态，停住正确。
+		 * 若某条路真的导致正常车被误停，它会在下一次 stuck 重试时自己走起来（订单不丢），
+		 * 属于可见、可复现、可再修的状态，比"静默蠕行"好排查。
 		 *
 		 * 只对非车库型挂接订单生效；普通订单与库内挂接逐字不变（原生那处守卫仍然管着它们）。 */
 		if (consist->current_order.IsType(OT_GOTO_COUPLE) && !consist->current_order.GetCoupleIsDepot() &&
 				consist->cur_speed > 0) {
-			static std::unordered_map<uint32_t, uint8_t> r3r_nores_miss;
 			const Train *const r3r_nr_front = consist->GetMovingFront();
 			const PBSTileInfo r3r_nr_own = FollowTrainReservation(consist, nullptr, FollowTrainReservationFlag::IgnoreLookahead);
 			if (r3r_nr_front != nullptr && r3r_nr_own.tile == r3r_nr_front->tile) {
-				uint8_t &miss = r3r_nores_miss[consist->index.base()];
-				if (miss < 2) miss++;
-				if (miss >= 2) MarkTrainAsStuck(consist);
-			} else {
-				r3r_nores_miss.erase(consist->index.base());
+				/* 第 0 tick 就停：本 tick 不再推进任何一格。 */
+				MarkTrainAsStuck(consist);
+				return true;
 			}
 		}
 		/* Loop until the train has finished moving. */

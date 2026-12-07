@@ -30523,34 +30523,38 @@ liblzma 存档线程崩溃保留"同族内存破坏"判断，未单独证明；�
   ④普通订单语义逐字不变；⑤第 542 轮防撞语义保持；⑥联机不新增存档字段。
 - 详见 `R3R_couple_noreserve_still_moving_round546_memo.md`（§三 原生基准 / §四 根因 / §五 修法）。
 
-### 第 547 轮 · **KI-771：路点掉头后订不到路的挂接机车仍然不停住 —— 补原生那道"无预留不许走"的不变量闸**（高，已修，编译通过；链接待关游戏）
+### 第 547 轮 · **KI-771：路点掉头后订不到路的挂接机车不停住 —— 补原生"无预留不许走"的不变量闸（第 0 tick 版）**（高，已修 + 已编译，待实机复测）
 
-**玩家报告（原话）**：「我注意到路点转头但订不到路的挂接机车还是会不停住」。
-（前情：第 546 轮 KI-770 已把 `ChooseTrainTrack()` 谎报 `CTTRF_RESERVATION_MADE`
-与进格守卫静默冻住改成 `MarkTrainAsStuck`，实测仍不停住。）
+**玩家报告（原话）**：
+①「我注意到路点转头但订不到路的挂接机车还是会不停住」；
+②「我注意到路点转头但订不到路的挂接机车现在会等两tick然后走一小段路，等两tick然后走一小段路。
+或许你应该让订不到路的列车第0tick就mark as stuck」。
 
-- **原生做法是一条不变量，不是散补丁**：`TrainController()` 里
-  `TrainMovedChangeSignal()` 返回 `CHANGED_NORMAL_TO_PBS_BLOCK`（进入一个自己完全没有
-  预留的 PBS 段）时执行
+- **原生做法是一条不变量，不是散补丁**：`TrainController()` 里 `TrainMovedChangeSignal()`
+  返回 `CHANGED_NORMAL_TO_PBS_BLOCK`（进入一个自己完全没有预留的 PBS 段）时执行
   `if ((!HasReservedTracks && !TryReserveRailTrack) || !TryPathReserve) MarkTrainAsStuck(first);`
   （`src\train_cmd.cpp:21860` 一带）—— **不依赖具体哪个寻路出口失败**。
-- **根因**：挂接路径绕过了这道闸。KI-770 只补了 `res_dest` 无效与进格订位失败两处，
-  仍有组合能"零预留继续开"（例如 `res_dest` 有效但 `okay` 为假时，走到末尾被
-  `result_flags |= CTTRF_RESERVATION_MADE;` 顺手盖上）。⇒ 不能继续逐个出口补。
+- **根因**：挂接路径绕过了这道闸；KI-770 只补了 `res_dest` 无效与进格订位失败两个出口，
+  仍有组合能"零预留继续开"（例如 `res_dest` 有效但 `okay` 为假，走到末尾被
+  `result_flags |= CTTRF_RESERVATION_MADE;` 顺手盖上）。⇒ 逐个出口补必然漏。
 - **修法（仅 `src\train_cmd.cpp`）**：在 `TrainLocoHandler()` 移动分支内、
-  `TrainController()` 循环之前补一道同构兜底闸：
-  非车库型 `OT_GOTO_COUPLE` + 正在动，若**连续 2 tick** 读不到"前方属于本链的预留"
-  （判据复用 KI-479 已验证的 `FollowTrainReservation(IgnoreLookahead)`：无预留时停在车头格）
-  ⇒ `MarkTrainAsStuck(consist)`。
-  - 滞后 2 tick 是为了不打断"走到预留末端→下一 tick 续订"的常态（KI-719 的达速）。
-  - `miss` 计数是同步状态的纯函数（同 tick/同车/同订单 ⇒ 两端一致），不进存档、
-    不引入分叉面。
-  - 作用域仅"非车库型挂接 + 正在动"，普通订单与库内挂接逐字不变。
-- **构建**：`train_cmd.cpp` **编译通过**（`RC=0`、0 错 0 警，obj 23:33:26 / 13,501,730 B）。
-  **链接阻塞**：`LNK1168 无法打开 openttd.exe 进行写入` —— 游戏正在运行（PID 32400），
-  按规矩不强杀；**关闭游戏后重跑 `R3R_fullbuild.cmd inc` 即可产出 exe**。
-  发布树未编。
-- **复测判据**：①订不到路的挂接机车 2 tick 内停住并显示"等待空余轨道"；
-  ②订得到路时不受影响（不出现"每段末减速再起步"）；③路径放开后 stuck 重试自动续走、订单不丢；
-  ④普通订单与库内挂接行为逐字不变；⑤第 542 轮防撞语义保持；⑥联机不引入分叉面。
-- 详见 `R3R_couple_waypoint_noreserve_not_stopping_round547_memo.md`（§三 取证 / §五 修法）。
+  `TrainController()` 循环之前补一道同构兜底闸 —— 非车库型 `OT_GOTO_COUPLE` + 正在动，
+  若 `FollowTrainReservation(IgnoreLookahead)` 报告"前方没有本链的预留"
+  （判据复用 KI-479 已验证口径：无预留时它停在车头格）⇒
+  **当 tick `MarkTrainAsStuck(consist)` 并 `return true`**，本 tick 不再推进任何一格。
+- **第一版（2 tick 迟滞）已作废**：迟滞期里车照常推进、且 mark 后仍执行
+  `TrainController()` 再挪一格 ⇒ 玩家实测"停两 tick → 蠕行一小段 → 再停两 tick"。
+  第 0 tick 版删掉了 `r3r_nores_miss` 计数（不残留状态）。
+- **不误伤正常车的理由**：检查在 `TrainController()` **之前**，正常 PBS 车每 tick 都在
+  `TrainController()` 里把预留续到前方，进入移动分支时读数本就领先车头格。会读到
+  "等于车头格"的只有：①完全没有预留（要抓的）；②刚进移动分支、预留未铺的瞬间
+  （正是原生 `CHANGED_NORMAL_TO_PBS_BLOCK` 也要停的形态）。若真误停，stuck 重试会
+  让它自己走起来（订单不丢），可见可复现。
+- **构建**：`[5/5] Linking CXX executable openttd.exe`、`RC=0`、0 错 0 警；
+  `src\train_cmd.cpp` 00:02:58 → obj 00:03:50 → `build\openttd.exe`
+  **2026-12-08 00:04:58**（53,371,904 B）；`read_lints` 0；
+  `build\R3R_incbuild.done` = `EXIT_CODE=0`。发布树未编。
+- **复测判据**：①订不到路时**当 tick 停住**，不再"停两 tick → 蠕行"；②订得到路时不受影响
+  （不出现每段末减速再起步）；③停住后路径放开 ⇒ stuck 重试自动续走、订单不丢；
+  ④普通订单与库内挂接行为逐字不变；⑤第 542 轮防撞语义保持；⑥不引入分叉面。
+- 详见 `R3R_couple_waypoint_noreserve_not_stopping_round547_memo.md`（§三 取证 / §五 修法 / §五之三 续修）。
