@@ -23546,6 +23546,46 @@ static bool TrainLocoHandler(Train *consist, bool mode)
 				FillTrainReservationLookAhead(consist);
 			}
 		}
+		/* R3R（第 547 轮, KI-771）：**没有自己的预留就不许带着速度前进 —— 照抄原生不变量。**
+		 *
+		 * 玩家 2026-12-07：「路点转头但订不到路的挂接机车还是会不停住」。
+		 *
+		 * 原生把"订不到路 ⇒ 停住"写成了一条不变量，而不是散落在各出口的补丁：
+		 * `TrainController()` 里 `TrainMovedChangeSignal()` 返回 `CHANGED_NORMAL_TO_PBS_BLOCK`
+		 * （= 进入一个自己完全没有预留的 PBS 段）时，
+		 *
+		 *     if ((!HasReservedTracks(gp.new_tile, v->track) &&
+		 *          !TryReserveRailTrack(gp.new_tile, FindFirstTrack(v->track))) ||
+		 *         !TryPathReserve(first)) {
+		 *         MarkTrainAsStuck(first);
+		 *     }
+		 *
+		 * 见本文件 :21860 一带。挂接路径上有若干出口绕过了这条不变量（KI-770 只补了
+		 * `res_dest` 无效与进格订位失败两处，仍有别的组合能"零预留继续开"），
+		 * 所以这里按玩家要求补一条与原生意图同构的兜底：
+		 *
+		 * **连续 2 tick 都读不到「前方属于本链的预留」⇒ 按原生处置停下。**
+		 *
+		 * 判据用的是 KI-479 那套已被验证的"手上有预留"口径
+		 * （`FollowTrainReservation(IgnoreLookahead)`：无预留时它停在车头格）。
+		 * 滞后一 tick 是必要的：走到预留末端的下一 tick 才会续订，那一瞬间读数会短暂
+		 * 等于车头格，立刻判会打断 KI-719 修好的"达速"。滞后状态是同步状态的纯函数
+		 * （同 tick、同车、同订单 ⇒ 两端读数一致），不引入分叉面。
+		 *
+		 * 只对非车库型挂接订单生效；普通订单与库内挂接逐字不变（原生那处守卫仍然管着它们）。 */
+		if (consist->current_order.IsType(OT_GOTO_COUPLE) && !consist->current_order.GetCoupleIsDepot() &&
+				consist->cur_speed > 0) {
+			static std::unordered_map<uint32_t, uint8_t> r3r_nores_miss;
+			const Train *const r3r_nr_front = consist->GetMovingFront();
+			const PBSTileInfo r3r_nr_own = FollowTrainReservation(consist, nullptr, FollowTrainReservationFlag::IgnoreLookahead);
+			if (r3r_nr_front != nullptr && r3r_nr_own.tile == r3r_nr_front->tile) {
+				uint8_t &miss = r3r_nores_miss[consist->index.base()];
+				if (miss < 2) miss++;
+				if (miss >= 2) MarkTrainAsStuck(consist);
+			} else {
+				r3r_nores_miss.erase(consist->index.base());
+			}
+		}
 		/* Loop until the train has finished moving. */
 		for (;;) {
 			j -= adv_spd;
