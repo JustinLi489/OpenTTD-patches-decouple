@@ -202,6 +202,7 @@ enum TraceRestrictItemType : uint8_t {
 	TRIT_SPEED_ADAPTATION_CONTROL = 53,   ///< Control speed adaptation
 	TRIT_SIGNAL_MODE_CONTROL      = 54,   ///< Control signal modes
 	TRIT_SLOT_GROUP               = 55,   ///< Slot group operation
+	TRIT_MOVING_BLOCK             = 56,   ///< Moving block section start (R3R)
 
 	/* space up to 63 */
 };
@@ -323,6 +324,18 @@ enum TraceRestrictLongReserveValueField : uint8_t {
 	TRLRVF_LONG_RESERVE                 = 0,     ///< Long reserve
 	TRLRVF_CANCEL_LONG_RESERVE          = 1,     ///< Cancel long reserve
 	TRLRVF_LONG_RESERVE_UNLESS_STOPPING = 2,     ///< Long reserve (unless passed stop)
+};
+
+/**
+ * TraceRestrictItem value field, for TRIT_MOVING_BLOCK
+ *
+ * R3R: marks a PBS signal as the start of a moving block section. Only valid on
+ * one-way PBS signals, and only with realistic braking enabled; both are checked
+ * when the instruction is inserted and again when it is executed.
+ */
+enum TraceRestrictMovingBlockValueField : uint8_t {
+	TRMBVF_MOVING_BLOCK_START           = 0,     ///< Start of a moving block section
+	TRMBVF_CANCEL_MOVING_BLOCK          = 1,     ///< Cancel moving block section start
 };
 
 /**
@@ -805,6 +818,7 @@ enum TraceRestrictProgramResultFlags : uint16_t {
 	TRPRF_SIGNAL_MODE_NORMAL      = 1 << 11, ///< Combined normal/shunt signal mode control: normal
 	TRPRF_SIGNAL_MODE_SHUNT       = 1 << 12, ///< Combined normal/shunt signal mode control: shunt
 	TRPRF_REVERSE_AT              = 1 << 13, ///< Reverse at PBS signal is set
+	TRPRF_MOVING_BLOCK            = 1 << 14, ///< Moving block section start is set (R3R)
 };
 DECLARE_ENUM_AS_BIT_SET(TraceRestrictProgramResultFlags)
 
@@ -837,6 +851,7 @@ enum TraceRestrictProgramActionsUsedFlags : uint32_t {
 	TRPAUF_COUNTER_CONDITIONALS   = 1 << 21, ///< Counter conditionals are present
 	TRPAUF_IS_BACKUP              = 1 << 22, ///< This program is a backup
 	TRPAUF_DRIVE_DIR_CONDITIONALS = 1 << 23, ///< Driving direction conditionals are present
+	TRPAUF_MOVING_BLOCK           = 1 << 24, ///< Moving block section start action is present (R3R)
 };
 DECLARE_ENUM_AS_BIT_SET(TraceRestrictProgramActionsUsedFlags)
 
@@ -1086,6 +1101,7 @@ enum TraceRestrictValueType : uint8_t {
 	TRVT_TILE_INDEX_THROUGH,       ///< takes a TileIndex in the next item slot (passes through)
 	TRVT_LABEL_INDEX,              ///< takes a label ID
 	TRVT_ORDER_STOP_LOCATION,      ///< takes an OrderStopLocation
+	TRVT_MOVING_BLOCK,             ///< takes a TraceRestrictMovingBlockValueField (R3R)
 };
 
 /**
@@ -1282,6 +1298,10 @@ inline TraceRestrictTypePropertySet GetTraceRestrictTypeProperties(TraceRestrict
 
 			case TRIT_LONG_RESERVE:
 				out.value_type = TRVT_LONG_RESERVE;
+				break;
+
+			case TRIT_MOVING_BLOCK:
+				out.value_type = TRVT_MOVING_BLOCK;
 				break;
 
 			case TRIT_WAIT_AT_PBS:

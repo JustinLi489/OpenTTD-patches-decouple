@@ -34,6 +34,8 @@
 #include "date_func.h"
 #include "strings_func.h"
 #include "programmable_signals_cmd.h"
+#include "settings_type.h"
+#include "signal_func.h"
 #include "3rdparty/cpp-btree/btree_map.h"
 
 #include "table/strings.h"
@@ -987,12 +989,31 @@ void TraceRestrictProgram::Execute(const Train *v, const TraceRestrictProgramInp
 						}
 						break;
 
+					/* R3R: moving block section start. The flag is only ever consulted by
+					 * the reservation walk, and every consumer re-checks the conditions
+					 * below (see HasMovingBlockStartOnTrackdir in train_cmd.cpp), because
+					 * a program can be shared onto a signal where it does not apply. */
+					case TRIT_MOVING_BLOCK:
+						switch (static_cast<TraceRestrictMovingBlockValueField>(item.GetValue())) {
+							case TRMBVF_MOVING_BLOCK_START:
+								out.flags |= TRPRF_MOVING_BLOCK;
+								break;
+
+							case TRMBVF_CANCEL_MOVING_BLOCK:
+								out.flags &= ~TRPRF_MOVING_BLOCK;
+								break;
+
+							default:
+								NOT_REACHED();
+								break;
+						}
+						break;
+
 					case TRIT_WAIT_AT_PBS:
 						switch (static_cast<TraceRestrictWaitAtPbsValueField>(item.GetValue())) {
 							case TRWAPVF_WAIT_AT_PBS:
 								out.flags |= TRPRF_WAIT_AT_PBS;
 								break;
-
 							case TRWAPVF_CANCEL_WAIT_AT_PBS:
 								out.flags &= ~TRPRF_WAIT_AT_PBS;
 								break;
@@ -1711,6 +1732,21 @@ CommandCost TraceRestrictProgram::Validate(const std::span<const TraceRestrictPr
 					actions_used_flags |= TRPAUF_LONG_RESERVE;
 					break;
 
+				case TRIT_MOVING_BLOCK:
+					switch (static_cast<TraceRestrictMovingBlockValueField>(item.GetValue())) {
+						case TRMBVF_MOVING_BLOCK_START:
+							actions_used_flags |= TRPAUF_MOVING_BLOCK;
+							break;
+
+						case TRMBVF_CANCEL_MOVING_BLOCK:
+							if (condstack.empty()) actions_used_flags &= ~TRPAUF_MOVING_BLOCK;
+							break;
+
+						default:
+							return unknown_instruction();
+					}
+					break;
+
 				case TRIT_WAIT_AT_PBS:
 					switch (static_cast<TraceRestrictWaitAtPbsValueField>(item.GetValue())) {
 						case TRWAPVF_WAIT_AT_PBS:
@@ -2032,6 +2068,7 @@ void SetTraceRestrictValueDefault(TraceRestrictInstructionItemRef item, TraceRes
 		case TRVT_TILE_INDEX_THROUGH:
 		case TRVT_RESERVE_THROUGH:
 		case TRVT_LONG_RESERVE:
+		case TRVT_MOVING_BLOCK:
 		case TRVT_WEIGHT:
 		case TRVT_POWER:
 		case TRVT_FORCE:
@@ -2653,6 +2690,26 @@ CommandCost CmdProgramSignalTraceRestrict(DoCommandFlags flags, TileIndex tile, 
 	if (type == TRDCT_INSERT_ITEM || type == TRDCT_MODIFY_ITEM) {
 		const TraceRestrictInstructionItem item(data);
 		switch (GetTraceRestrictTypeProperties(item).value_type) {
+			/* R3R: a moving block section start may only be placed on a one-way PBS
+			 * signal, and only with realistic braking enabled. This check is the
+			 * player-visible one (the GUI shows the returned string in a red box);
+			 * because a program can be shared or copied onto another signal, every
+			 * consumer re-checks the same two conditions at execution time. */
+			case TRVT_MOVING_BLOCK:
+				if (_settings_game.vehicle.train_braking_model != TBM_REALISTIC) {
+					return CommandCost(STR_ERROR_MOVING_BLOCK_NEEDS_REALISTIC_BRAKING);
+				}
+				if (GetTileType(tile) != TileType::Railway) {
+					return CommandCost(STR_ERROR_MOVING_BLOCK_NEEDS_ONE_WAY_PBS);
+				}
+				if (GetRailTileType(tile) != RailTileType::Signals) {
+					return CommandCost(STR_ERROR_MOVING_BLOCK_NEEDS_ONE_WAY_PBS);
+				}
+				if (!IsPbsSignal(GetSignalType(tile, track)) || !IsOnewaySignal(GetSignalType(tile, track))) {
+					return CommandCost(STR_ERROR_MOVING_BLOCK_NEEDS_ONE_WAY_PBS);
+				}
+				break;
+
 			case TRVT_SLOT_INDEX:
 			case TRVT_SLOT_INDEX_INT:
 				if (item.GetValue() != INVALID_TRACE_RESTRICT_SLOT_ID) {

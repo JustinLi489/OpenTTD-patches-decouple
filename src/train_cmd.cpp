@@ -53,6 +53,7 @@
 #include "bridge_signal_map.h"
 #include "scope_info.h"
 #include "scope.h"
+#include "debug.h"
 #include "core/checksum_func.hpp"
 #include "debug_dbg_assert.h"
 #include "debug_settings.h"
@@ -1603,6 +1604,39 @@ static void ApplyLookAheadItem(const Train *v, const TrainReservationLookAheadIt
 	}
 }
 
+/* R3R (第 564 轮, KI-782): 移动闭塞的授权曲线参数与共用辅助。
+ *
+ * 三个函数必须被两处同时使用：`AdvanceLookAheadPosition()` 里的**廉价预检**
+ * （判断这次位置更新要不要续订）与 `ExtendTrainReservation()` 里的**预算计算**
+ * （决定铺多少格）。两边公式必须逐字一致 —— 否则"预检说够、walk 说不够"（或反之）
+ * 会让续订要么空转、要么断供，退化成 KI-782 修的周期性掉速。
+ *
+ * 定义放在这里（`AdvanceLookAheadPosition` 之前），因为 `_r3r_moving_block` 那张表
+ * 在文件下方，`R3RMovingBlockNeedsExtend()` 只能前向声明、在状态块处定义。 */
+static const int R3R_MB_STEP_MIN = 32; ///< 授权速度最少领先量（内部速度单位 ≈ 20 km/h）
+
+/** R3R (KI-782): 授权速度相对当前速度的领先量 —— 随速度增长，最高 1/4 当前速度。 */
+static inline int R3RMBStepFor(const Train *v)
+{
+	return std::max<int>(R3R_MB_STEP_MIN, (int)v->cur_speed / 4);
+}
+
+/** R3R (KI-782): 本轮预算所依据的"目标速度"。上限用 cached_max_track_speed（不读 lookahead，无反馈环）。 */
+static inline int R3RMBRefSpeed(const Train *v)
+{
+	const int max_units = std::max<int>(1, (int)v->gcache.cached_max_track_speed);
+	return std::min<int>(max_units, std::max<int>(1, (int)v->cur_speed) + R3RMBStepFor(v));
+}
+
+/** R3R (KI-782): 安全余量折算成位置单位（直轨格基准 8）。 */
+static inline int64_t R3RMBMarginUnits()
+{
+	return (int64_t)std::min<int32_t>(16, _settings_game.vehicle.r3r_moving_block_margin) * 8;
+}
+
+/** R3R (KI-782): 定义在移动闭塞状态块处（那里能访问 `_r3r_moving_block`）。 */
+static bool R3RMovingBlockNeedsExtend(const Train *v);
+
 static void AdvanceLookAheadPosition(Train *v)
 {
 	v->lookahead->current_position++;
@@ -1645,7 +1679,29 @@ static void AdvanceLookAheadPosition(Train *v)
 		v->lookahead->items.pop_front();
 	}
 
-	if (v->lookahead->current_position == v->lookahead->next_extend_position) {
+	/* R3R (第 564 轮, KI-782): 移动闭塞的续订触发不能只用 `==`。
+	 *
+	 * 两个独立原因，任一都足以让续订几乎不发生：
+	 *  ① **跨步跳过**：`AdvanceLookAheadPosition()` 在移动循环里按**位置更新**调用
+	 *     （直轨每次 2 像素、对角 1 像素，见 `pbs.cpp:1185` 的 8/16），高速时一 tick
+	 *     内 `current_position` 会前进多步，精确相等 `== next` 会被整段跳过。
+	 *  ② **区间内无信号 ⇒ next 恒等于当前值**：`SetNextExtendPosition()`（`pbs.cpp:1360`）
+	 *     在没有前方信号时把 `next_extend_position` 设成 `current_position`，
+	 *     而它又只在续订分支内部被调用 ⇒ `next = current`，之后 `current` 只会更大，
+	 *     `==` **永不成立** ⇒ 整个区间里几乎只续订过一次。
+	 *
+	 * 只续订一次的直接后果就是玩家看到的锯齿：铺一次 → 开到末端被压速 →
+	 * `current > end + 8` 丢弃 lookahead（`:1612`）→ 重建后 `0 == 0` 再续订一次 → 循环。
+	 *
+	 * 修法：移动闭塞下允许 `>=` 触发，但先用 `R3RMovingBlockNeedsExtend()`
+	 * 做**廉价预检**（只在"真的不够长"时才走后面那段昂贵的
+	 * `FollowTrainReservation` + `VehicleOrderSaver` + `TryLongReserve...`）。
+	 * 固定闭塞仍走原来的 `==`，行为逐字不变。 */
+	bool r3r_extend_now = (v->lookahead->current_position == v->lookahead->next_extend_position);
+	if (!r3r_extend_now && v->lookahead->current_position >= v->lookahead->next_extend_position) {
+		r3r_extend_now = R3RMovingBlockNeedsExtend(v);
+	}
+	if (r3r_extend_now) {
 		SetTrainReservationLookaheadEnd(v);
 
 		/* This may clear the lookahead if it has become invalid */
@@ -4992,10 +5048,20 @@ CommandCost CmdMoveRailVehicle(DoCommandFlags flags, VehicleID src_veh, VehicleI
  * 换单不在这个名单里 —— 它的物理状态完全没变，由 yapf_rail.cpp 回放时的 dest_tile 比对兜住。
  */
 extern void R3RAnswerDrop(VehicleID veh, const char *reason);
+/* R3R (第 557 轮, M3): L1 轨迹层。与答案本同源、同消失时机（卖车/解挂/掉头）。 */
+extern void R3RRoutePlanDrop(VehicleID veh, const char *reason);
+
+/* R3R (第 558 轮, M4): 移动闭塞 walk 用 L1 回答"下一步走哪根轨"（D4 允许区间内岔道）。
+ * 提前声明在这里，因为 `ExtendTrainReservation()` 在文件里定义得更早，
+ * 而该函数后面那组 extern 在它之后。 */
+extern bool R3RRoutePlanNext(const Train *v, TileIndex origin_tile, Trackdir origin_td, Trackdir *next_td);
 
 static void R3RDropAnswerChain(const Train *head, const char *reason)
 {
-	for (const Train *w = head; w != nullptr; w = w->Next()) R3RAnswerDrop(w->index, reason);
+	for (const Train *w = head; w != nullptr; w = w->Next()) {
+		R3RAnswerDrop(w->index, reason);
+		R3RRoutePlanDrop(w->index, reason);
+	}
 }
 
 /**
@@ -15163,6 +15229,182 @@ struct R3RLoopMemo {
  * 把预留终点直接改错。改成 16 / 26 / 4 的严格分段后不再重叠。 */
 static std::unordered_map<uint64_t, R3RLoopMemo> _r3r_loop_memo;
 
+/* R3R (第 556 轮, M2): 移动闭塞区间状态。
+ *
+ * 今天是**纯只读**状态：`ExtendTrainReservation()` 还不读它，所以插入「移动闭塞
+ * 区间开始」不会改变任何列车行为。它存在的意义有三个：
+ *   1. 先把"哪些列车在哪个区间里"量出来，M3/M4 接消费端时才有对照基线；
+ *   2. 从第一天起就进存档（`R3RDSK_MOVING_BLOCK`）与校验和 —— 否则接上消费端那天
+ *      读档/中途加入必然分叉（第 537 轮 KI-723/KI-725 的教训：会改变结果的会话态
+ *      不入档，症状是"读档即失配"）；
+ *   3. 让"入口识别"这个判据本身先跑起来，M4 只是把它换成"提前收手"的条件。
+ *
+ * 键 = **链头** index，与 `_r3r_waiter_purged` / `_r3r_just_reversed` /
+ * `_r3r_couple_autoreserve` 同构，由 `R3RPruneNonHeadSessionRows()` 统一清理
+ * （理由见那个函数的注释：键是链头的表必须走同一条判据、同一时机，否则服务端
+ * 残留、客户端读档清空 ⇒ 第一个 FRAME_DONE 就失配）。
+ *
+ * 值 = 入口信号所在格 + 轨向。进入区间时写入，离开时整行删除。 */
+struct R3RMovingBlockState {
+	TileIndex tile;
+	Trackdir  td;
+};
+static std::map<uint32_t, R3RMovingBlockState> _r3r_moving_block;
+
+/**
+ * R3R (第 564 轮, KI-782): 本车的移动闭塞预留是否已经"不够长"、该续订了。
+ *
+ * 这是续订的**廉价预检**：只用 `reservation_end_position - current_position`
+ * 与 `brake(目标速度) + M` 比一次，不碰预留 walk、不碰订单快照。
+ * 公式与 `ExtendTrainReservation()` 里的 `budget` **逐字一致**（同一组
+ * `R3RMBRefSpeed()` / `R3RMBMarginUnits()`）—— 两边只要有一处不同，
+ * 就会出现"预检说够、walk 说不够"（续订空转）或反过来（断供 ⇒ 掉速锯齿）。
+ *
+ * 四条前置与 `ExtendTrainReservation()` 的 `r3r_mb_capable` 同源：
+ * 真实制动、前瞻存在、非挂接订单、本车确实在区间里。
+ */
+static bool R3RMovingBlockNeedsExtend(const Train *v)
+{
+	if (_settings_game.vehicle.train_braking_model != TBM_REALISTIC) return false;
+	if (v->lookahead == nullptr) return false;
+	if (v->current_order.IsType(OT_GOTO_COUPLE)) return false;
+	if (_r3r_moving_block.find(v->index.base()) == _r3r_moving_block.end()) return false;
+	TrainDecelerationStats r3r_mb_stats(v, v->lookahead->cached_zpos);
+	const int64_t r3r_mb_goal = GetRealisticBrakingDistanceForSpeed(r3r_mb_stats,
+			R3RMBRefSpeed(v), 0, 0) + R3RMBMarginUnits();
+	const int64_t r3r_mb_remaining = (int64_t)v->lookahead->reservation_end_position -
+			(int64_t)v->lookahead->current_position;
+	return r3r_mb_remaining < r3r_mb_goal;
+}
+
+/* R3R (第 567 轮, 任务 2): 列车详情面板要显示的两个只读量。
+ *
+ * 这两个函数是**非 static** 的，供 `src/train_gui.cpp` 手写 extern 调用 ——
+ * 沿用本树既有的跨 TU 做法（`vehicle_gui.cpp:3350` 对 `GetTrainDetailsWndVScroll()`
+ * 就是这么写的），**刻意不加到 `train.h`**：本树 ninja 的头文件依赖表已失效
+ * （KI-15），改 `.h` 会强制全量重编 40 分钟，而这两个查询没有改签名的必要。
+ *
+ * 「允许最高运行速度」显示的是 **`R3RMBRefSpeed()`**，也就是授权曲线上的那个值
+ * （`min(线路允许最高速, cur_speed + step)`），而不是 `cur_speed`：
+ * 玩家要看的正是"我现在被允许跑多快"，这与移动闭塞的核心机制同一个数。
+ * 复用同一函数而不是在面板里重算，是为了避免"两处公式漂移"——
+ * 前几轮（KI-780/781/782）正是因为预算公式在多处各写一份才反复出错。 */
+
+/** R3R (第 567 轮, 任务 2): 该车当前是否处于移动闭塞区间内。 */
+bool R3RIsInMovingBlockSection(const Train *v)
+{
+	if (v == nullptr) return false;
+	return _r3r_moving_block.find(v->index.base()) != _r3r_moving_block.end();
+}
+
+/**
+ * R3R (第 567 轮, 任务 2): 当前允许的最高运行速度，单位与 `{VELOCITY}` 一致
+ * （内部速度单位）。区间外返回 0，由调用方决定怎么显示。
+ */
+int R3RGetMovingBlockAllowedSpeed(const Train *v)
+{
+	if (v == nullptr) return 0;
+	if (_settings_game.vehicle.train_braking_model != TBM_REALISTIC) return 0;
+	return R3RMBRefSpeed(v);
+}
+
+/**
+ * R3R (第 556 轮, M2): 该格该轨向是否挂着「移动闭塞区间开始」。
+ *
+ * 三重复核，缺一不可：真实制动、单向 PBS、程序里真的执行出了 `TRPRF_MOVING_BLOCK`。
+ * 插入时已经校验过前两条，但程序可以通过 `PROG_SHARE` / `PROG_COPY` 挂到别的信号上
+ * （见 `tracerestrict.h` 里 `TRIT_MOVING_BLOCK` 的注释），所以**执行侧必须再核一次**；
+ * 这是 P-6 登记的那个缺口的落地位置。
+ *
+ * 与 `HasLongReservePbsSignalOnTrackdir()`（上面那个）刻意同构：同样的
+ * `IsRestrictedSignal` 快筛、同样的 `actions_used_flags` 早退、同样的 `Execute` 取标志。
+ */
+static bool HasMovingBlockStartOnTrackdir(const Train *consist, TileIndex tile, Trackdir trackdir)
+{
+	if (_settings_game.vehicle.train_braking_model != TBM_REALISTIC) return false;
+	if (!IsTileType(tile, TileType::Railway) || GetRailTileType(tile) != RailTileType::Signals) return false;
+	const Track track = TrackdirToTrack(trackdir);
+	if (!HasSignalOnTrackdir(tile, trackdir)) return false;
+	const SignalType sigtype = GetSignalType(tile, track);
+	if (!IsPbsSignal(sigtype) || !IsOnewaySignal(sigtype)) return false;
+	if (!IsRestrictedSignal(tile)) return false;
+	const TraceRestrictProgram *prog = GetExistingTraceRestrictProgram(tile, track);
+	if (prog == nullptr || !(prog->actions_used_flags & TRPAUF_MOVING_BLOCK)) return false;
+	TraceRestrictProgramResult out;
+	TraceRestrictProgramInput input(tile, trackdir, &VehiclePosTraceRestrictPreviousSignalCallback, nullptr);
+	prog->Execute(consist, input, out);
+	return (out.flags & TRPRF_MOVING_BLOCK);
+}
+
+/**
+ * R3R (第 556 轮, M2): 移动前端刚进入一格带信号的轨道格 —— 维护区间状态。
+ *
+ * 语义（玩家口径 6）：**经过入口信号 ⇒ 进入；之后第一次经过其它信号 ⇒ 离开**。
+ * 本函数只写状态表，不碰任何判定（今天连消费者都还没有）。
+ *
+ * 注意"同一盏入口信号不算其它信号"：掉头/折返等场合列车会再次经过入口灯，
+ * 那不应被判成离开。
+ */
+static void R3RMovingBlockUpdate(Train *consist, TileIndex tile, Trackdir trackdir)
+{
+	const uint32_t key = consist->index.base();
+	auto it = _r3r_moving_block.find(key);
+	const bool had = (it != _r3r_moving_block.end());
+
+	bool enter;
+	if (HasMovingBlockStartOnTrackdir(consist, tile, trackdir)) {
+		_r3r_moving_block[key] = R3RMovingBlockState{tile, trackdir};
+		enter = true;
+	} else if (!had || (it->second.tile == tile && it->second.td == trackdir)) {
+		return; // 没在区间里，或经过的正是同一盏入口灯（掉头/折返）
+	} else {
+		_r3r_moving_block.erase(it);
+		enter = false;
+	}
+
+	/* R3R (第 557 轮, M3): 唯一的运行时输出，只在 `-d desync=2` 打开时打印（玩家授权）。
+	 * `state=1` 进入区间、`state=0` 离开。作用是让"经过入口灯却没进状态"（G-11）
+	 * 这类问题在复测时能直接看见，而不必等到 desync 报告。 */
+	Debug(desync, 2, "MB-STATE veh={} state={} signal={},{} td={}", key, enter ? 1 : 0,
+			TileX(tile), TileY(tile), (uint32_t)trackdir);
+}
+
+/**
+ * R3R (第 559 轮, M5, D12): 该格该轨向是否被**别的列车**的预留占着。
+ *
+ * D12 的口径是「列车铺设了制动距离 + 安全余量，但与前车的预留依然要有至少 1 格的
+ * 间隔」。这条间隔是靠"订不上就再退一格"实现的（见 `ExtendTrainReservation()` 里
+ * 的 `r3r_mb_gap_decide`），所以这里的判据必须精确到「**别人的**预留」：
+ *
+ *  - 本链自己的位不算（否则车会把自己顶回去，表现为原地不动、日志满屏 mb-gap）；
+ *  - 无人认领的散位（stray）按"别人的"处理 —— 那种位迟早要清，当成空气会让本车
+ *    贴上去，与"至少 1 格间隔"相悖；
+ *  - 无预留 ⇒ false（没被占）。
+ *
+ * 站台/路点是整格位、普通轨道是逐轨位，两者查询方式不同，**必须分流**：
+ * `GetTrainForReservation()` 的首行有 plain rail 断言（KI-207c 的教训）。
+ * 隧道/桥/道口/库在区间内本不该出现（v2 §4.4 已列进失效条件），这里保守地
+ * 按"有预留即被占"处理。
+ */
+static bool R3RMovingBlockBlockedByOther(const Train *v, TileIndex tile, Trackdir td)
+{
+	if (!IsTileType(tile, TileType::Railway)) return false;
+
+	if (IsRailStationTile(tile)) {
+		if (!HasStationReservation(tile)) return false;
+		const Train *const owner = GetTrainForWholeTileReservation(tile);
+		return owner == nullptr || owner->First()->index != v->First()->index;
+	}
+	if (!IsPlainRailTile(tile)) {
+		return HasReservedTracks(tile, TrackdirBitsToTrackBits(TrackdirReachesTrackdirs(td)));
+	}
+
+	const Track track = TrackdirToTrack(td);
+	if (!HasBit(GetRailReservationTrackBits(tile), track)) return false;
+	const Train *const owner = GetTrainForReservation(tile, track);
+	return owner == nullptr || owner->First()->index != v->First()->index;
+}
+
 static PBSTileInfo ExtendTrainReservation(const Train *v, const PBSTileInfo &origin, TrackBits *new_tracks, DiagDirection *enterdir, TraceRestrictSlotTemporaryState &temporary_slot_state,
 		bool dry_run = false)
 {
@@ -15262,6 +15504,158 @@ static PBSTileInfo ExtendTrainReservation(const Train *v, const PBSTileInfo &ori
 	std::unordered_set<uint32_t> r3r_visited;
 	r3r_visited.reserve(64);
 	r3r_visited.insert((origin.tile.base() << 3) | (uint32_t)TrackdirToTrack(origin.trackdir));
+
+	/* R3R (第 558 轮, M4): **移动闭塞 walk**。
+	 *
+	 * 口径（第 551~554 轮设计稿定案）：
+	 *  - 口径 4：列车过区间入口灯时，从入口格向区间内铺「制动距离 + 安全余量」；
+	 *    铺不够就退化为固定闭塞（本实现里"铺不够"= 走到安全等待位置/信号，天然回落）。
+	 *  - D8：铺到一半被挡（前车压着）时**保留已订部分并降速**，只有"一格都订不到"
+	 *    才算失败。这一条的落点是**返回值语义**：必须 okay=true —— 上层对
+	 *    `res_dest.okay` 的处理正是"预留有效、到此为止，填前瞻后收工"
+	 *    （见 ChooseTrainTrack 里 `if (res_dest.okay)` 那段），而 `okay=false` 会被
+	 *    当成"路径有效但不是安全停点"交给 A*；`INVALID_TILE` 才会 MarkTrainAsStuck。
+	 *    降速本身不需要写代码：前瞻把 `reservation_end_position` 当 0 速目标反推限速。
+	 *  - D4：区间内允许岔道，走向由 L1 轨迹层（`R3RRoutePlanNext`）固定，
+	 *    不再交给 `FindFirstTrackdir(ft.new_td_bits)`。
+	 *  - D9：不设长度上限。这里的"预算"是**目标长度**，不是安全上限。
+	 *
+	 * 距离单位与 lookahead 一致（1 格 = TILE_SIZE = 16）。跨桥/隧道时
+	 * `CFollowTrackRail::Follow()` 把 `new_tile` 直接跳到对岸、`tiles_skipped` 记
+	 * 中间跳过几格 ⇒ 必须按 `tiles_skipped + 1` 计长，否则一座 20 格的桥只算 1 格。
+	 *
+	 * 作用域：仅真实制动 + 前瞻存在 + 非 dry_run + 非挂接订单。
+	 *  - 前瞻不存在时无法把"已铺到哪里"换算成"还差多少"，且真实制动下前瞻一般都在；
+	 *  - dry_run 是挂接寻路的试算，走它自己的语义（v2 §5.8：区间内不处理挂接）。 */
+	const bool r3r_mb_capable = _settings_game.vehicle.train_braking_model == TBM_REALISTIC &&
+			v->lookahead != nullptr && !dry_run && !v->current_order.IsType(OT_GOTO_COUPLE);
+	/* R3R (第 558 轮, M4 / 第 560 轮, M6): 安全余量（格）。
+	 * M6 起取自设置项 `vehicle.r3r_moving_block_margin`（0..16，存档设置）。
+	 * 余量为 0 时终点恰好等于制动距离，离散化误差会让车速被自己压住
+	 * （设计稿 v1 §6 T-1 的"全程爬行"），默认值 2 足以吸收；
+	 * 但玩家明确要求 0 必须合法（与 D12 的 1 格间隔是两条独立约束），故允许取 0。
+	 * 折算成位置单位的活由 `R3RMBMarginUnits()` 统一做（与预检同源）。 */
+	bool r3r_mb_mode = false;
+	int64_t r3r_mb_budget = 0;
+	int64_t r3r_mb_walked = 0;
+	uint32_t r3r_mb_booked = 0;
+	TileIndex r3r_mb_last_tile = INVALID_TILE;
+	Trackdir  r3r_mb_last_td = INVALID_TRACKDIR;
+	/* R3R (第 559 轮, M5, D12): 倒数第二格。退一格保证"与前车预留至少 1 格间隔"时，
+	 * 终点要落到这一格上。 */
+	TileIndex r3r_mb_prev_tile = INVALID_TILE;
+	Trackdir  r3r_mb_prev_td = INVALID_TRACKDIR;
+
+	/* R3R (第 562 轮, KI-780): 移动闭塞的两个单位基准。
+	 *
+	 * 【位置轴是 tick，不是像素】`AdvanceLookAheadPosition()` 里是
+	 * `v->lookahead->current_position++` —— 每 tick 只加 1；而 `FollowReservation()`
+	 * 按 `(IsDiagonalTrackdir(td) ? 16 : 8) + ft.tiles_skipped * 16` 累加
+	 * （`pbs.cpp:1185`）。也就是说**直轨格在位置轴上值 8、对角格值 16**，
+	 * 这两个数字是"以基准速度通过该格所需的 tick 数"，不是像素也不是 TILE_SIZE。
+	 *
+	 * M4 当初写成 `(ft.tiles_skipped + 1) * TILE_SIZE`（一律 16），于是**直轨格的
+	 * 距离被算成实际的 2 倍**，预算以双倍速度耗尽 —— 这是"只铺三四格"的一半原因。
+	 * 现在改成与 `pbs.cpp:1185` 逐字一致的算法。
+	 *
+	 * 【参考速度不能只用 cur_speed】M4 用 `v->cur_speed` 算制动距离，于是形成自锁：
+	 * 预留短 ⇒ 终点是 0 速目标 ⇒ 车速被压 ⇒ cur_speed 变小 ⇒ 制动距离更短 ⇒ 预留更短。
+	 * 列车只要有一次以低速进入区间（刚过信号、刚起步、刚被前车压过），就再也起不来。
+	 *
+	 * 【第 563 轮, KI-781 再修正：不能按"线路最高速"算】
+	 * 上一版把参考速度直接取成 `cached_max_track_speed`，自锁是没了，但**预留长度变成
+	 * 与列车当前状态无关的常量**（270 的车永远铺约 60 格）—— 那还是固定闭塞：
+	 * 长度不随速度变化，后车只能永远保持那个大间距。玩家原话：
+	 * 「列车总是尝试提高速度，也就是说总是尝试把自己身前的预留延伸的更远。
+	 *   列车的运行速度和列车在移动闭塞区间的预留应当是相互作用的。」
+	 *
+	 * 正确模型是**向上棘轮**：按"比当前速度再高一点"的目标速度算制动距离。
+	 *   v_target = min(线路允许最高速, cur_speed + STEP)
+	 * 于是：车加速 ⇒ v_target ↑ ⇒ 制动距离 ↑ ⇒ 预留更长 ⇒ 允许速度更高 ⇒ 再加速，
+	 * 直到线路限速为止；被前车压住时预留被截断 ⇒ 速度掉到"能在截断处停住"，
+	 * 前车一走，棘轮又从当前速度往上爬。这才是速度与预留的双向作用。
+	 *
+	 * 为什么 `+STEP` 是必需的：若按 `cur_speed` 精确算，预留终点恰好是"从当前速度
+	 * 停住"所需，反推出的允许速度恰好等于当前速度 ⇒ 永远无法加速（第 562 轮实测）。
+	 * 多给 STEP 就是"给下一步留出加速余量"，这正是"列车总是尝试提高速度"的落点。
+	 *
+	 * 为什么上限仍取 `cached_max_track_speed` 而不是 `GetCurrentMaxSpeed()`：
+	 * 后者把 `reservation_end_position` 当输入反推限速（`:1759-1772`），会形成
+	 * "预留终点 → 限速 → 预算 → 预留终点"的反馈环。`cached_max_track_speed` 由
+	 * `ConsistChanged()` 算出，**不读 lookahead**。
+	 *
+	 * 【第 564 轮, KI-782：STEP 改为随速度增长】
+	 * 固定 16（≈10 km/h）太少 —— 高速段 `Δbrake = ((v+s)²−v²)/decel ≈ 2vs/decel`，
+	 * v=400、decel=400、s=16 只有约 32 位置单位（4 格），一点采样误差就吃掉，
+	 * 表现为"涨一点就被压回去"。现在改成 `max(32, cur_speed/4)`：
+	 * 低速至少领先 20 km/h（起步不肉），高速领先 1/4 当前速度（400 ⇒ 领先 100 ≈ 62 km/h），
+	 * 授权曲线明显跑在车前面，"总是尝试提高速度"才有实际意义。
+	 *
+	 * 三个量与 `AdvanceLookAheadPosition()` 的预检共用同一组辅助函数，
+	 * 保证"预检的 goal"与"这里的 budget"逐字同源（见 `R3RMBRefSpeed` / `R3RMBMarginUnits`）。 */
+	const int r3r_mb_ref_speed = R3RMBRefSpeed(v);
+	const int64_t r3r_mb_margin_units = R3RMBMarginUnits();
+
+	if (r3r_mb_capable) {
+		/* 车已经在区间里：预算按"距离目标还差多少"折算，而不是又铺一整个制动距离
+		 * （否则每 tick 续订一次就多铺一段，终点会无限往前爬）。 */
+		if (_r3r_moving_block.count(v->index.base()) != 0) {
+			r3r_mb_mode = true;
+			TrainDecelerationStats r3r_mb_stats(v, v->lookahead->cached_zpos);
+			const int64_t r3r_mb_brake = GetRealisticBrakingDistanceForSpeed(r3r_mb_stats,
+					r3r_mb_ref_speed, 0, 0);
+			const int64_t r3r_mb_goal = r3r_mb_brake + r3r_mb_margin_units;
+			const int64_t r3r_mb_remaining = (int64_t)v->lookahead->reservation_end_position -
+					(int64_t)v->lookahead->current_position;
+			r3r_mb_budget = std::max<int64_t>(0, r3r_mb_goal - r3r_mb_remaining);
+		}
+	}
+	/* 已经在区间里、且现有预留已经够长：不做任何新增，如实回答"到此为止"。
+	 * 这里刻意不铺任何格 —— 若允许"预算为 0 时也铺一格"，每 tick 一次的续订
+	 * 会把终点以 1 格/tick 的速度往前蹭，最终又变成长预留。 */
+	if (r3r_mb_mode && r3r_mb_budget <= 0 && origin.tile != INVALID_TILE) {
+		return PBSTileInfo(origin.tile, origin.trackdir, true);
+	}
+
+	/* R3R (第 559 轮, M5, D12): **与前车预留保持至少 1 格间隔**。
+	 *
+	 * 玩家口径原话：「列车铺设了"制动距离+安全余量"，但与前车的预留依然要有至少为1的间隔」。
+	 * 这是**独立于安全余量 M** 的一条约束：M 是"我要留多少缓冲"，这条是"我最多能贴到哪"。
+	 * M = 0 也必须有这 1 格。
+	 *
+	 * 实现方式是"订上再退一格"，而不是"订之前先看下一格"：
+	 *  - 前视要多一次 `CFollowTrackRail::Follow()`，walk 里每格一次，成本直接翻倍；
+	 *  - 而退格只需要 `UnreserveRailTrackdir()` 一次，且**天然精确** —— 退掉的
+	 *    正是刚订的那一格，间隔恰好等于它。
+	 *
+	 * 三种结局：
+	 *  - 已订 ≥2 格 ⇒ 退掉最后一格，终点落到倒数第二格（间隔 1 整格）；
+	 *  - 只订了 1 格 ⇒ 退掉它，本 tick **一格不留**（真等待，允许判卡住：
+	 *    前车就在 1~2 格外，物理上确实过不去，这与 KI-774 那种"本该成功却报失败"
+	 *    的闪烁不是一回事）；
+	 *  - 一格都没有 ⇒ 交给调用方走既有失败路径。
+	 *
+	 * 只在"该格被别人预留"时触发。信号红灯 / 单行道 / 90° 转弯造成的 break
+	 * **不能**退格 —— 那些情形终点本来就该落在信号格上，退一格会让列车每次停在
+	 * 离信号 1 格外，还会打断 `TRPRF_WAIT_AT_PBS` 等既有语义（设计稿 v4 §1.4）。
+	 *
+	 * @return true 表示已给出结论，`out` 为结果（`out.tile == INVALID_TILE` ⇒ 真等待）。
+	 */
+	auto r3r_mb_gap_decide = [&](TileIndex blocked_tile, Trackdir blocked_td, PBSTileInfo &out) -> bool {
+		if (!R3RMovingBlockBlockedByOther(v, blocked_tile, blocked_td)) return false;
+		if (r3r_mb_booked >= 2) {
+			UnreserveRailTrackdir(r3r_mb_last_tile, r3r_mb_last_td);
+			out = PBSTileInfo(r3r_mb_prev_tile, r3r_mb_prev_td, true);
+			return true;
+		}
+		if (r3r_mb_booked >= 1) {
+			UnreserveRailTrackdir(r3r_mb_last_tile, r3r_mb_last_td);
+			out = PBSTileInfo();
+			return true;
+		}
+		return false;
+	};
+
 	while (ft.Follow(tile, cur_td)) {
 		if (KillFirstBit(ft.new_td_bits) == TRACKDIR_BIT_NONE) {
 			/* Possible signal tile. */
@@ -15295,6 +15689,24 @@ static PBSTileInfo ExtendTrainReservation(const Train *v, const PBSTileInfo &ori
 
 		/* Station, depot or waypoint are a possible target. */
 		bool target_seen = ft.is_station || (IsTileType(ft.new_tile, TileType::Railway) && !IsPlainRail(ft.new_tile));
+
+		/* R3R (第 558 轮, M4, D4)：**区间内允许岔道**。
+		 *
+		 * 原来是"遇到岔道就收手，把决策留给 A*"（okay=false）。移动闭塞区间内必须
+		 * 自己决定走哪根轨，否则每遇一次岔道就退回全量寻路 —— 正是 D2 要避免的。
+		 * 走向取自 L1 轨迹层（`R3RRoutePlanNext`），**不是** `FindFirstTrackdir()`：
+		 * 后者取位序最低那条，与轨迹方向无关。
+		 *
+		 * 三道保险：①区间状态已建立；②这一格不是站台/库/路点（那些仍是区间边界）；
+		 * ③轨迹确实回答了"下一步"，且该轨向在本格可达。任一不满足就**原样落回**
+		 * 下面的既有分支（okay=false 交给 A*），行为与该功能不存在时一致。 */
+		if (r3r_mb_capable && r3r_mb_mode && !target_seen && KillFirstBit(ft.new_td_bits) != TRACKDIR_BIT_NONE) {
+			Trackdir r3r_mb_next = INVALID_TRACKDIR;
+			if (R3RRoutePlanNext(v, ft.old_tile, ft.old_td, &r3r_mb_next) && HasTrackdir(ft.new_td_bits, r3r_mb_next)) {
+				ft.new_td_bits = TrackdirToTrackdirBits(r3r_mb_next);
+			}
+		}
+
 		if (target_seen || KillFirstBit(ft.new_td_bits) != TRACKDIR_BIT_NONE) {
 			/* Choice found or possible target encountered.
 			 * On finding a possible target, we need to stop and let the pathfinder handle the
@@ -15416,6 +15828,76 @@ static PBSTileInfo ExtendTrainReservation(const Train *v, const PBSTileInfo &ori
 			return PBSTileInfo(tile, ft.old_td, false);
 		}
 
+		/* R3R (第 559 轮, M5, D10)：**挂接订单把移动闭塞入口当作"既不安全、又不能通过"**。
+		 *
+		 * 玩家原话：「前往挂接的列车对待移动闭塞入口信号就要像那里即不安全又不能通过的一个位置」。
+		 *
+		 * 这里**不再**走 M4 的 `r3r_mb_capable` 闸门（那条闸门是"挂接订单整体不进移动闭塞"），
+		 * 因为 D10 要的恰恰相反：挂接车要能**看见**这个入口并停在它前面，而不是无视它开过去。
+		 *
+		 * 两条语义各由一处实现：
+		 *  - **不能通过** —— 这一格不订、不穿，直接收手；
+		 *  - **不安全** —— 不把它当作安全等待位置。本函数里"安全位"是下面
+		 *    `IsSafeWaitingPosition()` 那条出口，而它对"下一格是 PBS 信号"返回 true
+		 *    （列车停在信号**前一格**）。那不是入口灯本身，所以"停在入口前"是允许的、
+		 *    也正是想要的静止点；这里要禁的只是"停在入口灯这一格上"。
+		 *
+		 * 保留已订部分（≥1 格）再返回，而不是直接 break 走整段回滚：后者会让车退回到
+		 * 更远处重新铺，每 tick 一次 = 日志刷屏 + 车抖动。挂接车停在入口前属于
+		 * M5 设计稿 §2.1 的"真等待"，`Stuck` 允许置位（物理上确实过不去），
+		 * 与 KI-774 那种"本该成功却报失败"的闪烁不是一回事。
+		 */
+		if (v->current_order.IsType(OT_GOTO_COUPLE) && HasMovingBlockStartOnTrackdir(v, tile, cur_td)) {
+			if (r3r_mb_booked >= 1) {
+				return PBSTileInfo(r3r_mb_last_tile, r3r_mb_last_td, true);
+			}
+			r3r_backout_reason = "mb-couple-blocked";
+			break;
+		}
+
+		/* R3R (第 558 轮, M4)：**过区间入口灯 ⇒ 本段起按移动闭塞铺**（口径 4）。
+		 *
+		 * 预算从入口格起算（玩家原话「在区间入口灯所在格往后方 extend 一个刹车距离 +
+		 * 安全余量」），所以这里把已走距离清零重算。用 `!r3r_mb_mode` 守卫，
+		 * 免得同一段里第二盏入口灯又把预算重置一遍。 */
+		if (r3r_mb_capable && !r3r_mb_mode && HasMovingBlockStartOnTrackdir(v, tile, cur_td)) {
+			r3r_mb_mode = true;
+			r3r_mb_walked = 0;
+			TrainDecelerationStats r3r_mb_stats(v, v->lookahead->cached_zpos);
+			r3r_mb_budget = GetRealisticBrakingDistanceForSpeed(r3r_mb_stats,
+					r3r_mb_ref_speed, 0, 0) + r3r_mb_margin_units;
+		}
+
+		/* R3R (第 558 轮, M4)：距离判据。到量即就地收手，**并且把这一格也订上**
+		 * （它是列车的停车点，与下面 `IsSafeWaitingPosition` 那条成功出口同理）。 */
+		if (r3r_mb_mode) {
+			/* R3R (第 562 轮, KI-780): 与 `FollowReservation()` 的累加逐字一致
+			 * （`pbs.cpp:1185`）：直轨格 8、对角格 16、跨桥隧每跳过格 16。
+			 * M4 当初一律用 `TILE_SIZE`(16)，直轨上的预算被双倍消耗。 */
+			r3r_mb_walked += (int64_t)(IsDiagonalTrackdir(cur_td) ? 16 : 8) +
+					(int64_t)ft.tiles_skipped * 16;
+			if (r3r_mb_walked >= r3r_mb_budget) {
+				PBSWaitingPositionRestrictedSignalState r3r_mb_rs;
+				const bool r3r_mb_free = IsWaitingPositionFree(v, tile, cur_td,
+						_settings_game.pf.forbid_90_deg, &r3r_mb_rs);
+				if (r3r_mb_free && TryReserveRailTrackdir(v, tile, cur_td)) {
+					r3r_mb_rs.TraceRestrictExecuteResEndSlot(v);
+					return PBSTileInfo(tile, cur_td, true);
+				}
+				/* R3R (第 559 轮, M5, D12): 这一格被别人占 ⇒ 退一格保间隔。 */
+				PBSTileInfo r3r_mb_gap;
+				if (r3r_mb_gap_decide(tile, cur_td, r3r_mb_gap)) {
+					if (r3r_mb_gap.tile != INVALID_TILE) return r3r_mb_gap;
+					r3r_backout_reason = "mb-gap";
+					break;
+				}
+				/* 这一格订不上（非"被占"类原因）：退回"保留已订部分"，见下面失败分支。 */
+				if (r3r_mb_booked >= 1) return PBSTileInfo(r3r_mb_last_tile, r3r_mb_last_td, true);
+				r3r_backout_reason = "mb-budget-blocked";
+				break;
+			}
+		}
+
 		/* R3R (第 386 轮续之四): a waypoint tile is NOT a safe stopping position for
 		 * the reservation end -- that is upstream behaviour (see the removal note in
 		 * pbs.cpp). Waypoints are still valid *pathfinding* destinations, the two
@@ -15464,7 +15946,43 @@ static PBSTileInfo ExtendTrainReservation(const Train *v, const PBSTileInfo &ori
 			}
 		}
 
-		if (!dry_run && !TryReserveRailTrackdir(v, tile, cur_td)) { r3r_backout_reason = "reserve-fail"; break; }
+		if (!dry_run && !TryReserveRailTrackdir(v, tile, cur_td)) {
+			/* R3R (第 558 轮, M4, D8)：**移动闭塞下"订不满"不是失败**。
+			 *
+			 * 固定闭塞的约定是"订不到就整段回滚"（下面的 back-out 循环），因为它的
+			 * 语义是"要么铺到安全等待位置、要么一格都别铺"。移动闭塞的语义相反：
+			 * 铺到前车预留跟前就是**正常结果**，玩家口径是"只有 10 格空闲就只订 9~10 格
+			 * 并降速到能在那段内停住的速度"。
+			 *
+			 * 所以这里的落点是**不改任何判定、只改回滚范围**：已订下的 ≥1 格直接保留，
+			 * 终点报"最后一格成功预订的格"，okay=true。上层对 okay 的处理正是
+			 * "预留有效、到此为止 → 填前瞻 → 收工"，而前瞻拿 `reservation_end_position`
+			 * 当 0 速目标反推限速 ⇒ 降速自动发生，一行速度代码都不用写。
+			 *
+			 * 一格都没订到才继续走原来的失败路径（回滚 + INVALID_TILE ⇒ MarkTrainAsStuck），
+			 * 这与 D8 的"禁止与前车预留接上时仍要能停"是同一件事的两面。 */
+			if (r3r_mb_mode) {
+				/* R3R (第 559 轮, M5, D12): 被前车占用时再退一格，保证 1 格间隔。 */
+				PBSTileInfo r3r_mb_gap;
+				if (r3r_mb_gap_decide(tile, cur_td, r3r_mb_gap)) {
+					if (r3r_mb_gap.tile != INVALID_TILE) return r3r_mb_gap;
+					r3r_backout_reason = "mb-gap";
+					break;
+				}
+				if (r3r_mb_booked >= 1) return PBSTileInfo(r3r_mb_last_tile, r3r_mb_last_td, true);
+			}
+			r3r_backout_reason = "reserve-fail";
+			break;
+		}
+		/* R3R (第 559 轮, M5): 记录"已订下的最后一格/倒数第二格"。
+		 * 这里**不再**用 `if (r3r_mb_mode)` 守卫 —— 挂接订单的入口拦截（D10）也要用到
+		 * 这两个值来"保留已订部分、停在入口前"，而它不在移动闭塞模式里。
+		 * 三个变量只有移动闭塞/挂接拦截这两处会读，无条件记录本身没有副作用。 */
+		r3r_mb_prev_tile = r3r_mb_last_tile;
+		r3r_mb_prev_td = r3r_mb_last_td;
+		r3r_mb_last_tile = tile;
+		r3r_mb_last_td = cur_td;
+		++r3r_mb_booked;
 	}
 
 	if (ft.err == CFollowTrackRail::ErrorCode::Owner || ft.err == CFollowTrackRail::ErrorCode::NoWay) {
@@ -15904,6 +16422,7 @@ static bool HasLongReservePbsSignalOnTrackdir(Train *consist, TileIndex tile, Tr
 	return false;
 }
 
+
 static TileIndex CheckLongReservePbsTunnelBridgeOnTrackdir(Train *v, TileIndex tile, Trackdir trackdir, bool restricted_only = false)
 {
 	if (_settings_game.vehicle.train_braking_model == TBM_REALISTIC && IsTunnelBridgeSignalSimulationEntranceTile(tile) && TrackdirEntersTunnelBridge(tile, trackdir)) {
@@ -16160,7 +16679,31 @@ static void TryLongReserveChooseTrainTrack(Train *v, TileIndex tile, Trackdir td
 	}
 
 	CFollowTrackRail ft(v);
-	if (ft.Follow(tile, td) && HasLongReservePbsSignalOnTrackdir(v, ft.new_tile, FindFirstTrackdir(ft.new_td_bits), !long_enough, lookahead_state.flags)) {
+	/* R3R (第 561 轮, KI-779): 移动闭塞区间内也要 "reserve past"。
+	 *
+	 * 下面这个 `if` 是**本函数唯一的铺路出口**，而它的第二个条件只对 **LR（长预留）
+	 * 信号**成立。移动闭塞区间内按设计不该有信号（D2 / 设计稿 §4.4），于是这个条件
+	 * 恒为假 ⇒ 本函数直接返回、一次都不调 `ChooseTrainTrack()` ⇒ 它内部的
+	 * `ExtendTrainReservation()` 从未执行 ⇒ **区间内预留完全不延伸**（第 561 轮实机现场）。
+	 *
+	 * 为什么固定闭塞不受影响：固定闭塞把预留铺到安全等待位置，列车开到预留末端时
+	 * 是从 `TrainController` 的主路径进 `ChooseTrainTrack()`（那里"下一格没本车预留"），
+	 * 靠"走完一段再铺一段"续订；而移动闭塞刻意把每段铺短，必须靠**本续订链路**来补。
+	 *
+	 * 作用域收得很窄：
+	 *  - `_r3r_long_reserve_depth <= 1` —— 只在本函数是**顶层**调用时放行。`:16436` 的
+	 *    `R3RLongReserveDepthGuard` 进来就 ++，故顶层恰为 1。`ChooseTrainTrack()` 尾部
+	 *    还会再调本函数（depth=2+），那里必须挡住，否则每 tick 会沿递归一路补，
+	 *    直到撞上 `R3R_LONG_RESERVE_MAX_DEPTH`。
+	 *  - 真实制动 + 本车确实在 `_r3r_moving_block` 里 + 非挂接订单（挂接有 D10 的
+	 *    "入口不能通过"语义，不走这条路）。
+	 * 条件为假时整个 `if` 与改前**逐字等价**，区间外行为不变。 */
+	const bool r3r_mb_extend = _r3r_long_reserve_depth <= 1 &&
+			_settings_game.vehicle.train_braking_model == TBM_REALISTIC &&
+			!v->current_order.IsType(OT_GOTO_COUPLE) &&
+			_r3r_moving_block.count(v->index.base()) != 0;
+	if (ft.Follow(tile, td) && (r3r_mb_extend ||
+			HasLongReservePbsSignalOnTrackdir(v, ft.new_tile, FindFirstTrackdir(ft.new_td_bits), !long_enough, lookahead_state.flags))) {
 		/* We reserved up to a LR signal, reserve past it as well. recursion */
 		ChooseTrainTrack(v, ft.new_tile, ft.exitdir, TrackdirBitsToTrackBits(ft.new_td_bits), CTTF_NO_LOOKAHEAD_VALIDATE | (force_res ? CTTF_FORCE_RES : CTTF_NONE), lookahead_state);
 	}
@@ -18709,6 +19252,13 @@ static TrainMovedChangeSignalEnum TrainMovedChangeSignal(Train *consist, TileInd
 		/* R3R KI-108: an inconsistent vehicle direction/track state can leave no
 		 * trackdir reachable from \a dir; TrackdirToExitdir() would assert on it. */
 		if (trackdir != INVALID_TRACKDIR && UpdateSignalsOnSegment(tile,  TrackdirToExitdir(trackdir), GetTileOwner(tile)) == SigSegState::Path && HasSignalOnTrackdir(tile, trackdir)) {
+			/* R3R (第 556 轮, M2): 移动闭塞区间状态（只读）。
+			 *
+			 * 必须放在下面两个 return **之前**：区间出口可以是任意信号（含普通闭塞
+			 * 信号），而 `CHANGED_NORMAL_TO_PBS_BLOCK` 那条分支会在这里就返回。
+			 * 本调用不改变本函数的返回值。 */
+			if (is_front) R3RMovingBlockUpdate(consist, tile, trackdir);
+
 			/* A PBS block with a non-PBS signal facing us? */
 			if (!IsPbsSignal(GetSignalType(tile, TrackdirToTrack(trackdir)))) return CHANGED_NORMAL_TO_PBS_BLOCK;
 
@@ -18811,7 +19361,38 @@ enum R3RDesyncStateKind : uint8_t {
 	 * b = 备忘终点格；tile = 终点轨向 8 bit | 新轨道位 16 bit | 进入方向 8 bit；
 	 * tick = 记录时刻。 */
 	R3RDSK_LOOP_MEMO             = 16, ///< key/a = 64-bit memo key hi/lo, b = memo tile, tile = packed td/tracks/enterdir, tick
+	/* R3R (第 556 轮, M2): 移动闭塞区间状态（`_r3r_moving_block`）。
+	 * key = 链头, a = 入口信号轨向, tile = 入口信号所在格, b 未用。
+	 *
+	 * 今天这张表还不影响任何判定（消费者在 M3/M4 才接），但它**必须**现在就入档：
+	 * 一旦接上消费端，它就是"这列车该按移动闭塞铺预留"的唯一凭据；不入档
+	 * ⇒ 客户端读档后当成"不在区间里"⇒ 服务端按移动闭塞铺、客户端按固定闭塞铺
+	 * ⇒ 两端从那一刻起预留序列不同（第 537 轮 KI-723/KI-725 的形态）。
+	 * 老版本读到本 kind 走 `default:` 忽略，不升 SLV。 */
+	R3RDSK_MOVING_BLOCK          = 17, ///< key = vehicle, a = entry trackdir, tile = entry tile
+	/* R3R (第 557 轮, M3): L1 轨迹层（`_r3r_route_steps` / `_r3r_route_dest`）。
+	 *
+	 * 两种行，靠 `b` 区分：
+	 *   头行 —— `b = 0xFFFFFFFF`（哨兵），`tile` = 订单目的地；
+	 *   步行 —— `key = 链头`，`a` = 步号（从 0 连续），`b` = 轨向，`tile` = 该步所在格。
+	 * 步号连续性是读档端的完整性校验：跳号即"半截答案"，整条丢弃回落 A*。
+	 * 每车按"头行 → 步行 0..n-1"的顺序写，同一车号的行必然相邻。 */
+	R3RDSK_ROUTE_PLAN            = 18, ///< header: b = 0xFFFFFFFF, tile = dest; step: a = index, b = td, tile = step tile
+	/* R3R (第 560 轮, M6, D13): 既有答案本（L0）。
+	 *
+	 * 三种行，靠 `b` 区分：
+	 *   头行     —— `b = 0xFFFFFFFF`，`a` = origin 轨向，`tile` = origin 格；
+	 *   目的地行 —— `b = 0xFFFFFFFE`，`tile` = 订单目的地（`v->dest_tile`）；
+	 *   步行     —— `a` = 步号（从 0 连续），`b` = 轨向，`tile` = 该步所在格。
+	 * 每车按"头行 → 目的地行 → 步行 0..n-1"的顺序写。
+	 *
+	 * 与 kind 18（L1）刻意用两套 kind 而不是合并：两者的失效判据与生命周期不同
+	 * （见 yapf_rail.cpp 上方 L1 那段说明的 P-4）。老版本读到走 `default:` 忽略。 */
+	R3RDSK_ANSWER_BOOK           = 19, ///< header/origin, dest and steps of the existing A* answer cache
 };
+
+static constexpr uint32_t R3R_ROUTE_PLAN_HEADER = 0xFFFFFFFFu;
+static constexpr uint32_t R3R_ANSWER_BOOK_DEST  = 0xFFFFFFFEu;
 
 /**
  * R3R (第 537 轮续, L-11): 「入档」与「进校验和」的覆盖率自检。
@@ -18853,10 +19434,36 @@ static const NamedSaveLoad _r3r_desync_state_desc[] = {
 	NSL("tick", SLE_VAR(R3RDesyncStateRec, tick, SLE_UINT64)),
 };
 
-/* R3R (第 526 轮, KI-694): 孤儿观察表的读写端在 pbs.cpp（表本身是那里的文件级
+/* R3R (第 556 轮, M2): 孤儿观察表的读写端在 pbs.cpp（表本身是那里的文件级
  * static）。用 extern 前向声明而不是加头文件，避免一次不必要的全量重编。 */
 extern void R3ROrphanSeenClear();
 extern size_t R3ROrphanSeenCount();
+
+/* R3R (第 557 轮, M3): L1 轨迹层的读写端在 yapf_rail.cpp，同样用手写 extern
+ * （沿用本文件既有的跨文件通信做法，见 yapf_rail.cpp 上方那段说明）。 */
+extern void R3RRoutePlanClear();
+extern size_t R3RRoutePlanCount();
+extern bool R3RRoutePlanAt(size_t index, uint32_t *veh);
+extern bool R3RRoutePlanGetDest(uint32_t veh, uint32_t *dest);
+extern size_t R3RRoutePlanStepCount(uint32_t veh);
+extern bool R3RRoutePlanStepAt(uint32_t veh, size_t step, uint32_t *tile, uint32_t *td);
+extern void R3RRoutePlanLoadDest(uint32_t veh, uint32_t dest);
+extern void R3RRoutePlanLoadStep(uint32_t veh, uint32_t step, uint32_t tile, uint32_t td);
+extern void R3RRoutePlanFinalise();
+/* R3R (第 560 轮, M6, D13): 既有答案本（L0）的存档端接口，同样在 yapf_rail.cpp。 */
+extern size_t R3RAnswerCount();
+extern bool R3RAnswerAt(size_t index, uint32_t *veh);
+extern void R3RAnswerCollectKeys(std::vector<uint32_t> &out);
+extern void R3RAnswerClear();
+extern bool R3RAnswerGetOrigin(uint32_t veh, uint32_t *tile, uint32_t *td);
+extern bool R3RAnswerGetDest(uint32_t veh, uint32_t *dest);
+extern size_t R3RAnswerStepCount(uint32_t veh);
+extern bool R3RAnswerStepAt(uint32_t veh, size_t step, uint32_t *tile, uint32_t *td);
+extern void R3RAnswerLoadBegin(uint32_t veh);
+extern void R3RAnswerLoadOrigin(uint32_t veh, uint32_t tile, uint32_t td);
+extern void R3RAnswerLoadDest(uint32_t veh, uint32_t dest);
+extern void R3RAnswerLoadStep(uint32_t veh, uint32_t step, uint32_t tile, uint32_t td);
+extern void R3RAnswerLoadFinalise();
 extern bool R3ROrphanSeenGet(size_t index, uint32_t *tile, uint8_t *track, uint32_t *tick);
 extern void R3ROrphanSeenPut(uint32_t tile, uint8_t track, uint32_t tick);
 
@@ -18888,6 +19495,11 @@ void R3RSessionStateReset()
 	_r3r_depot_self_release.clear();
 	_r3r_couple_partial_reserve.clear();
 	_r3r_loop_memo.clear();
+	_r3r_moving_block.clear();
+	R3RRoutePlanClear();
+	/* R3R (第 560 轮, M6, D13): 既有答案本现在随存档走，读档前必须清空 ——
+	 * 否则同进程换档时，上一局残留的行会与读回来的行混在一起。 */
+	R3RAnswerClear();
 	/* 提示 / 探针表：不入档，但跨档残留会造成"这一局的一次性提示不出现"。 */
 	_r3r_couple_fail_news_shown.clear();
 	_r3r_couple_depot_news.clear();
@@ -18979,6 +19591,26 @@ static void R3RPruneNonHeadSessionRows()
 			it = _r3r_couple_autoreserve.erase(it);
 		} else {
 			++it;
+		}
+	}
+	/* R3R (第 556 轮, M2): 移动闭塞区间状态同样是"键 = 链头"的表。车被并入别的链
+	 * 之后本车不再是链头，`TrainMovedChangeSignal()` 只对运动前端跑（前端一定在
+	 * 链头那节上），残留行永远不会被自己清掉 ⇒ 必须走同一条清理判据。 */
+	for (auto it = _r3r_moving_block.begin(); it != _r3r_moving_block.end(); ) {
+		if (not_head(VehicleID((uint16_t)it->first))) {
+			it = _r3r_moving_block.erase(it);
+		} else {
+			++it;
+		}
+	}
+	/* R3R (第 557 轮, M3): L1 轨迹层同样是"键 = 链头"。清理端在 yapf_rail.cpp，
+	 * 这里只负责把"已不是链头/已消失"的车号收集出来交给它。 */
+	{
+		const size_t n = R3RRoutePlanCount();
+		for (size_t j = 0; j < n; j++) {
+			uint32_t veh = 0;
+			if (!R3RRoutePlanAt(j, &veh)) break;
+			if (not_head(VehicleID((uint16_t)veh))) R3RRoutePlanDrop(VehicleID((uint16_t)veh), "not-head");
 		}
 	}
 }
@@ -19228,12 +19860,81 @@ void Save_R3DS()
 		}
 	}
 
+	/* kind 17：移动闭塞区间状态（第 556 轮, M2）。std::map 天然有序，直接遍历。 */
+	for (const auto &kv : _r3r_moving_block) {
+		R3RAppendDesyncRow(slt, i, R3RDSK_MOVING_BLOCK, kv.first, (uint32_t)kv.second.td,
+				0, kv.second.tile.base());
+	}
+
+	/* kind 18：L1 轨迹层（第 557 轮, M3）。D14 口径：**只写使用中的车**
+	 * （持有轨迹且 `lookahead != nullptr`，即正在行驶/正在订预留），静止车、库内车、
+	 * 无订单车不写 —— 否则 42 555 辆车 × 平均 50 步会把空载存档撑大。
+	 * 每车先写一行头，再按步号连续写步行。 */
+	{
+		const size_t n = R3RRoutePlanCount();
+		std::vector<uint32_t> vehs;
+		vehs.reserve(n);
+		for (size_t j = 0; j < n; j++) {
+			uint32_t veh = 0;
+			if (!R3RRoutePlanAt(j, &veh)) break;
+			vehs.push_back(veh);
+		}
+		for (const uint32_t veh : vehs) {
+			const Vehicle *const v = Vehicle::GetIfValid(VehicleID((uint16_t)veh));
+			if (v == nullptr) continue;
+			const Train *const t = Train::From(v);
+			if (t->lookahead == nullptr) continue;
+			uint32_t dest = 0;
+			if (!R3RRoutePlanGetDest(veh, &dest)) continue;
+			const size_t steps = R3RRoutePlanStepCount(veh);
+			if (steps < 2) continue;
+			R3RAppendDesyncRow(slt, i, R3RDSK_ROUTE_PLAN, veh, 0, R3R_ROUTE_PLAN_HEADER, dest);
+			for (size_t s = 0; s < steps; s++) {
+				uint32_t tile = 0, td = 0;
+				if (!R3RRoutePlanStepAt(veh, s, &tile, &td)) break;
+				R3RAppendDesyncRow(slt, i, R3RDSK_ROUTE_PLAN, veh, (uint32_t)s, td, tile);
+			}
+		}
+	}
+
+	/* kind 19：既有答案本（第 560 轮, M6, D13）。与 kind 18 同一条 D14 口径：
+	 * **只写使用中的车**（`lookahead != nullptr`），静止车/库内车/无订单车不写。 */
+	{
+		const size_t n = R3RAnswerCount();
+		for (size_t j = 0; j < n; j++) {
+			uint32_t veh = 0;
+			if (!R3RAnswerAt(j, &veh)) break;
+			const Vehicle *const v = Vehicle::GetIfValid(VehicleID((uint16_t)veh));
+			if (v == nullptr) continue;
+			if (Train::From(v)->lookahead == nullptr) continue;
+			uint32_t otile = 0, otd = 0, dest = 0;
+			if (!R3RAnswerGetOrigin(veh, &otile, &otd)) continue;
+			if (!R3RAnswerGetDest(veh, &dest)) continue;
+			const size_t steps = R3RAnswerStepCount(veh);
+			if (steps < 2) continue;
+			R3RAppendDesyncRow(slt, i, R3RDSK_ANSWER_BOOK, veh, otd, R3R_ROUTE_PLAN_HEADER, otile);
+			R3RAppendDesyncRow(slt, i, R3RDSK_ANSWER_BOOK, veh, 0, R3R_ANSWER_BOOK_DEST, dest);
+			for (size_t s = 0; s < steps; s++) {
+				uint32_t tile = 0, td = 0;
+				if (!R3RAnswerStepAt(veh, s, &tile, &td)) break;
+				R3RAppendDesyncRow(slt, i, R3RDSK_ANSWER_BOOK, veh, (uint32_t)s, td, tile);
+			}
+		}
+	}
+
 	/* R3R (第 537 轮续, L-11): 体检 —— 凡是被写进存档、却不在校验和视野里的 kind，
 	 * 都是"两端分叉但检不出"的候选。只在联机时有意义：单机 `UpdateStateChecksum()`
 	 * 整个函数早退，`_r3r_checksum_kinds` 恒 0，那样会把所有 kind 都算成缺失。
-	 * 结论存进静态变量，由 `R3RWriteDesyncSummary()` 打进 desync 报告。 */
+	 * 结论存进静态变量，由 `R3RWriteDesyncSummary()` 打进 desync 报告。
+	 *
+	 * R3R (第 565 轮, KI-783): 18/19 是**每端自算的缓存**，联机下被整体禁用
+	 * （见 `R3RUpdateStateChecksum()` 里那段说明），刻意不进校验和。
+	 * 因此它们必须从体检里排除，否则每次存档都会误报
+	 * `R3R-SC-COVERAGE missing kind=18/19`，把一个已知的有意设计报成缺陷。 */
 	if (_networking) {
-		_r3r_coverage_missing = _r3r_saved_kinds & ~_r3r_checksum_kinds;
+		const uint32_t r3r_cache_kinds = (1u << (uint32_t)R3RDSK_ROUTE_PLAN)
+				| (1u << (uint32_t)R3RDSK_ANSWER_BOOK);
+		_r3r_coverage_missing = (_r3r_saved_kinds & ~r3r_cache_kinds) & ~_r3r_checksum_kinds;
 	}
 }
 
@@ -19352,12 +20053,43 @@ void Load_R3DS()
 				break;
 			}
 
+			case R3RDSK_MOVING_BLOCK:
+				/* 与写侧对称：key = 链头，a = 入口轨向，tile = 入口格。 */
+				_r3r_moving_block[rec.key] = R3RMovingBlockState{TileIndex(rec.tile), (Trackdir)rec.a};
+				break;
+
+			case R3RDSK_ROUTE_PLAN:
+				/* 与写侧对称：b == 哨兵即头行（tile = 目的地），否则是步行。 */
+				if (rec.b == R3R_ROUTE_PLAN_HEADER) {
+					R3RRoutePlanLoadDest(rec.key, rec.tile);
+				} else {
+					R3RRoutePlanLoadStep(rec.key, rec.a, rec.tile, rec.b);
+				}
+				break;
+
+			case R3RDSK_ANSWER_BOOK:
+				/* 与写侧对称：头行（a = origin 轨向）/ 目的地行 / 步行。 */
+				if (rec.b == R3R_ROUTE_PLAN_HEADER) {
+					R3RAnswerLoadBegin(rec.key);
+					R3RAnswerLoadOrigin(rec.key, rec.tile, rec.a);
+				} else if (rec.b == R3R_ANSWER_BOOK_DEST) {
+					R3RAnswerLoadDest(rec.key, rec.tile);
+				} else {
+					R3RAnswerLoadStep(rec.key, rec.a, rec.tile, rec.b);
+				}
+				break;
+
 			default:
 				/* R3RDSK_RETIRED_ORPHAN_STAMP and any future kind are ignored on purpose:
 				 * a later version may add rows here and an older binary must still load. */
 				break;
 		}
 	}
+
+	/* R3R (第 557 轮, M3): L1 轨迹层收尾 —— 丢掉不足两步 / 步号跳号的车。 */
+	R3RRoutePlanFinalise();
+	/* R3R (第 560 轮, M6, D13): 既有答案本同样收尾。 */
+	R3RAnswerLoadFinalise();
 }
 
 /**
@@ -19573,7 +20305,22 @@ void R3RUpdateStateChecksum()
 			| (1u << (uint32_t)R3RDSK_DEPOT_SELF_RELEASE)
 			| (1u << (uint32_t)R3RDSK_COUPLE_PARTIAL_RESERVE)
 			| (1u << (uint32_t)R3RDSK_ORPHAN_SEEN)
-			| (1u << (uint32_t)R3RDSK_LOOP_MEMO);
+			| (1u << (uint32_t)R3RDSK_LOOP_MEMO)
+			| (1u << (uint32_t)R3RDSK_MOVING_BLOCK);
+	/* R3R (第 565 轮, KI-783): **`R3RDSK_ROUTE_PLAN`(18) 与 `R3RDSK_ANSWER_BOOK`(19)
+	 * 刻意不在这里**。
+	 *
+	 * 决定性理由（不是权衡）：本函数开头就有 `if (!_networking) return;`
+	 * —— 校验和**只在联机时计算**。而这两张表（L1 轨迹层 / L0 答案本）在联机下
+	 * 正是**被整体禁用**的（`yapf_rail.cpp` 的 `_networking` 闸，KI-695/KI-783）。
+	 * 于是把它们收进校验和，只可能产生**假失步**，永远不可能抓到真问题。
+	 *
+	 * 2026-12-08 09:21 的现场就是铁证：两端其它每一行（含 `moving_block=1` 与
+	 * `entry=15,30`）逐字相同，只有 `answer_book` 一个 1 一个 0 —— 服务端那 1 行是
+	 * **单人档带进来的**（单机时 `_networking` 为假，`R3RAnswerCommit` 正常写入），
+	 * 客户端读档后为 0。两边都没错，错的是"把每端自算的缓存算进同步判据"。
+	 *
+	 * 结论：缓存可以进存档（单机连续性需要），但**绝不进校验和**。 */
 
 	/* R3R (第 536 轮, KI-720): 指针只在确认存活后才换成编号，见 R3ROrderListIndexOrZero()。 */
 	std::vector<const OrderList *> r3r_live_orders;
@@ -19692,7 +20439,27 @@ void R3RUpdateStateChecksum()
 	for (const auto &kv : _r3r_couple_wait_heals) {
 		UpdateStateChecksum(((uint64_t)kv.first.base() << 40) ^ 0x16 ^ ((uint64_t)kv.second << 8));
 	}
+	/* R3R (第 556 轮, M2): 移动闭塞区间状态。
+	 * 段位布局：idx 占 40+、格占 4..29、轨向占 0..3，标记 `0x18 << 32` 占 35..36，
+	 * 三者互不重叠（不能像上面几行那样把标记塞在低位：格的 26 bit 会撞上来）。 */
+	for (const auto &kv : _r3r_moving_block) {
+		UpdateStateChecksum(((uint64_t)kv.first << 40) ^ ((uint64_t)kv.second.tile.base() << 4) ^
+				(uint64_t)kv.second.td ^ (((uint64_t)0x18) << 32));
+	}
 
+	/* R3R (第 565 轮, KI-783): L1 轨迹层（kind 18）与 L0 答案本（kind 19）**不进校验和**。
+	 *
+	 * 它们曾经（M6）在这里被遍历过，理由是"缓存两端不同就是分叉的早期信号"。
+	 * 2026-12-08 09:21 的联机现场证明这个理由不成立：整个摘要里只有
+	 * `answer_book` 一个 1 一个 0（服务端那行是**单人档带进来的**），
+	 * 其余每一行 —— 包括 `moving_block=1 veh=0 entry=15,30` —— 逐字相同，
+	 * 也就是说**模拟根本没有分叉**，被报出来的只是缓存的差异。
+	 *
+	 * 更根本的理由是结构性的：本函数只在联机时运行（开头 `if (!_networking) return;`），
+	 * 而这两张缓存在联机下**本来就被整体禁用**（`yapf_rail.cpp` 的 `_networking` 闸）。
+	 * 把"联机下必然丢弃的缓存"放进"只统计联机状态"的判据里，逻辑上只可能产生假阳性。
+	 * 它们仍然进存档（单机连续性需要），只是不再参与同步判定。
+	 */
 	/* 无序容器：先收集 key、排序，再遍历（见实现约束 1）。 */
 	{
 		std::vector<uint32_t> keys;
@@ -20214,6 +20981,26 @@ void R3RWriteDesyncSummary(std::string &out)
 	 * 键本身是确定的 64 位值（车 16 : 格 26 : 轨向 4），值里含 `_tick_counter`（同步量），
 	 * 所以两端同状态必得同内容。`unordered_map` 先取键排序再遍历。 */
 	fmt::format_to(std::back_inserter(out), "  session: loop_memo={}\n", _r3r_loop_memo.size());
+	/* R3R (第 556 轮, M2): 移动闭塞区间状态。M2 阶段它不影响任何判定，但两端若
+	 * 不一致就是 M3/M4 接上消费端后必然 desync 的前兆，所以现在就打出来。 */
+	fmt::format_to(std::back_inserter(out), "  session: moving_block={}\n", _r3r_moving_block.size());
+	/* R3R (第 557 轮, M3): L1 轨迹层的规模。M3 阶段它同样不影响判定，但 D7 之后它
+	 * 随存档走，两端规模不一致就说明入档/读档路径有问题。 */
+	fmt::format_to(std::back_inserter(out), "  session: route_plan={}\n", R3RRoutePlanCount());
+	/* R3R (第 560 轮, M6, D13): 既有答案本规模。它同样随存档走（D7），两端规模不一致
+	 * 就说明入档/读档路径有问题。 */
+	fmt::format_to(std::back_inserter(out), "  session: answer_book={}\n", R3RAnswerCount());
+	{
+		size_t used = 0;
+		for (const auto &kv : _r3r_moving_block) {
+			if (used++ >= 40) {
+				fmt::format_to(std::back_inserter(out), "  moving_block: ... {} more\n", _r3r_moving_block.size() - 40);
+				break;
+			}
+			fmt::format_to(std::back_inserter(out), "  moving_block: veh={} entry={},{} td={}\n",
+					kv.first, TileX(kv.second.tile), TileY(kv.second.tile), (uint32_t)kv.second.td);
+		}
+	}
 	{
 		size_t used = 0;
 		std::vector<uint64_t> keys;

@@ -1922,6 +1922,14 @@ STR_CONFIG_SETTING_NOSERVICE_HELPTEXT                           :When enabled, v
 STR_CONFIG_SETTING_R3R_DISPATCH_POOL_CAPACITY                   :Dispatch pool capacity per station yard: {STRING2}
 STR_CONFIG_SETTING_R3R_DISPATCH_POOL_CAPACITY_HELPTEXT          :Maximum number of dispatch schedules which may be stored in one yard of a station. This limits the number of stored schedules only, not the number of trains which may run one of them
 
+########### R3R moving block
+STR_CONFIG_SETTING_R3R_MOVING_BLOCK_MARGIN                      :Moving block safety margin: {STRING2} tiles
+STR_CONFIG_SETTING_R3R_MOVING_BLOCK_MARGIN_HELPTEXT             :A moving block reservation is laid down to the braking distance plus this value. A separate rule always keeps at least one tile clear of the reservation of the train ahead, so this value may be set to 0 without the reservations touching. Larger values give smoother running and more slack at the cost of keeping following trains further apart
+STR_TRACE_RESTRICT_MOVING_BLOCK                                 :Moving block section start
+STR_TRACE_RESTRICT_MOVING_BLOCK_CANCEL                          :Cancel moving block section start
+STR_ERROR_MOVING_BLOCK_NEEDS_REALISTIC_BRAKING                  :{WHITE}Moving block sections require the realistic braking model
+STR_ERROR_MOVING_BLOCK_NEEDS_ONE_WAY_PBS                        :{WHITE}Moving block sections can only start at a one-way path signal
+
 STR_CONFIG_SETTING_STATION_LENGTH_LOADING_PENALTY               :Loading speed penalty for trains that are longer than the station: {STRING2}
 STR_CONFIG_SETTING_STATION_LENGTH_LOADING_PENALTY_HELPTEXT      :When enabled, trains which are too long for the station load more slowly than a train which fits the station. This setting does not affect pathfinding
 
@@ -6383,3 +6391,7 @@ STR_COUPLE_GROUP_SHARED                                         :{BLACK}Allow ot
 STR_COUPLE_GROUP_SHARED_TOOLTIP                                 :{BLACK}With this enabled every other company may assign its own segments to this couple group, and the group is listed for them. Turning it off takes the segments of other companies back out of the group; it never changes who owns a vehicle and never separates a chain which is already coupled. To actually couple across companies, 'Allow cross-company coupling' must be enabled as well.
 STR_COUPLE_GROUP_LIST_SHARED                                    : (shared)
 STR_VEHICLE_INFO_COUPLE_PARTNER                                 :{BLACK}Paired with: {LTBLUE}{RAW_STRING}
+STR_VEHICLE_DETAILS_R3R_MB_SECTION_YES                          :{BLACK}Moving block section: {LTBLUE}Yes
+STR_VEHICLE_DETAILS_R3R_MB_SECTION_NO                           :{BLACK}Moving block section: {LTBLUE}No
+STR_VEHICLE_DETAILS_R3R_MB_ALLOWED_SPEED                        :{BLACK}Moving block line speed: {LTBLUE}{VELOCITY}
+STR_VEHICLE_DETAILS_R3R_MB_ALLOWED_SPEED_NA                     :{BLACK}Moving block line speed: {LTBLUE}-

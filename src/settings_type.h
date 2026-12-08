@@ -835,6 +835,16 @@ struct VehicleSettings {
 	uint8_t                smoke_amount;                          ///< amount of smoke/sparks locomotives produce
 	AccelerationModel      train_acceleration_model;              ///< realistic acceleration for trains
 	uint8_t                train_braking_model;                   ///< braking model for trains
+	/**
+	 * R3R: moving block safety margin, in tiles (0..16).
+	 *
+	 * The moving block reservation is laid down to `braking distance + this value`.
+	 * It is deliberately independent of the "keep at least one tile clear of the
+	 * preceding train's reservation" rule (D12): this one is "how much slack do I
+	 * want", that one is "how close may I get". 0 is a legal value and still keeps
+	 * one tile of clearance.
+	 */
+	uint8_t                r3r_moving_block_margin;
 	uint8_t                realistic_braking_aspect_limited;      ///< realistic braking lookahead is aspect limited
 	bool                   limit_train_acceleration;              ///< when using realistic braking, also limit train acceleration
 	uint8_t                train_acc_braking_percent;             ///< adjustment factor for acceleration and braking of trains

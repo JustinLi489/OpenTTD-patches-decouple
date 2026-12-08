@@ -157,6 +157,334 @@ void R3RAnswerDrop(VehicleID veh, const char *reason)
 /** 本次 TryReservePath 逐格走过的 (tile, td)，成功后由 R3RAnswerCommit() 收进表。 */
 static std::vector<R3RAnswerStep> _r3r_answer_build;
 
+/* ---- R3R (第 560 轮, M6, D13): 既有答案本（L0）的存档端接口 ----
+ *
+ * D13 口径：既有答案本入档排在 L1 之后（L1 已在 M3 入档）。理由不变 —— 它是纯性能
+ * 优化，丢了只损失一次 A*；而 L1 丢了移动闭塞状态机会错乱。
+ *
+ * **G-6 未验证就入档的风险要说清楚**：答案本的正确性建立在"A* 在同一地图上给出确定
+ * 唯一解"之上。若存在同代价多解，那么"服务端抄缓存、客户端重算"本来就可能不一致
+ * （这就是 KI-695 在联机下整体禁用它的原因）。入档让两端读**同一份**快照，只保证
+ * "读档那一刻两端相同"，不保证"之后各自继续演进仍然相同"。所以本轮的入档是
+ * **数据通路**，不解除 KI-695；两者的先后顺序仍是 D13 定的"先做 G-6 再解禁"。
+ *
+ * 失效语义保持不变：读档后第一次抄写若订不上，照旧 `R3RAnswerDrop()` 回落 A*。
+ * 因此"读档瞬间地图已被别人改过"只会导致一次白存，不会导致错走。 */
+size_t R3RAnswerCount()
+{
+	return _r3r_answer_steps.size();
+}
+
+bool R3RAnswerAt(size_t index, uint32_t *veh)
+{
+	if (index >= _r3r_answer_steps.size()) return false;
+	auto it = _r3r_answer_steps.begin();
+	std::advance(it, index);
+	if (veh != nullptr) *veh = it->first;
+	return true;
+}
+
+/**
+ * 收集全部车号（升序），供 `R3RUpdateStateChecksum()` 每 tick 遍历。
+ *
+ * 不用 `R3RAnswerAt()` 循环：那个是 `std::advance`（O(n)），整体遍历就是 O(n²)。
+ * 存档是低频事件、可以忍，但**校验和是每 tick 都跑的**，必须 O(n log n)。
+ */
+void R3RAnswerCollectKeys(std::vector<uint32_t> &out)
+{
+	out.clear();
+	out.reserve(_r3r_answer_steps.size());
+	for (const auto &kv : _r3r_answer_steps) out.push_back(kv.first);
+}
+
+bool R3RAnswerGetOrigin(uint32_t veh, uint32_t *tile, uint32_t *td)
+{
+	const auto it = _r3r_answer_origin.find(veh);
+	if (it == _r3r_answer_origin.end()) return false;
+	if (tile != nullptr) *tile = it->second.tile.base();
+	if (td != nullptr) *td = (uint32_t)it->second.trackdir;
+	return true;
+}
+
+bool R3RAnswerGetDest(uint32_t veh, uint32_t *dest)
+{
+	const auto it = _r3r_answer_dest.find(veh);
+	if (it == _r3r_answer_dest.end()) return false;
+	if (dest != nullptr) *dest = it->second.base();
+	return true;
+}
+
+size_t R3RAnswerStepCount(uint32_t veh)
+{
+	const auto it = _r3r_answer_steps.find(veh);
+	return (it == _r3r_answer_steps.end()) ? 0 : it->second.size();
+}
+
+bool R3RAnswerStepAt(uint32_t veh, size_t step, uint32_t *tile, uint32_t *td)
+{
+	const auto it = _r3r_answer_steps.find(veh);
+	if (it == _r3r_answer_steps.end() || step >= it->second.size()) return false;
+	if (tile != nullptr) *tile = it->second[step].tile.base();
+	if (td != nullptr) *td = (uint32_t)it->second[step].td;
+	return true;
+}
+
+/**
+ * 清空整本答案（读档前调用，见 train_cmd.cpp 的 `R3RSessionStateReset()`）。
+ *
+ * 第 560 轮（M6, D13）之前这本表**没有**清空入口：它靠"抄的时候订不上就丢"自我纠错，
+ * 所以同进程换档时残留行只会白抄一次。但一旦它随存档走（kind 19），残留就成了
+ * "存档里没有、内存里却有"的行 —— 读档后第一次抄写可能抄到上一局的路径。
+ * 因此必须在读档前显式清空。
+ */
+void R3RAnswerClear()
+{
+	_r3r_answer_steps.clear();
+	_r3r_answer_origin.clear();
+	_r3r_answer_dest.clear();
+	_r3r_answer_store_count.clear();
+	_r3r_answer_hit_count.clear();
+	_r3r_answer_build.clear();
+}
+
+/** 读档：开始一辆车的答案（清空旧行，留下骨架）。步号跳号由 R3RAnswerLoadStep 判定。 */void R3RAnswerLoadBegin(uint32_t veh)
+{
+	_r3r_answer_steps[veh].clear();
+}
+
+void R3RAnswerLoadOrigin(uint32_t veh, uint32_t tile, uint32_t td)
+{
+	_r3r_answer_origin[veh] = PBSTileInfo(TileIndex(tile), (Trackdir)td, true);
+}
+
+void R3RAnswerLoadDest(uint32_t veh, uint32_t dest)
+{
+	_r3r_answer_dest[veh] = TileIndex(dest);
+}
+
+void R3RAnswerLoadStep(uint32_t veh, uint32_t step, uint32_t tile, uint32_t td)
+{
+	const auto oit = _r3r_answer_origin.find(veh);
+	if (oit == _r3r_answer_origin.end()) return; // 头行缺失：整条丢弃
+	std::vector<R3RAnswerStep> &steps = _r3r_answer_steps[veh];
+	/* 行缺失（步号跳号）= "半截答案" ⇒ 整条丢弃回落 A*。宁可不抄，不可抄半截。 */
+	if (step != steps.size()) {
+		R3RAnswerDrop(VehicleID((uint16_t)veh), "load-gap");
+		return;
+	}
+	steps.push_back(R3RAnswerStep{TileIndex(tile), (Trackdir)td});
+}
+
+/** 读档收尾：丢掉不足两步的答案（无法回答"下一步"）。 */
+void R3RAnswerLoadFinalise()
+{
+	for (auto it = _r3r_answer_steps.begin(); it != _r3r_answer_steps.end(); ) {
+		if (it->second.size() < 2) {
+			_r3r_answer_origin.erase(it->first);
+			_r3r_answer_dest.erase(it->first);
+			it = _r3r_answer_steps.erase(it);
+		} else {
+			++it;
+		}
+	}
+}
+
+/* R3R (第 557 轮, M3): **L1 轨迹层（"虚预留"）**。
+ *
+ * 玩家口径（D1~D14 定案，第 553 轮 §1.3）：把"路径规划"与"预留声明"拆成两层。
+ * 这里的 L1 只回答"下一步该走哪根轨"，**不声明任何独占**；L2（地图上的预留位）
+ * 仍然只由 TryReserveRailTrackdir() 写。
+ *
+ * 与答案本（下称 L0）的三点本质区别，决定它必须是独立的一张表：
+ *
+ *  1. **"订不上"的含义相反**。L0 逐格 ReserveSingleTrack()，订不上就认定"答案已失效"
+ *     并整条丢弃；而在移动闭塞里"订不上"是**正常状态**（前车就压在那里）。同一个
+ *     布尔返回值承担两种相反语义，混在一张表里会让固定闭塞替移动闭塞背风险。
+ *  2. **岔路不再收手**。L0 抄到岔路格就 break（"岔路之后走向是决策，不作数"）；
+ *     D4 明确允许区间内走岔道，走向必须由本层固定，不能落到 FindFirstTrackdir()。
+ *  3. **联机下必须与 L0 同样禁用**（第 565 轮 KI-783 订正）。
+ *     M3 当初写的是"L1 只是查询，真订位仍由两端都跑的 TryReserveRailTrackdir() 决定，
+ *     因此不需要那道闸"。**这条理由在 M4 就不再成立了**：M4 的 D4 让区间内遇岔道时用
+ *     `R3RRoutePlanNext()` 决定走哪根轨，于是 L1 从"纯查询"变成了**决策输入**。
+ *     而 L1 的内容来自各端自己那次 A\* 的逐格序列 ⇒ 只要 A\* 有任何非确定性（G-6），
+ *     就会经由"L1 → 岔道选择 → 铺不同的预留 → 走不同的道"直接传导成联机失步。
+ *     修法：与 L0 完全同构 —— 写入端（`R3RRoutePlanCommit`）与消费端
+ *     （`R3RRoutePlanNext`）都加 `_networking` 闸，**两端都拦**。
+ *     代价：联机下区间内遇岔道退回 A\*（`okay=false`，与"该功能不存在"逐字一致）；
+ *     移动闭塞的核心（按制动距离铺预留、跟车间隔、棘轮加速）不依赖 L1，全部保留。
+ *
+ * 生命周期：与 L0 同源（主寻路成功后提交），但**不因订不上而失效**；离开移动闭塞
+ * 状态、换单、链结构变化时由调用方 drop（D11）。 */
+static std::map<uint32_t, TileIndex> _r3r_route_dest;
+static std::map<uint32_t, std::vector<R3RAnswerStep>> _r3r_route_steps;
+/* 排序后的车号缓存，供存档端按序号遍历（std::map 本身有序，但存档端要按下标取）。 */
+static std::vector<uint32_t> _r3r_route_index;
+static bool _r3r_route_index_dirty = true;
+
+static void R3RRoutePlanTouchIndex()
+{
+	_r3r_route_index_dirty = true;
+}
+
+/** 丢弃某车的 L1 轨迹（卖车/解挂/掉头/离开区间）。 */
+void R3RRoutePlanDrop(VehicleID veh, const char *reason)
+{
+	const uint32_t key = veh.base();
+	if (_r3r_route_steps.erase(key) == 0 && _r3r_route_dest.erase(key) == 0) return;
+	_r3r_route_dest.erase(key);
+	R3RRoutePlanTouchIndex();
+}
+
+/** 会话态清空（读档前 / Load_R3DS 开头）。 */
+void R3RRoutePlanClear()
+{
+	_r3r_route_steps.clear();
+	_r3r_route_dest.clear();
+	R3RRoutePlanTouchIndex();
+}
+
+/** 把本次刚铺过的路径**复制**一份进 L1（L0 的 R3RAnswerCommit 会 swap 走原向量）。 */
+void R3RRoutePlanCommit(VehicleID veh, TileIndex order_dest)
+{
+	/* R3R (第 565 轮, KI-783): 联机下**不写入**，与 L0 完全同构（见上方 P-4 第③条）。
+	 *
+	 * 为什么必须拦在写入端：L1 的每一行都来自**本端自己那次 A\*** 的逐格序列。
+	 * 若两端 A\* 在"同代价多解"时给出不同路径（G-6 尚未验证），L1 就会不同；
+	 * 而 L1 现在是岔道决策的输入（M4/D4）⇒ 直接失步。
+	 * 只拦消费端不够：L1 进存档也进校验和（kind 18），两端内容不同会报出
+	 * **假失步**（模拟其实一致）。所以写入端也要拦，让两端都是空表。 */
+	if (_networking) {
+		R3RRoutePlanDrop(veh, "networking");
+		return;
+	}
+	const uint32_t key = veh.base();
+	if (_r3r_answer_build.size() < 2) {
+		R3RRoutePlanDrop(veh, "empty");
+		return;
+	}
+	_r3r_route_steps[key] = _r3r_answer_build;
+	_r3r_route_dest[key] = order_dest;
+	R3RRoutePlanTouchIndex();
+}
+
+/**
+ * 查询：车停在 (origin_tile, origin_td) 时，L1 说下一步走哪根轨。
+ *
+ * 这是 M4 让移动闭塞"沿答案本延伸"的唯一入口，也是它替代
+ * `FindFirstTrackdir(ft.new_td_bits)`（train_cmd.cpp 的 walk 主循环）的地方。
+ * 今天还没有调用者。
+ *
+ * @return false 表示本车没有轨迹 / origin 不在这条轨迹上（调用方回落到原生做法）。
+ */
+bool R3RRoutePlanNext(const Train *v, TileIndex origin_tile, Trackdir origin_td, Trackdir *next_td)
+{
+	/* R3R (第 565 轮, KI-783): 联机下**不消费**，与 L0 的 `R3RAnswerReplay()` 同构。
+	 *
+	 * 双保险：即使本端 L1 里还有行（例如读了单机存档带进来的 kind 18，
+	 * 那种情况下两端内容相同、本可安全使用），也一律不用。
+	 * 理由是"决策输入必须只来自同步量"这条不变量要比"能不能少跑一次 A\*"重要得多 ——
+	 * 一次失步的代价远大于联机下多跑几次 A\*。 */
+	if (_networking) return false;
+	if (v == nullptr) return false;
+	const uint32_t key = v->index.base();
+	auto it = _r3r_route_steps.find(key);
+	if (it == _r3r_route_steps.end()) return false;
+	/* 换单：物理状态没变、轨迹却指向别处。与 L0 用同一个判据（`_r3r_answer_dest`）。 */
+	const auto dit = _r3r_route_dest.find(key);
+	if (dit == _r3r_route_dest.end() || dit->second != v->dest_tile) return false;
+
+	const std::vector<R3RAnswerStep> &steps = it->second;
+	for (size_t i = 0; i + 1 < steps.size(); i++) {
+		if (steps[i].tile == origin_tile && steps[i].td == origin_td) {
+			if (next_td != nullptr) *next_td = steps[i + 1].td;
+			return true;
+		}
+	}
+	return false;
+}
+
+/* ---- 存档端接口（写侧在 train_cmd.cpp 的 Save_R3DS） ---- */
+
+size_t R3RRoutePlanCount()
+{
+	if (_r3r_route_index_dirty) {
+		_r3r_route_index.clear();
+		_r3r_route_index.reserve(_r3r_route_steps.size());
+		for (const auto &kv : _r3r_route_steps) _r3r_route_index.push_back(kv.first);
+		_r3r_route_index_dirty = false;
+	}
+	return _r3r_route_index.size();
+}
+
+bool R3RRoutePlanAt(size_t index, uint32_t *veh)
+{
+	if (index >= R3RRoutePlanCount()) return false;
+	if (veh != nullptr) *veh = _r3r_route_index[index];
+	return true;
+}
+
+bool R3RRoutePlanGetDest(uint32_t veh, uint32_t *dest)
+{
+	const auto it = _r3r_route_dest.find(veh);
+	if (it == _r3r_route_dest.end()) return false;
+	if (dest != nullptr) *dest = it->second.base();
+	return true;
+}
+
+size_t R3RRoutePlanStepCount(uint32_t veh)
+{
+	const auto it = _r3r_route_steps.find(veh);
+	return (it == _r3r_route_steps.end()) ? 0 : it->second.size();
+}
+
+bool R3RRoutePlanStepAt(uint32_t veh, size_t step, uint32_t *tile, uint32_t *td)
+{
+	const auto it = _r3r_route_steps.find(veh);
+	if (it == _r3r_route_steps.end() || step >= it->second.size()) return false;
+	if (tile != nullptr) *tile = it->second[step].tile.base();
+	if (td != nullptr) *td = (uint32_t)it->second[step].td;
+	return true;
+}
+
+/* ---- 读档端接口（读侧在 train_cmd.cpp 的 Load_R3DS） ---- */
+
+void R3RRoutePlanLoadDest(uint32_t veh, uint32_t dest)
+{
+	_r3r_route_dest[veh] = TileIndex(dest);
+	_r3r_route_steps[veh].clear();
+	R3RRoutePlanTouchIndex();
+}
+
+void R3RRoutePlanLoadStep(uint32_t veh, uint32_t step, uint32_t tile, uint32_t td)
+{
+	const auto dit = _r3r_route_dest.find(veh);
+	if (dit == _r3r_route_dest.end()) return; // 该车已被判为残破，丢弃后续行
+	std::vector<R3RAnswerStep> &steps = _r3r_route_steps[veh];
+	/* 行缺失（步号跳号）= "半截答案"，整条丢弃回落 A*。宁可重算，不可抄半截。 */
+	if (step != steps.size()) {
+		_r3r_route_dest.erase(veh);
+		_r3r_route_steps.erase(veh);
+		R3RRoutePlanTouchIndex();
+		return;
+	}
+	steps.push_back(R3RAnswerStep{TileIndex(tile), (Trackdir)td});
+	R3RRoutePlanTouchIndex();
+}
+
+/** 读档收尾：丢掉不足两步的车（无法回答"下一步"）。 */
+void R3RRoutePlanFinalise()
+{
+	for (auto it = _r3r_route_steps.begin(); it != _r3r_route_steps.end(); ) {
+		if (it->second.size() < 2) {
+			_r3r_route_dest.erase(it->first);
+			it = _r3r_route_steps.erase(it);
+		} else {
+			++it;
+		}
+	}
+	R3RRoutePlanTouchIndex();
+}
+
 /** 把本次刚铺过的路径收进答案本。只在主寻路（非 unstafe_pos）路径上调用。 */
 static void R3RAnswerCommit(VehicleID veh, TileIndex order_dest)
 {
@@ -2048,7 +2376,13 @@ public:
 				const bool r3r_is_couple = (Yapf().R3RMeetTile() != INVALID_TILE);
 				if (this->TryReservePath(target, node->GetLastTile(), /*atomic*/ true, /*check_target_free*/ true, /*record_answer*/ !r3r_is_couple)) {
 					/* R3R (答案本): 本次路径已逐格铺好，收进答案本供下一次照抄。 */
-					if (!r3r_is_couple) R3RAnswerCommit(v->index, v->dest_tile);
+					/* R3R (第 557 轮, M3): L1 轨迹层在同一处提交，但**必须先于** L0 ——
+					 * R3RAnswerCommit() 会把 `_r3r_answer_build` swap 走（联机时直接 clear），
+					 * 之后就没有可复制的序列了。 */
+					if (!r3r_is_couple) {
+						R3RRoutePlanCommit(v->index, v->dest_tile);
+						R3RAnswerCommit(v->index, v->dest_tile);
+					}
 				}
 			}
 		}

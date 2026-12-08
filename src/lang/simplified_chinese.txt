@@ -1921,6 +1921,14 @@ STR_CONFIG_SETTING_NOSERVICE_HELPTEXT                           :"打开"时，�
 STR_CONFIG_SETTING_R3R_DISPATCH_POOL_CAPACITY                   :每站场调度池容量：{STRING}
 STR_CONFIG_SETTING_R3R_DISPATCH_POOL_CAPACITY_HELPTEXT          :一个车站的一个站场最多可存储多少份可分配的班次排程. 本项只限制存储的排程数量, 不限制可同时领取它们的列车数量
 
+########### R3R moving block
+STR_CONFIG_SETTING_R3R_MOVING_BLOCK_MARGIN                      :移动闭塞安全余量：{STRING} 格
+STR_CONFIG_SETTING_R3R_MOVING_BLOCK_MARGIN_HELPTEXT             :移动闭塞的预留会铺到「制动距离 + 本设置值」。此外另有一条规则：与前车的预留之间始终保留至少 1 格间隔，因此本项设为 0 时两者的预留也不会相接。数值越大行车越平顺、余量越多，但后车与前车的距离也越大
+STR_TRACE_RESTRICT_MOVING_BLOCK                                 :移动闭塞区间开始
+STR_TRACE_RESTRICT_MOVING_BLOCK_CANCEL                          :取消移动闭塞区间开始
+STR_ERROR_MOVING_BLOCK_NEEDS_REALISTIC_BRAKING                  :{WHITE}移动闭塞区间需要开启真实制动模型
+STR_ERROR_MOVING_BLOCK_NEEDS_ONE_WAY_PBS                        :{WHITE}移动闭塞区间只能在单向路径信号灯上开始
+
 STR_CONFIG_SETTING_STATION_LENGTH_LOADING_PENALTY               :站台长度装卸惩罚：{STRING}
 STR_CONFIG_SETTING_STATION_LENGTH_LOADING_PENALTY_HELPTEXT      :启用站台长度装卸惩罚。过长的火车将会在站台中装卸得更慢。此项设置不会影响寻路
 
@@ -6364,3 +6372,7 @@ STR_COUPLE_GROUP_SHARED                                         :{BLACK}允许�
 STR_COUPLE_GROUP_SHARED_TOOLTIP                                 :{BLACK}勾选后，其他公司可以把自己的段指派到本挂接分组，并且能在列表里看到本组。取消勾选会把其他公司的段从本组移出；不改变任何车辆的所有权，已经挂好的列车也不会被解开。要真正挂上，还需要同时勾选“允许跨公司挂接”
 STR_COUPLE_GROUP_LIST_SHARED                                    :（已共享）
 STR_VEHICLE_INFO_COUPLE_PARTNER                                 :{BLACK}正与 {LTBLUE}{RAW_STRING}{BLACK} 配对
+STR_VEHICLE_DETAILS_R3R_MB_SECTION_YES                          :{BLACK}移动闭塞区间：{LTBLUE}是
+STR_VEHICLE_DETAILS_R3R_MB_SECTION_NO                           :{BLACK}移动闭塞区间：{LTBLUE}否
+STR_VEHICLE_DETAILS_R3R_MB_ALLOWED_SPEED                        :{BLACK}移动闭塞允许速度：{LTBLUE}{VELOCITY}
+STR_VEHICLE_DETAILS_R3R_MB_ALLOWED_SPEED_NA                     :{BLACK}移动闭塞允许速度：{LTBLUE}-

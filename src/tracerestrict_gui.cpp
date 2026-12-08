@@ -324,6 +324,24 @@ static const TraceRestrictDropDownListSet _long_reserve_value = {
 	_long_reserve_value_str, _long_reserve_value_val,
 };
 
+/* R3R: moving block section start. Deliberately not flagged with
+ * TRDDLIF_REALISTIC_BRAKING: the entry stays visible when realistic braking is
+ * off, so that selecting it produces the "needs realistic braking" error box
+ * instead of the entry silently disappearing. */
+static const StringID _moving_block_value_str[] = {
+	STR_TRACE_RESTRICT_MOVING_BLOCK,
+	STR_TRACE_RESTRICT_MOVING_BLOCK_CANCEL,
+};
+static const uint _moving_block_value_val[] = {
+	TRMBVF_MOVING_BLOCK_START,
+	TRMBVF_CANCEL_MOVING_BLOCK,
+};
+
+/** value drop down list for moving block types strings and values */
+static const TraceRestrictDropDownListSet _moving_block_value = {
+	_moving_block_value_str, _moving_block_value_val,
+};
+
 static const StringID _wait_at_pbs_value_str[] = {
 	STR_TRACE_RESTRICT_WAIT_AT_PBS,
 	STR_TRACE_RESTRICT_WAIT_AT_PBS_CANCEL,
@@ -635,6 +653,7 @@ static std::span<const TraceRestrictDropDownListItem> GetActionDropDownListItems
 		{ TRIT_PF_PENALTY,               STR_TRACE_RESTRICT_PF_PENALTY,               TRDDLIF_NONE },
 		{ TRIT_RESERVE_THROUGH,          STR_TRACE_RESTRICT_RESERVE_THROUGH,          TRDDLIF_NONE },
 		{ TRIT_LONG_RESERVE,             STR_TRACE_RESTRICT_LONG_RESERVE,             TRDDLIF_NONE },
+		{ TRIT_MOVING_BLOCK,             STR_TRACE_RESTRICT_MOVING_BLOCK,             TRDDLIF_NONE },
 		{ TRIT_NEWS_CONTROL,             STR_TRACE_RESTRICT_NEWS_CONTROL,             TRDDLIF_NONE },
 		{ TRIT_SLOT,                     STR_TRACE_RESTRICT_SLOT_OP,                  TRDDLIF_NONE },
 		{ TRIT_SLOT_GROUP,               STR_TRACE_RESTRICT_SLOT_GROUP_OP,            TRDDLIF_NONE },
@@ -2018,6 +2037,22 @@ static void FillInstructionString(format_buffer &instruction_string, const Trace
 				}
 				break;
 
+			case TRIT_MOVING_BLOCK:
+				switch (static_cast<TraceRestrictMovingBlockValueField>(item.GetValue())) {
+					case TRMBVF_MOVING_BLOCK_START:
+						set_instruction(STR_TRACE_RESTRICT_MOVING_BLOCK);
+						break;
+
+					case TRMBVF_CANCEL_MOVING_BLOCK:
+						set_instruction(STR_TRACE_RESTRICT_MOVING_BLOCK_CANCEL);
+						break;
+
+					default:
+						NOT_REACHED();
+						break;
+				}
+				break;
+
 			case TRIT_WAIT_AT_PBS:
 				switch (static_cast<TraceRestrictWaitAtPbsValueField>(item.GetValue())) {
 					case TRWAPVF_WAIT_AT_PBS:
@@ -2637,6 +2672,10 @@ public:
 						this->ShowDropDownListWithValue(&_long_reserve_value, item.GetValue(), false, TR_WIDGET_VALUE_DROPDOWN, 0, hidden);
 						break;
 					}
+
+					case TRVT_MOVING_BLOCK:
+						this->ShowDropDownListWithValue(&_moving_block_value, item.GetValue(), false, TR_WIDGET_VALUE_DROPDOWN, 0, 0);
+						break;
 
 					case TRVT_WAIT_AT_PBS:
 						this->ShowDropDownListWithValue(&_wait_at_pbs_value, item.GetValue(), false, TR_WIDGET_VALUE_DROPDOWN, 0, 0);
@@ -4040,6 +4079,12 @@ private:
 							right_sel->SetDisplayedPlane(DPR_VALUE_DROPDOWN);
 							this->EnableWidget(TR_WIDGET_VALUE_DROPDOWN);
 							this->GetWidget<NWidgetCore>(TR_WIDGET_VALUE_DROPDOWN)->SetString(GetDropDownStringByValue(&_long_reserve_value, item.GetValue()));
+							break;
+
+						case TRVT_MOVING_BLOCK:
+							right_sel->SetDisplayedPlane(DPR_VALUE_DROPDOWN);
+							this->EnableWidget(TR_WIDGET_VALUE_DROPDOWN);
+							this->GetWidget<NWidgetCore>(TR_WIDGET_VALUE_DROPDOWN)->SetString(GetDropDownStringByValue(&_moving_block_value, item.GetValue()));
 							break;
 
 						case TRVT_WAIT_AT_PBS:
