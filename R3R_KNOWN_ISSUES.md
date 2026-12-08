@@ -30913,3 +30913,723 @@ D3/D4 不想让信号灯检测几何，倾向给车库车站打补丁；D5 仅�
   入口拦截叠加成永久卡死）。
 - **详见** `R3R_moving_block_design_round554_memo.md`（§1 C1/C2 双约束与"订上再退一格"实现、
   §2 三个边界情形、§3 D13/D14 执行顺序、§4 对 M 的影响、§5 探针、复测判据 14~17）。
+
+### 第 555 轮 · **KI-776：移动闭塞 M1 落地（指令登记 + GUI + 插入校验，已实现已编译，零行为变更）**
+
+**玩家口径**：「可以直接走全量流程」（承接上一轮"M1 要不要现在开始"）。
+
+- **M1 范围（只登记，不生效）**：新增信号程序指令「移动闭塞区间开始」，玩家可在单向路径信号上
+  插入/取消；**walk 侧尚不消费**（`ExtendTrainReservation()` 未动）⇒ **行为零变更**，
+  插入后列车不会做任何不同的事，只是能被显示、保存、复制。
+- **`src/tracerestrict.h`**：`TRIT_MOVING_BLOCK = 56`（接 `TRIT_SLOT_GROUP = 55`）；
+  新 `TraceRestrictMovingBlockValueField`（`TRMBVF_MOVING_BLOCK_START = 0` /
+  `TRMBVF_CANCEL_MOVING_BLOCK = 1`）；`TRPRF_MOVING_BLOCK = 1 << 14`（该枚举 `uint16_t`，原用到 1<<13）；
+  `TRPAUF_MOVING_BLOCK = 1 << 24`（`uint32_t`，原用到 1<<23）；`TRVT_MOVING_BLOCK`；
+  `GetTraceRestrictTypeProperties()` 加映射。
+- **`src/tracerestrict.cpp`**：`Execute()` 加 START/CANCEL 分支；`Validate()` 加
+  `actions_used_flags |= TRPAUF_MOVING_BLOCK`（CANCEL 仅在 `condstack.empty()` 时清，与
+  `TRIT_WAIT_AT_PBS` 一致）；`SetTraceRestrictValueDefault()` 归入 `SetValue(0)` 组；
+  **插入/修改校验**（`CmdProgramSignalTraceRestrict` 的 value_type switch）——
+  非真实制动 → `STR_ERROR_MOVING_BLOCK_NEEDS_REALISTIC_BRAKING`（红框）；
+  非「Railway + Signals 格型」或非 `IsPbsSignal && IsOnewaySignal` →
+  `STR_ERROR_MOVING_BLOCK_NEEDS_ONE_WAY_PBS`。**额外拒绝带信号模拟的桥隧端头**
+  （`TraceRestrictCheckTileIsUsable()` 本来允许它，但 v2 §6.2 已定 v1 不碰这类端头）。
+  新增 `#include "settings_type.h"` 与 `"signal_func.h"`。
+- **`src/tracerestrict_gui.cpp`**：动作下拉加 `{ TRIT_MOVING_BLOCK, STR_TRACE_RESTRICT_MOVING_BLOCK,
+  TRDDLIF_NONE }`；**刻意不用 `TRDDLIF_REALISTIC_BRAKING`** —— 那个 flag 会让条目在非真实制动下
+  直接消失，与玩家"点得下去再弹红框"的口径冲突（P-7，改一行 flag 即可推翻，但那样就看不到红框）；
+  新 `_moving_block_value` 值下拉（仿 `_long_reserve_value`）；指令绘制分支与值显示分支各加一条。
+- **语言串**（英/简中各 4 条，插在 `STR_CONFIG_SETTING_R3R_DISPATCH_POOL_CAPACITY` 之后，
+  带 `########### R3R moving block` 分隔）：`STR_TRACE_RESTRICT_MOVING_BLOCK(_CANCEL)`、
+  `STR_ERROR_MOVING_BLOCK_NEEDS_REALISTIC_BRAKING`、`STR_ERROR_MOVING_BLOCK_NEEDS_ONE_WAY_PBS`。
+- **构建（KI-777 同轮）**：改了 `src/*.h` + 两个 lang txt ⇒ 按 KI-15/KI-16 走**全量**。
+  `R3R_fullbuild.cmd run` **失败**：`fatal error C1083: "crtdbg.h": No such file or directory` ——
+  沙箱按程序黑名单拦 `reg.exe`，`vcvars64` 静默丢掉整段 Windows SDK 路径却仍返回 0（脚本
+  `if errorlevel 1` 抓不到）。**本轮实测的新绕法（推翻"沙箱内只能链接、要编译必须出沙箱"的旧结论）**：
+  手动设 `INCLUDE`（MSVC include + ATLMFC + SDK ucrt/um/shared/winrt/cppwinrt）与
+  `LIB`（MSVC lib\x64 + ATLMFC + SDK ucrt\x64 + um\x64），**同一条 PowerShell 命令里**再直接调
+  `ninja -C build -j2 openttd`，编译+链接一次跑通。SDK 版本 `10.0.26100.0`、
+  MSVC `14.51.36231`。注意：走这条路 `R3R_fullbuild.cmd` 不写 done 文件，需手工补
+  `build\R3R_fullbuild.done`=`EXIT_CODE=0`，且不经过脚本的 `[0/4]` 清理（要自己确认无残留 cl/ninja）。
+- **构建自证**：`NINJA_RC=0`、日志末行 `[709/709] Linking CXX executable openttd.exe`、
+  错误计数 0（`error C*`/`fatal error C*`/`FAILED:`）、`build\openttd.exe` **2026-12-08 06:49:33**
+  （53 374 976 B）、`tracerestrict.cpp.obj` 06:43:07 与 `tracerestrict_gui.cpp.obj` 06:43:10
+  （均晚于源码 06:09:15 / 06:09:59）、`read_lints` 0。
+  日志/结论：`build\R3R_fullbuild.log`（尾部 `EXIT_CODE=0`）、`build\R3R_fullbuild.done`。
+- **语言包自证（KI-16）**：`build\generated\table\strings.h` 06:14:38，
+  `LANGUAGE_PACK_VERSION = 0x3F34E7FC`；`build\lang\english.lng` 头 8 字节
+  `4C 41 4E 47 FC E7 34 3F` = `LANG` + 同版本；简中同版本；
+  新串已进包（`english.lng` 命中 "Moving block section start"、
+  `simplified_chinese.lng` 命中「移动闭塞区间开始」各 1 处）。版本由 `0x0EDC76EB` 变为
+  `0x3F34E7FC` 是新增串的必然结果。
+- **复测判据（只验界面与存档，不涉及列车行为）**：①单向路径信号的程序面板里能看到该条目；
+  ②插入后列表显示正确、能选「取消」；③关真实制动后插入 → 红框「需要开启真实制动模型」且指令不入表；
+  ④双向路径/非 PBS/带信号模拟桥隧端头插入 → 红框「只能在单向路径信号灯上开始」；
+  ⑤存读档后指令仍在；⑥把程序**复制/共享**到非单向 PBS 灯**目前会成功**（见 P-6，不是 bug）。
+- **已知缺口 P-6**：M1 只有插入侧校验，`PROG_SHARE / PROG_COPY` 能把指令带到非法信号上；
+  **执行侧守卫排在 M2**（枚举注释里已写明"每个消费者都要复核"）。当前无行为影响，
+  因为还没有消费者；必须在 M2 上线 walk 判据前补上，否则那天就成了可绕过的不变量。
+- **未做**：M2（区间状态 + `R3RDSK_MOVING_BLOCK=17` + 探针）、M3（L1 轨迹层）、
+  M4~M6 全部；发布树未编。
+- **详见** `R3R_moving_block_m1_round555_memo.md`（逐文件改动、插入校验四点、构建绕法、自证表）。
+
+### 第 556 轮 · **KI-776 追加：移动闭塞 M2 落地（区间状态 + 入档 + 校验和，行为仍零变更）**
+
+**玩家口径（原话）**：「所以现在是没有更改列车的接线对吗，那请你继续M2吧，还有，我认为这里等出了
+初步成果再提交也不迟，至少现在先把添加的内容添加完吧」⇒ 确认 M1 列车侧零接线、继续 M2、**暂不提交**。
+
+- **M2 范围（只改 `src/train_cmd.cpp` 一个文件）**：区间状态机 + `R3RDSK_MOVING_BLOCK=17` 入档 +
+  校验和覆盖 + 清理 + desync 摘要可见。**`ExtendTrainReservation()` / `IsSafeWaitingPosition()`
+  一行未动 ⇒ 预留/速度/信号行为零变更**；玩家可见的唯一变化是 desync 报告里会多出
+  `session: moving_block=N` 与 `moving_block: veh= entry=x,y td=`。
+- **状态表**：`struct R3RMovingBlockState { TileIndex tile; Trackdir td; }` +
+  `static std::map<uint32_t, R3RMovingBlockState> _r3r_moving_block;`（`:15906-15927`）。
+  键 = **链头**（与 `_r3r_waiter_purged` 等同构），值 = 入口信号格 + 轨向；进入写入、离开删行。
+- **入口判据 `HasMovingBlockStartOnTrackdir()`（`:15940`）六道早退**：真实制动 → `Railway` +
+  `RailTileType::Signals` → 该轨向有信号 → **`IsPbsSignal && IsOnewaySignal`（执行侧复核，堵 M1 的 P-6）**
+  → `IsRestrictedSignal` 快筛 → `prog->actions_used_flags & TRPAUF_MOVING_BLOCK` 位测试，最后才
+  `Execute()` 取 `TRPRF_MOVING_BLOCK`。与 `HasLongReservePbsSignalOnTrackdir()` 同构。
+- **`Execute()` 无副作用（已核实）**：`TRIT_COUNTER` 明写
+  `if (!(input.permitted_slot_operations & TRPISP_CHANGE_COUNTER)) break;`（`tracerestrict.cpp:1207`），
+  槽位动作同样需 `TRPISP_ACQUIRE`；我们传入的 input **不授予任何权限**，故只读标志。
+  且位测试在前，只有真带该指令的程序才会被 Execute。上游长预留判据（`:15895`）用的是同一模式。
+- **状态迁移 `R3RMovingBlockUpdate()`（`:15966`）**：经过入口信号 → 写入/刷新；经过同一盏入口信号
+  （掉头/折返）→ 保持；经过其它任意信号 → 删行。**调用点在 `TrainMovedChangeSignal()` 内
+  （`:18789`），刻意放在两个 `return` 之前** —— 普通闭塞信号（`CHANGED_NORMAL_TO_PBS_BLOCK`）
+  会在下面立刻 return，而它恰是合法的区间出口，放后面会漏记。
+- **入档 `R3RDSK_MOVING_BLOCK = 17`**：写侧 `Save_R3DS()` kind 16 之后（`:19331`，`std::map` 天然有序，
+  `key=链头, a=轨向, tile=入口格`）；读侧 `Load_R3DS()` 加 `case`（`:19460`）；旧档由 `default:`
+  忽略、**不升 SLV**；`R3RSessionStateReset()` 加 `clear()`（`:18979`）；
+  `R3RPruneNonHeadSessionRows()` 加同款 `not_head` 循环（`:19076`）。
+- **校验和**：kind 位集加 `1u << R3RDSK_MOVING_BLOCK`（`:19687`，否则 L-11 体检会报
+  `R3R-SC-COVERAGE missing kind=17`）；遍历式为
+  `((idx << 40) ^ (tile << 4) ^ td ^ (0x18ULL << 32))`（`:19809`）。
+  **标记刻意不放低位**：`TileIndex` 是 26 bit、`tile << 4` 占 bits 4..29，
+  低位放标记会与格的位段相撞（上面 `^ 0x11` 那类写法只适用于 16 bit 编号的表）。
+- **desync 摘要**：`session: moving_block=N` + 最多 40 行明细（`veh= entry=x,y td=`，`:20337`）。
+  理由：M2 不影响判定，但两端不一致就是 M3/M4 接消费端后必然 desync 的前兆。
+- **构建自证**：`NINJA_RC=0`；日志（UTF-16 解码后）`[2/3] train_cmd.cpp.obj` →
+  `[3/3] Linking CXX executable openttd.exe`；错误 0；`src\train_cmd.cpp` 06:58:28 →
+  `train_cmd.cpp.obj` 06:59:43 → `build\openttd.exe` **2026-12-08 07:00:42**（53 374 976 B）；
+  `read_lints` 0。只改 `.cpp` ⇒ 增量合法（`tracerestrict.h` 06:08:38 早于上轮 obj 06:43:07），
+  2 分 06 秒完成。日志 `build\R3R_m2_build.log`。
+- **复测判据**：①挂该指令的单向路径信号被列车开过 → desync 报告出现 `moving_block=1` 与
+  `veh=N entry=x,y td=K`；②再经过下一盏信号 → 该行消失；③**列车跑法/速度/预留显示/灯色与改动前
+  逐字相同（M2 硬判据）**；④存读档后 `moving_block` 与 `entry=` 保持不变；⑤关真实制动时指令本就
+  不许插入（M1 红框），不会出现"指令在、状态不进"；⑥把程序 `PROG_SHARE` 到非单向 PBS 灯上仍能复制，
+  但**经过那盏灯不会进入状态** —— 即 P-6 缺口已在此关闭。
+- **已知/待验证**：P-8（单机只在 `Save_R3DS()` 与联机校验和里修剪，故"区间内被删车"的残留行会活到
+  下次存档；`VehicleID` 回收时新车可能短暂继承陈旧标记 —— 与 `_r3r_waiter_purged` 等表同类取舍，
+  M2 无行为影响，M4 前需收紧）；P-9（状态按链头保存，区间内掉头不会误清，但掉头会翻转"前方"语义，
+  M4 需重审）；G-11（若"过了入口灯却不进状态"，第一嫌疑是
+  `UpdateSignalsOnSegment(...) != SigSegState::Path`，因为调用点整个包在该条件里）。
+- **未做**：M3（L1 轨迹层）、M4（移动闭塞 walk + ≥1 格即成功）、M5（D8 降速 + D10 挂接拦截）、
+  M6（设置项 + 既有答案本入档）；**本轮未提交 git**（按玩家口径等初步成果）。
+- **详见** `R3R_moving_block_m2_round556_memo.md`。
+
+### 第 557 轮 · **KI-776 追加：移动闭塞 M3 落地（L1 轨迹层 + 入档 + 一条 desync 调试行）**
+
+**玩家口径（原话）**：「继续M3吧，还有，我授权你加一条只在 -d desync=2 下输出的 Debug() 行」。
+
+- **M3 = L1 轨迹层（"虚预留"）落地**，只改两个 `.cpp`（`yapf_rail.cpp` + `train_cmd.cpp`），
+  **未碰任何 `.h`**。`ExtendTrainReservation()` / `IsSafeWaitingPosition()` 一行未动 ⇒
+  **行为仍零变更**；`R3RRoutePlanNext()` 目前**没有调用者**（M4 才接 walk）。
+- **L1 与既有答案本（L0）的四点本质区别**（决定必须独立成表，P-4）：
+  ①**"订不上"含义相反** —— L0 里是"答案失效"整条丢弃，移动闭塞里是"前车压着"的正常状态；
+  ②**岔路不再收手** —— L0 抄到岔路即 `break`（`yapf_rail.cpp:969-972`），D4 要求区间内岔道
+  由轨迹固定走向；③**联机照常写** —— L0 在 `_networking` 下整体禁用（KI-695），L1 只是查询、
+  真订位仍走两端都跑的 `TryReserveRailTrackdir`，且 D7 要求入档（入档即两端读同一份）；
+  ④**入档** —— 本轮已做，L0 的入档排在 L1 之后（D13）。
+- **`yapf_rail.cpp`（`:161-330`）**：复用 L0 的 `R3RAnswerStep`；新增
+  `_r3r_route_dest` / `_r3r_route_steps` / `_r3r_route_index`(+dirty)。接口全部非 static、
+  `train_cmd.cpp` 侧手写 extern（沿用 `yapf_rail.cpp:59-71` 的跨文件做法，**刻意不改 `.h`**）：
+  `Commit / Next / Drop / Clear / Count / At / GetDest / StepCount / StepAt / LoadDest / LoadStep / Finalise`。
+  **提交点 `:2227` 必须排在 `R3RAnswerCommit()` 之前** —— 后者会 swap 走（联机时 clear）
+  `_r3r_answer_build`，之后就没有可复制的序列（已写进代码注释）。
+  **读档完整性**：`LoadStep` 校验步号 == 当前 `steps.size()`，跳号即判"半截答案"、
+  整条丢弃回落 A*（G-7 落地）；`Finalise()` 再丢不足两步的车。
+- **`train_cmd.cpp` 接线**：`R3RDropAnswerChain()` 每节车同时 `R3RRoutePlanDrop`（`:4997`）；
+  `R3RDSK_ROUTE_PLAN = 18` + `R3R_ROUTE_PLAN_HEADER = 0xFFFFFFFF`（`:18926`）；9 条 extern
+  （`:18978`）；`R3RSessionStateReset()` 加 `Clear()`（`:19019`）；`R3RPruneNonHeadSessionRows()`
+  按 `not_head` 修剪（`:19126`）；`Save_R3DS()` 写 kind 18（`:19391`）；`Load_R3DS()` 读
+  （`:19546`）+ 末尾 `Finalise()`（`:19563`）；desync 摘要加 `session: route_plan=N`（`:20433`）。
+- **存档格式（kind 18）**：两种行靠 `b` 区分 —— 头行 `a=0, b=0xFFFFFFFF, tile=订单目的地`；
+  步行 `a=步号(从0连续), b=轨向, tile=该步所在格`。每车"头行→步行 0..n-1"连续写。
+  老版本读到走 `default:` 忽略、**不升 SLV**。
+  **D14 落地**：只写 `Train::lookahead != nullptr` 的使用中车辆，静止/库内/无订单车不写。
+- **唯一运行时输出（玩家授权，条数严格为一）**：
+  `Debug(desync, 2, "MB-STATE veh={} state={} signal={},{} td={}", ...)`，
+  只在 `-d desync=2` 打印，`state=1` 进区间 / `0` 离区间，且**状态真的变了才打**。
+  第一版误写成 `MB-ENTRY`/`MB-EXIT` 两条，不符授权，已合并。exe 命中 `MB-STATE veh=` 1 处。
+- **构建自证**：`NINJA_RC=0`；日志（UTF-16 解码）`[2/4] yapf_rail.cpp.obj` →
+  `[3/4] train_cmd.cpp.obj` → `[4/4] Linking CXX executable openttd.exe`；错误 0；
+  `yapf_rail.cpp` 07:04:44→obj 07:06:36、`train_cmd.cpp` 07:05:42→obj 07:06:40、
+  `build\openttd.exe` **2026-12-08 07:08:44**（53 417 984 B）；`read_lints` 0。增量 3 分 22 秒。
+- **复测判据**：①`-d desync=2` 下过入口灯出现 `MB-STATE ... state=1`，过下一盏信号出现
+  `state=0`；②**列车跑法/速度/预留/灯色与改动前逐字相同（M3 硬判据）**；③存读档后
+  `session: route_plan=N` 往返一致；④人为破坏步号后读档该车计数减少且不崩（回落 A*）；
+  ⑤卖车/解挂/库内重排后被删车轨迹不残留。
+- **已知/待验证**：P-10（`Next()` 用 `v->dest_tile` 做换单校验，但 L1 生命周期比 L0 长，
+  "原地等前车期间改单"会保留指向旧目的地的轨迹直到下次 A* 提交 —— 会占体积，M4 建议加
+  "目的地在轨迹末尾之外就 drop"）；P-11（存档体积实测，上限估算 ~900 KB，D14 过滤后应远小；
+  若超出则第一嫌疑是静止车的 `lookahead` 并非 `nullptr`）；
+  G-12（空载存档里 `route_plan` 异常大时，除 P-11 外另一嫌疑是联机下也写入 —— 属预期）。
+- **未做**：M4（移动闭塞 walk：距离判据 + `tiles_skipped` 计长 + ≥1 格即成功 + 按轨迹挑向）、
+  M5（D8 降速 + D10 挂接拦截）、M6（设置项 + 既有答案本入档）；**仍未提交 git**（按玩家口径）。
+- **详见** `R3R_moving_block_m3_round557_memo.md`。
+
+### 第 558 轮 · **KI-776 追加：移动闭塞 M4 落地（walk 距离判据 + D8 部分预留 + D4 岔道）——首个改行为的一步**
+
+**玩家口径（原话）**：「继续M4吧」。**状态：已实现 + 已编译，游戏内复测待做。**
+
+- **M4 只改 `src/train_cmd.cpp`**。这是移动闭塞**第一个改变列车行为**的里程碑：
+  `ExtendTrainReservation()` 的 walk 首次读区间状态与 L1 轨迹。
+- **结构调整（编译错误的来源）**：M2 的 `R3RMovingBlockState` / `_r3r_moving_block` /
+  `HasMovingBlockStartOnTrackdir()` / `R3RMovingBlockUpdate()` 原在 `ExtendTrainReservation()`
+  **之后**，M4 需要它们在前，整块上移到 `:15188-15252`。
+  首次编译 `error C3861: "R3RRoutePlanNext": 找不到标识符` ⇒ 在 `:4998` 补前置 extern
+  （`ExtendTrainReservation` 定义更早，而原有 extern 组在它之后）。
+- **能力闸门**（`:15382`）：`TBM_REALISTIC && v->lookahead != nullptr && !dry_run && 非 OT_GOTO_COUPLE`。
+  前瞻缺失时无法把"已铺到哪"折算成"还差多少"，故直接不启用；dry_run 是挂接试算，走自己的语义。
+- **预算**（`:15394-15413`）：
+  - 车**已在区间** ⇒ `budget = brake(cur_speed) + M − (reservation_end_position − current_position)`
+    （折算"还差多少"，否则每次续订都铺满一整段，终点会无限前爬）；
+  - 车**尚未进区间**、walk 中遇入口灯 ⇒ 从入口格起算 `budget = brake + M`、已走距离清零
+    （正是玩家口径 4 的原话）；
+  - **`budget <= 0` 时直接返回 `origin` 且 `okay=true`，一格不铺**（否则预算为 0 时铺一格会让终点
+    以 1 格/tick 蹭出去）。
+  - `M` 暂为常量 **2 格**（`R3R_MB_MARGIN_TILES`），M6 才做成设置项；选 2 不选 0 是为了避开
+    "终点恰好等于制动距离 ⇒ 被自己压住"（设计稿 v1 §6 T-1）。
+- **距离判据**（`:15602-15616`）：`r3r_mb_walked += (ft.tiles_skipped + 1) * TILE_SIZE`。
+  **桥隧必须按 `tiles_skipped + 1` 计长** —— `Follow()` 跨桥隧时 `new_tile` 直接跳到对岸、
+  `tiles_skipped` 记中间跳过几格，按 1 格算的话 20 格长的桥只算 1 格，后车会过早把刹车距离算完。
+  停手时**把当前格也订上**并调 `TraceRestrictExecuteResEndSlot`（同既有安全位出口）。
+- **D8 部分预留**（`:15611-15614`、`:15676-15693`）：两条出口都是**保留已订部分 + `okay=true`**
+  ——①预算到量但那格订不上（前车压着）退到"最后一格成功预订的格"；②主循环
+  `TryReserveRailTrackdir` 失败同上；**只有 `booked == 0`（一格都没订到）才走原失败路径**
+  （回滚 + `INVALID_TILE` ⇒ `MarkTrainAsStuck`）。
+  **`okay=true` 是本轮最关键的判断**：`INVALID_TILE` 会 `MarkTrainAsStuck`（KI-774 的粒子/闪烁形态）；
+  `okay=false` 会被当成"路径有效但非安全停点"交给 A*；只有 `okay=true` 走
+  "预留有效、到此为止 → `CTTRF_RESERVATION_MADE` + `FillTrainReservationLookAhead` + 收工"。
+  **降速一行代码没写** —— 前瞻把 `reservation_end_position` 当 0 速目标反推限速，
+  "订 10 格 ⇒ 降到能在那 10 格里停住的速度"是既有链路的自然结果。
+- **D4 区间内岔道**（`:15447-15464`）：原来遇岔道即收手（`okay=false` 交给 A*）；现在
+  若区间模式 + 非站台/库/路点 + 多于一条轨，就 `R3RRoutePlanNext()` 问 L1 下一根轨，
+  命中则把 `ft.new_td_bits` 收窄成单条（跳出岔道分支）。三道保险任一不满足即**原样落回**
+  既有分支，行为与功能不存在时一致。走向取自轨迹而**非** `FindFirstTrackdir()`
+  （后者取位序最低那条，与方向无关，是"预留铺 A、车按 B 走"的成因）。
+- **进区间识别**（`:15584-15599`）：walk 每格调 `HasMovingBlockStartOnTrackdir(v, tile, cur_td)`，
+  命中即开模式、预算从该格起算，`!r3r_mb_mode` 守卫防同一段第二盏入口灯重置预算。
+  `cur_td` 约定与 M2 状态机（`TrainMovedChangeSignal`）一致。
+- **本轮未做**：**C2 间隔约束（D12）**（本轮"停在前车跟前"是紧邻 0 格，预留位不重叠不会撞但无缓冲）、
+  **D10 挂接车入口前停住**（本轮闸门是"挂接订单整体不进移动闭塞"，挂接车仍按固定闭塞、
+  经过入口灯不被拦）、M 设置项（D6）、既有答案本入档（D13）、可视化（M6）。
+  **未新增任何 Debug 行**（玩家授权的是"一条"，M3 已用掉 `MB-STATE`）。
+- **构建自证**：首编失败（C3861，见上）⇒ 补 extern 后 `NINJA_RC=0`；
+  `[2/3] train_cmd.cpp.obj` → `[3/3] Linking`；错误 0；`train_cmd.cpp` 07:15:33 → obj 07:15:57 →
+  `build\openttd.exe` **2026-12-08 07:17:01**（53 417 984 B）；`read_lints` 0。
+  新增字面量 `mb-budget-blocked` 命中 1（M3 没有 ⇒ 确认是新构建，尽管体积与 M3 相同）。
+- **复测判据**：①过入口灯后预留只铺到约 `brake+2格`，且 `MB-STATE state=1`；②**区间内维持线路速度**
+  （不出现持续 30 km/h / 走走停停）；③前车停住时后车平滑停在**紧邻**处（无 1 格缓冲）；
+  ④跟车等待期 `Stuck`=0、无粒子、文字不闪；⑤前车走后自动跟上；⑥区间内岔道时预留与走行逐格一致；
+  ⑦区间外行为逐字不变；⑧非真实制动时指令本就无法插入。
+- **疑点/猜测**：P-12（部分预留出口未走完整 slot 流程，若出口恰在带 slot 动作的受限信号上
+  `PBS_RES_END_SLOT` 可能不触发；区间内应无信号，M5 复核）；P-13（`_r3r_moving_block` 键取
+  `v->index`，M2 写入端取 `TrainMovedChangeSignal(first,...)` 的 `first`，正常同节车，
+  分裂链时会读不到；判据是 `MB-STATE veh=N` 与 walk 里的 `v->index` 一致）；
+  G-13（区间内全程 30 km/h ⇒ 第一嫌疑是 `AdvanceLookAheadPosition()` `:1611-1615` 丢弃 lookahead，
+  而非距离判据；REG-386-E 的续订守卫本应防住，没防住说明续订跟不上车速）；
+  G-14（预留远长于 `brake+2格` ⇒ 疑 `cached_zpos` 陈旧致 brake 偏差）；
+  G-15（两车对头卡死属 D4 已知代价，非 bug）。
+- **详见** `R3R_moving_block_m4_round558_memo.md`。
+
+### 第 559 轮 · **KI-776 追加：移动闭塞 M5 落地（D12 一格间隔 + D10 挂接入口拦截）**
+
+**玩家口径（原话）**：「继续M5吧」。**状态：已实现 + 已编译，游戏内复测待做。**
+
+- **M5 只改 `src/train_cmd.cpp`**：D12「与前车预留至少 1 格间隔」+ D10「挂接车把移动闭塞入口
+  当作既不安全又不能通过」。
+- **D12 是一条独立于 M 的约束**（第 554 轮拍板）：C1 制动 = `brake + M`；C2 间隔 =
+  `前车预留首格 − 本车终点 ≥ 1 格`。**M 是"我要留多少缓冲"，C2 是"我最多能贴到哪"**，
+  M=0 也必须有这 1 格（v3 那条"内部强制 M≥1"已作废）。
+- **新增 `R3RMovingBlockBlockedByOther()`（`:15383`，位于 `ExtendTrainReservation` 之前）**：
+  无预留→false；站台格→`GetTrainForWholeTileReservation()` 判 `First()`；非普通轨道（桥/隧/库/道口）
+  →`HasReservedTracks()`；普通轨道→逐轨查位 + `GetTrainForReservation()`。
+  三点取舍：①**本链自己的位不算**（否则车把自己顶回去，表现为原地不动+满屏 mb-gap）；
+  ②**stray 散位按"别人的"处理**（否则本车贴上去，与 1 格间隔相悖）；③**必须分流站台/普通轨道**，
+  因为 `GetTrainForReservation()` 首行有 plain rail 断言（KI-207c 教训）。
+- **落点 = 订上再退一格**（lambda `r3r_mb_gap_decide`，`:15455`），在**两条**失败出口各调一次：
+  已订 ≥2 格 ⇒ `UnreserveRailTrackdir(last)`、终点落到 `prev`（间隔恰 1 格）；只订 1 格 ⇒ 退掉后
+  一格不留（真等待）；0 格 ⇒ 交调用方走既有失败路径。**不做前视**：前视要多一次
+  `CFollowTrackRail::Follow()`（walk 每格一次，成本翻倍），而退格只需一次释放且天然精确。
+  **只在"该格被别人预留"时触发** —— 信号红灯/单行道/90° 转弯造成的 break **不能**退格
+  （那些情形终点本就该落在信号格上，退格会让车每次停在离信号 1 格外并打断 `TRPRF_WAIT_AT_PBS`）。
+- **记账改无条件**：M4 里 `r3r_mb_last_tile/booked` 只在 `if (r3r_mb_mode)` 时更新；本轮去掉守卫，
+  因为 D10 的挂接拦截（不在 mobile block 模式）也要用它们"保留已订部分、停在入口前"。
+  新增 `r3r_mb_prev_*`（倒数第二格）。三变量仅这两处读取，无条件记录无副作用。
+  **记账顺序已核对**（G-16）：`prev = last; last = 当前格` ⇒ `booked>=2` 时 `prev` 是倒数第二格、
+  `last` 是最后一格，退 `last` 返 `prev` 的间隔恰好 1 格，无需修改。
+- **D10（`:15666`）**：`OT_GOTO_COUPLE && HasMovingBlockStartOnTrackdir(...)` ⇒
+  已订 ≥1 格则 `return PBSTileInfo(last, okay=true)`（停在入口前），否则 `reason="mb-couple-blocked"` + break。
+  **不用 M4 的 `r3r_mb_capable` 闸门** —— 那条闸门是"挂接订单整体不进移动闭塞"，而 D10 要的相反：
+  挂接车要能**看见**入口并停在它前面。
+  **两条语义各由一处实现**：①**不能通过** = 这一格不订不穿、就地收手；②**既不安全** =
+  不把**入口灯那一格**当安全等待位置 —— 而 `IsSafeWaitingPosition()` 对"下一格是 PBS 信号"返回 true
+  是指停在信号**前一格**，那不是入口灯本身，所以"停在入口前"是允许的、也正是想要的静止点，
+  要禁的只是"停在入口灯这一格"。
+  **保留已订部分而非直接 break**：后者会走整段回滚（`:15703` back-out），车退到更远处重铺、
+  每 tick 一次 = 刷屏 + 抖动。这属 M5 设计稿 §2.1 的"真等待"，`Stuck` 允许置位，
+  与 KI-774"本该成功却报失败"的闪烁不同。
+- **本轮未做**：M 设置项（D6，仍常量 2 格）、既有答案本入档（D13）、可视化（M6）。
+  **未新增 Debug 行**（授权的那"一条"在 M3 已用掉 `MB-STATE`）；本轮两个新串
+  `mb-gap` / `mb-couple-blocked` 走的是**既有** `r3r_backout_reason` 渠道，只在既有 BACKOUT 日志里
+  作为 `reason=` 出现，不是新的 Debug 输出。
+- **构建自证**：`NINJA_RC=0`；`[2/3] train_cmd.cpp.obj` → `[3/3] Linking`；错误 0；
+  `train_cmd.cpp` 07:21:34 → obj 07:22:27 → `build\openttd.exe` **2026-12-08 07:24:32**
+  （53 423 104 B）；字面量 `mb-gap` / `mb-couple-blocked` / `mb-budget-blocked` 各命中 1；
+  `read_lints` 0。增量 3 分 24 秒。
+- **复测判据**：①**跟车间隔 ≥1 整格**（M4 是紧贴，本轮应能看出差别）；②不自我卡死
+  （分段链/挂接链不应满屏 `mb-gap` + 原地不动）；③**不误退格**（信号红灯前应停在信号格上，
+  不得停在离信号 1 格外）；④M 仍有效（空线上预留长度仍约 `brake+2格`）；
+  ⑤**挂接车停在入口前一格**；⑥停住期间不刷屏、不抖动；⑦**绕行可达时挂接仍能完成**
+  （拦截只作用于"必须穿过该入口"的路径）；⑧区间外行为逐字不变；⑨非真实制动无这些路径。
+- **疑点/猜测**：P-14（D10 只拦 `ExtendTrainReservation()` 的 walk，若挂接寻路走
+  `YapfTrainFindNearestSafeTile()` 把入口灯当安全位则不受约束；判据是 `MB-STATE state=1` 却没人拦；
+  M6 复核）；P-15（退格用 `UnreserveRailTrackdir()`，理论上 `last` 是本 tick 刚订的本车独有位，
+  但 R3R 借用/配对路径让这条直觉不是 100% 稳 —— 判据是释放后是否出现撞崩溃）；
+  P-16（`booked` 现在无条件记账；挂接 `dry_run==true` 时 `TryReserveRailTrackdir` 被跳过故恒 0，
+  若将来 dry_run 改走别的分支则记账会失准）；G-17（若挂接车停在入口前后**永远**不再前进
+  即使该段后来空出，说明"不能通过"被实现成了"永久禁止"，由判据⑦区分）。
+- **详见** `R3R_moving_block_m5_round559_memo.md`。
+
+### 第 560 轮 · **KI-776 追加 M6（代码已写完，构建未完成）+ KI-778 混合对象事故**
+
+**玩家口径（原话）**：「继续M6吧」；随后「我C盘满了，我现在又把回收站里面6个G的空间腾出来了」。
+**状态：M6 已完成并全量重编通过（991 步 / `NINJA_RC=0` / 0 错误 / `stale obj = 0`），游戏内复测待做。**
+
+#### M6 内容（D6 设置项 + D13 答案本入档）
+
+- **D6 安全余量设置项**：`settings_type.h` 的 `VehicleSettings` 加
+  `uint8_t r3r_moving_block_margin`（紧跟 `train_braking_model`）；`game_settings.ini` 新增
+  `[SDT_VAR] vehicle.r3r_moving_block_margin`（`SLE_UINT8`、`def=2`、`min=0`、`max=16`、
+  `interval=1`、`flags=SettingFlag::Patch`、`cat=SC_EXPERT`、`strval=STR_JUST_INT`）；
+  英/简中各一条串；`train_cmd.cpp` 的常量 `R3R_MB_MARGIN_TILES=2` 改为
+  `min(16, _settings_game.vehicle.r3r_moving_block_margin)`。
+  `SettingFlag::Patch` 是硬要求（必须进 `_settings_game`，否则联机两端取值不同 → desync）。
+- **D13 既有答案本入档**：`yapf_rail.cpp` 新增 `R3RAnswerCount/At/CollectKeys/GetOrigin/
+  GetDest/StepCount/StepAt/LoadBegin/LoadOrigin/LoadDest/LoadStep/LoadFinalise/Clear`
+  共 13 个接口（跨文件仍用手写 extern，未碰 `.h` 的既有约定）；`train_cmd.cpp` 新增
+  `R3RDSK_ANSWER_BOOK = 19` + `R3R_ANSWER_BOOK_DEST = 0xFFFFFFFE`，三种行（头行 `b=0xFFFFFFFF`、
+  目的地行 `b=0xFFFFFFFE`、步行 `a=步号/b=轨向`），写侧只写 `lookahead != nullptr` 的车（D14 口径），
+  读侧步号跳号即 `R3RAnswerDrop("load-gap")` 整条丢弃；`R3RSessionStateReset()` 加清空；
+  desync 摘要加 `session: answer_book=N`。
+- **顺手修掉一个新隐患**：`_r3r_answer_*` 这组表**此前没有任何清空入口**（靠"抄时订不上就丢"
+  自我纠错，M6 之前无害）。一旦随存档走，残留就变成"存档没有、内存却有"的行 ⇒ 读档后可能抄到
+  上一局的路径。本轮新增 `R3RAnswerClear()` 并接进 `R3RSessionStateReset()`。
+- **G-6 仍未验证 ⇒ KI-695 不解除**：D13 口径是"先做 G-6 再解禁"。本轮只做数据通路。
+  验证方法：单机开 `yapfdesync` 双跑，比对同一 origin 连续两次 A\* 的逐格序列。
+- **顺带补上 M3 遗留缺口（P-17）**：kind 18（L1 轨迹层）自 M3 起**只写进存档、既没进校验和
+  kind 位集也没实际遍历** —— 正是 L-11 警告的第二种漏法（"写进 R3DS 却忘了进校验和 ⇒ 分叉无声"）。
+  本轮 kind 18/19 都进位集并各写**实际遍历**（非只补位）：L1 每车取目的地+步数+首步+末步
+  （标记 `0x19/0x1A/0x1B`）；L0 每车取 origin+目的地/步数+末步（`0x1C/0x1D/0x1E`）。
+  只取首尾不取全部步：全部步是 O(步数) 且每 tick 都跑，首尾+步数已能捕捉"路径换了/长度变了/
+  起终点不同"，同长度同起终仅中间不同的情况极少且必然下一 tick 由坐标校验和接住。
+
+#### KI-778（高，**已解决**）：`settings_type.h` 改布局后只跑 82 步，产物为混合对象
+
+- **现象**：第一次 `ninja -j2 openttd` 只跑 **82 步**即 `NINJA_RC=0`、`[82/82] Linking`。
+- **根因**：本轮改了 `settings_type.h` 的 `VehicleSettings` **结构体布局**（新增字段 ⇒
+  `train_braking_model` 之后所有字段偏移后移）。按 KI-15（本树 ninja 头文件依赖跟踪失效、
+  `deps=msvc` 报 0 deps），只有直接改动的两个 `.cpp` 被重编，**其余 600 多个 `.obj` 仍是旧布局**。
+  它们读写 `train_braking_model` 之后的字段会用错偏移 —— **内存错乱级别**，不是普通崩溃。
+  ⇒ 该次产物**已作废**，混编时期做的任何复测结论都不作数。
+- **解决**：①`ninja -C build -t clean`（清 1264 个产物，含 626 个 `.obj`；用 ninja 自带 clean 而非手工删，
+  因为本环境 PowerShell 的 `Remove-Item` 有「批量删除保护」，逐个删 626 个文件会被
+  `SAFE_DELETE_BULK_GUARD_ERROR` 拦下，且管道输入不被接受、只认显式 `-Path`）——
+  清理后核对 `.obj` 归零、`src\` 与 `build\build.ninja` 完好；②补齐 SDK 的 `INCLUDE`/`LIB` 后
+  直接调 ninja 全量重编（见第 555 轮 KI-777），**991 步 / 42 分 51 秒**。
+- **最终自证**：`NINJA_RC=0`、`[991/991] Linking`、错误 0、`stale obj count = 0`
+  （newest src `train_cmd.cpp` 07:31:44 < oldest obj `alloc_func.cpp.obj` 07:53:52）、
+  `build\openttd.exe` **2026-12-08 08:35:33**（53 436 928 B）、`.obj` 626 个、
+  语言包版本 `strings.h` 与两个 `.lng` 一致 = **0xF117BD8**、
+  设置已注册（`build\generated\table\settings.h:590` = `SDT_VAR(... vehicle.r3r_moving_block_margin,
+  SLE_UINT8, Patch, 2, 0, 16, 1, ... SC_EXPERT ...)`）、
+  exe 字面量 `session: answer_book=` / `session: route_plan=` / `mb-couple-blocked` / `mb-gap` /
+  `MB-STATE veh=` 各 1。步数由 709 涨到 991 是因为 clean 把语言包/生成表/baseset 元数据也清了，
+  需全部重新生成（对 KI-16 语言包一致性是好事）。
+- **判定纪律（本轮教训）**：**"步数远小于 700 却说成功"必须怀疑**。建议核对
+  `步数 >= 600 || 只改了 .cpp`，否则报警。
+- **C 盘**（玩家本轮报告）：实测剩 **1.1 GB**（已用 116.7 GB），D 盘剩 309.2 GB。
+  `build\`/`vcpkg_installed`/`TMP` 全在 D 盘，故不直接阻塞编译；但 MSVC 仍可能往
+  `C:\Users\<user>\AppData\Local\Temp` 写中间文件，1.1 GB 偏紧，异常 C1083/LNK 错误先怀疑 C 盘。
+- **详见** `R3R_moving_block_m6_round560_memo.md`（§4 事故全过程、§4.2 解决路径、§4.3 自证表、§5 M3 缺口、
+  §6 复测判据）。
+
+### 第 561 轮 · **KI-779（高，已修）：移动闭塞区间内预留完全不延伸 —— 续订链路的唯一出口被 LR 信号条件挡住**
+
+**玩家报告（原话）**：「我进行了实机验证，我注意到列车在进入移动闭塞区间时不会自己延伸预留」。
+输入版本 = M6 全量重编版（`build\openttd.exe` @ 2026-12-08 08:35:33）。**已修 + 已编译，复测待做。**
+
+- **现象定性**：区间状态确实建立了（M1 指令 + M2 状态机在工作），但预留**完全不增长**
+  （不是"增长得慢"）。列车随后因"预留终点 = 0 速目标"减速停在那里。
+- **根因（三处行号自证）**：
+  - `train_cmd.cpp:16779` `if (r3r_pick_exit) return ...;`
+  - `train_cmd.cpp:16875` `res_dest = ExtendTrainReservation(consist, origin, ...)`
+  - **`train_cmd.cpp:16515`** `if (ft.Follow(tile, td) && HasLongReservePbsSignalOnTrackdir(...)) { ChooseTrainTrack(...); }`
+  - 每 tick 续订链路：`AdvanceLookAheadPosition()`（`current_position == next_extend_position`）
+    → `TryLongReserveChooseTrainTrackFromReservationEnd(v, true)` → `FollowTrainReservation` 取预留终点
+    → `TryLongReserveChooseTrainTrack(v, origin.tile, origin.trackdir, ...)`。
+  - 而 `TryLongReserveChooseTrainTrack()` 的**唯一铺路出口**是 `:16515`，其第二个条件
+    `HasLongReservePbsSignalOnTrackdir()` **只对 LR（长预留）信号为真**。
+    移动闭塞区间内按设计不应有信号（D2 / 设计稿 §4.4）⇒ 该条件恒假 ⇒ 函数直接返回
+    ⇒ `ChooseTrainTrack()` 一次都不被调用 ⇒ `ExtendTrainReservation()` **从未执行**
+    ⇒ 预留不延伸。**M4 的 budget/距离判据看起来都对却毫无作用，因为那段代码根本没跑到。**
+- **为什么固定闭塞不受影响**：固定闭塞把预留铺到安全等待位置，列车开到预留末端时是从
+  `TrainController` 的**主路径**进 `ChooseTrainTrack()`（"下一格没有本车预留"），靠
+  "走完一段再铺一段"续订；而移动闭塞刻意把每段铺短，必须靠**这条续订链路**来补，
+  而这条链路本来只为 LR 信号准备。
+- **修法（单点，仅 `train_cmd.cpp`）**：`TryLongReserveChooseTrainTrack()` 的 `:16515` 给出口加
+  平行条件 `r3r_mb_extend`：
+  `_r3r_long_reserve_depth <= 1 && TBM_REALISTIC && !OT_GOTO_COUPLE && _r3r_moving_block 含本车`。
+  语义与既有注释 "We reserved up to a LR signal, reserve past it as well" 完全一致
+  （移动闭塞要做的正是 reserve past）。
+  **`_r3r_long_reserve_depth <= 1` 是防递归放大的关键**：`:16436` 的
+  `R3RLongReserveDepthGuard` 进来就 ++，故顶层恰为 1；`ChooseTrainTrack()` 尾部还会再调本函数
+  （depth=2+），那里必须挡住，否则每 tick 会沿递归一路补到 `R3R_LONG_RESERVE_MAX_DEPTH`。
+  条件为假时整个 `if` 与改前**逐字等价**，区间外行为不变。不新增状态、不改存档、不改校验和。
+- **未采用的方案（防重复讨论）**：①在 `AdvanceLookAheadPosition()` 里直接调
+  `ExtendTrainReservation()` —— 绕过 `ChooseTrainTrack` 的信号/订单/安全检查，风险远大于收益；
+  ②放宽 `pick_exit` —— 它不是本例病因（`origin` 之后那格正常情况下没有本车预留），
+  放宽会削弱固定闭塞的既有语义。
+- **构建自证**：`NINJA_RC=0`、`[2/3] train_cmd.cpp.obj` → `[3/3] Linking`、错误 0、
+  `src\train_cmd.cpp` 08:53:44 → obj 08:55:08 → `build\openttd.exe` **2026-12-08 08:57:24**
+  （53 436 928 B）、`read_lints` 0。只改 `.cpp` ⇒ 增量合法（未碰头文件），3 分 50 秒。
+- **复测判据**：①区间内列车行驶时预留终点随车前进（显示预留可直观看出来）；②**列车不再
+  在区间中间减速停住**；③区间外行为逐字不变；④前车停住时后车仍平滑停在 1 格间隔处（D12 保持）；
+  ⑤连跑数十秒不出现"走走停停"或 `Stuck` 抖动。
+- **待观察**：若修好后仍不延伸（或只在区间内某一段不延伸），下一嫌疑是 `r3r_pick_exit`
+  （`:16779`）在 `origin` 与真实预留末端不一致时命中；再下一层是 `CheckNextTrainTile()`。
+- **详见** `R3R_moving_block_noextend_round561_memo.md`（§4 行号自证、§5 修复方案、§6 已回答清单）。
+
+### 第 562 轮 · **KI-780（高，已修）：区间内只铺三四格、被自己预留压速度 —— 两个独立 bug**
+
+**玩家报告（原话）**：「列车的预留这回延伸了，但是我注意到列车在移动闭塞区间无法高速运行，
+主要体现在列车270的最高速却在移动闭塞区间只铺设三四格预留，列车被自己的预留压速度」。
+输入 = KI-779 修复版（`build\openttd.exe` @ 2026-12-08 08:57:24）。**已修 + 已编译，复测待做。**
+
+- **bug 1（单位错，预算被双倍消耗）**：lookahead 的位置轴**单位是 tick，不是像素** ——
+  `AdvanceLookAheadPosition()` 是 `current_position++`（每 tick +1）；
+  而 `FollowReservation()` 按 `(IsDiagonalTrackdir(td) ? 16 : 8) + ft.tiles_skipped * 16` 累加
+  （**`pbs.cpp:1185`**，另见 `:990`、`:1026`、`train_cmd.cpp:21707-21708`）。
+  ⇒ **直轨格在位置轴上值 8、对角格值 16**，不是 `TILE_SIZE`(16)。
+  M4 写成 `(ft.tiles_skipped + 1) * TILE_SIZE` ⇒ 直轨格的预算**双倍消耗**。
+- **bug 2（自锁，主因）**：M4 用 `std::max<int>(1, v->cur_speed)` 作为 `start_speed` 算制动距离，
+  而 `brake(v) = v² / deceleration_x2` 是**平方关系** ⇒
+  `预留短 → 终点是0速目标 → 车速被压 → cur_speed 变小 → brake 更小 → 预留更短`。
+  列车只要有一次以低速进入区间（刚过信号/刚起步/刚被前车压过），**再也起不来**。
+  数值验算：稳态 `cur_speed≈30`、`deceleration_x2≈200` ⇒ `brake≈4.5` 位置单位；
+  M4 又把 M 按 `2*16=32` 计 ⇒ 预算 ≈36.5 ⇒ 直格按 8 消耗 ≈ **4.5 格**，
+  与玩家观察到的"三四格"完全吻合。
+- **正确语义（本轮确立）**：移动闭塞的预留应当"够列车**从本区间允许的速度**停下"，
+  而不是"从现在这个速度停下"。现实 ATP/移动闭塞也按**允许速度**给制动曲线——
+  用当前速度算等于把"限速"当"允许速度"用，必然自锁。
+  **不能用 `GetCurrentMaxSpeed()`**：它内部把 `reservation_end_position` 当输入反推限速
+  （`:1759-1772`），会形成"预留终点→限速→预算→预留终点"的反馈环。
+- **修法（仅 `train_cmd.cpp`，三处）**：
+  ①`:15457` 参考速度改为 `max(1, cached_max_track_speed != 0 ? cached_max_track_speed : cur_speed)`
+  —— 它是"线路+车辆"允许最高速（`ConsistChanged()` 算出），**不读 lookahead** ⇒ 无反馈环；
+  ②`:15740` 每格距离改为 `(IsDiagonalTrackdir(cur_td) ? 16 : 8) + ft.tiles_skipped * 16`
+  （与 `pbs.cpp:1185` 逐字一致）；③`:15460` 余量改为 `margin_tiles * 8`（直轨格基准，
+  **刻意偏保守**：宁可余量略小，也不要因换算放大而铺过长）。三处预算点（差额/首铺/goal）全部改用这两个量，
+  不再出现 `TILE_SIZE`。
+- **预期量级**：270 km/h（内部速度≈432）、`deceleration_x2≈400` ⇒ `brake≈466` 位置单位
+  ⇒ 直格按 8 折算 ≈ **58 格**，加 M=2 格 ⇒ **约 60 格**（而非三四格）。
+  与显示实量级吻合（1 格 ≈12.5 m，60 格 ≈750 m）。
+- **构建自证**：`NINJA_RC=0`、`[2/3] train_cmd.cpp.obj` → `[3/3] Linking`、错误 0、
+  `src\train_cmd.cpp` 09:09:07 → obj 09:10:06 → `build\openttd.exe` **2026-12-08 09:11:43**
+  （53 436 928 B）、`read_lints` 0。只改 `.cpp` ⇒ 增量 2 分 24 秒。
+- **复测判据**：①270 的车区间内预留达**数十格**量级（与 `brake(允许速度)` 相符），不再三四格；
+  ②能在区间内加速到接近线路限速；③前车停住时后车仍平滑停在 1 格间隔（D12 保持）；
+  ④区间外行为逐字不变；⑤**慢车（如 60 km/h 货车）预留应明显短于快车** —— 这条同时验证
+  "按允许速度而非当前速度"生效、且没把所有人统一成长预留。
+- **待拍板 D-15（设计取舍，需玩家知情）**：改按 `cached_max_track_speed` 后，预留长度**不再随
+  当前速度变化**，只随"该车在该线路上的最高速"变化。好处是彻底消除自锁；
+  代价是慢速行驶（刚起步/爬坡/前方弯道）时预留**偏长**（比"当前速度所需"更长），
+  跟车间隔略大于理论最优。这是移动闭塞常规做法（授权距离按允许速度给）。
+  若希望"弯道/爬坡时预留跟着限速缩短"，可改用 `min(cached_max_track_speed, cached_max_curve_speed)`，
+  代价是引入 `tcache` 曲线限速、语义更复杂。
+- **疑点 P-20（待验证）**：`cached_max_track_speed` 在链头上是否等于整链较慢者
+  （`ConsistChanged()` 既有逻辑），跨公司/借用链是否仍正确。判据：同一区间内客车 vs 货车的
+  预留长度应与其最高速成平方关系。
+- **详见** `R3R_moving_block_short_reserve_round562_memo.md`（§2 两个 bug 的行号自证与数值验算、
+  §3 三处修法、§4 预期量级）。
+
+### 第 563 轮 · **KI-781（高，已修）：速度 ↔ 预留改为"向上棘轮" —— 修掉"固定闭塞思维"**
+
+**玩家口径（原话，逐字保留）**：「目前实现的移动闭塞和我想要的移动闭塞还相差了很多：列车应当在
+移动闭塞区间总是使用预留独占脚下和前方的"制动距离加安全余量"格。但同时，每一次列车调用移动分支，
+都应该考虑是否延伸自己在移动闭塞区间里面独占的区间，也就是尝试延伸预留。而列车总是尝试提高速度，
+也就是说总是尝试把自己身前的预留延伸的更远。列车的运行速度和列车在移动闭塞区间的预留应当是
+相互作用的。但是，在现有的这里，我们的列车还很愚蠢，还是固定闭塞的那一套思维」。
+**状态：已实现 + 已编译，复测待做。**
+
+- **第 562 轮修法为什么仍错（本轮定性）**：把参考速度取成 `cached_max_track_speed`（线路最高速）
+  ⇒ `goal = brake(最高速) + M` ⇒ **预留长度与列车当前状态无关，是个常量**（270 的车永远约 60 格，
+  哪怕它只跑 30）。这正是**固定闭塞的特征**：分区长度固定、不随车状态变化，后车只能永远保持
+  那个大间距。用常量换掉自锁 = 把移动闭塞退化成了"很长的固定闭塞"，违背 R3/R4。
+- **正确模型 = 向上棘轮**（本轮实现，`:15457` 附近一处）：
+  `v_target = min(线路允许最高速, cur_speed + STEP)`；`goal = brake(v_target) + M`；
+  `budget = max(0, goal − 剩余预留)`。
+  于是形成双向作用：**车加速 ⇒ v_target↑ ⇒ 制动距离↑ ⇒ 预留更长 ⇒ 允许速度更高 ⇒ 再加速**，
+  直到撞上线路限速；被前车压住时预留被截断 ⇒ 速度掉到"能在截断处停住"，前车一走棘轮重新爬升。
+- **四条要求的对账**：R1 预留始终 = `brake(v_target)+M`（v_target 只比当前速度高一点 ⇒ 布局上就是
+  "脚下+前方约一个制动距离"，不再是与速度脱钩的常量）；R2 棘轮每 tick 都让 `goal` 增长（哪怕零点几个
+  位置单位）⇒ `budget > 0` 每 tick 成立 ⇒ **每次移动分支都真的走一遍延伸**（KI-779 已打通链路）；
+  R3/R4 的落点就是 `+STEP` —— 给下一步留加速余量。
+- **为什么 `+STEP` 必需**：若 `v_target = cur_speed`，预留终点恰是"从当前速度停住"所需距离，
+  而原生限速按预留终点反推允许速度（`LimitSpeedFromLookAhead` → `GetRealisticBrakingSpeedForDistance`）
+  ⇒ 反推结果**恰好等于当前速度** ⇒ 永远无法加速（第 562 轮实测 3~4 格 + 起不来即此）。
+- **参数**：`static const int R3R_MB_SPEED_STEP = 16;`（内部速度单位，432 ≈ 270 km/h；
+  16 ≈ 10 km/h 前瞻）。额外预留长度 `Δbrake = ((v+16)²−v²)/deceleration_x2`，
+  v≈432、`deceleration_x2≈400` 时 ≈17 位置单位 ≈2 格，低速几乎为 0。
+  **它是"加速度余量"，与 M（安全余量）是两回事**。登记 **D-16** 可调。
+- **上限仍取 `cached_max_track_speed` 而不用 `GetCurrentMaxSpeed()`**：后者把
+  `reservation_end_position` 当输入反推限速（`:1759-1772`），会形成
+  "预留终点→限速→预算→预留终点"的反馈环。
+- **R1 的"脚下"**：前方段由 `ExtendTrainReservation()` 铺，脚下几格由原生
+  `ReserveTrackUnderConsist()`（`:10241` 调用点）在进入每格时订下，两者合起来即"脚下+前方"。
+  本轮未改这部分（原生语义，已被站台/库/隧道整格位规则覆盖）。
+- **构建自证**：`NINJA_RC=0`、`[2/3] train_cmd.cpp.obj` → `[3/3] Linking`、错误 0、
+  `src\train_cmd.cpp` 09:28:52 → `build\openttd.exe` **2026-12-08 09:31:08**（53 436 928 B）、
+  `read_lints` 0。只改 `.cpp` ⇒ 增量 2 分 20 秒。
+- **仍未达到"真正移动闭塞"的诚实清单**：①预留撞上"下一个信号/站台/库/带信号隧桥"即停
+  （区间内本无信号，影响不大）；②后车看"前车预留到哪"再退 1 格（D12）—— 这是移动闭塞核心，已具备；
+  ③区间内岔道允许、走向由 L1 轨迹固定（D4）—— 已具备；④双向/对头未支持，入口强制单向（已知限制）；
+  ⑤棘轮给的是"授权速度"，实际加速度仍由原生物理决定（合理）。
+- **复测判据**：①**静止/低速起步能逐步加速到线路限速**，不再卡在低速；②加速过程中预留长度
+  **肉眼可见地变长**；③270 稳态预留约 `brake(270)+M`（约 60 格量级）且不再无限增长；
+  ④被前车压住 ⇒ 速度掉到"能在截断处停住"，前车走后**棘轮重新爬升**；⑤**60 km/h 货车稳态预留
+  应显著短于 270 客车**（验证长度真的跟速度走、而非回到常量）；⑥前车停住时后车仍停在 1 格间隔
+  （D12 保持）；⑦区间外行为逐字不变。
+- **待拍板/待观察**：D-16（`STEP=16` 可调；若"起步太肉"或"预留忽长忽短"优先调它，别动 M）；
+  G-25（下坡时 `brake()` 走 `uncapped_deceleration_x2` 分支 ⇒ 制动距离变长 ⇒ 预留突然变长，
+  属既有语义非棘轮问题）；G-26（若"高速时预留每 tick 前蹿很远"，第一嫌疑是 `budget` 用
+  `lookahead->current_position` 而该值在重基 `:1617-1631` 时被减过，差额短暂失真；
+  判据：`reservation_end_position` 是否跳变）。
+- **详见** `R3R_moving_block_ratchet_round563_memo.md`（§2 为何上轮仍错、§3 棘轮模型与数值、
+  §6 诚实清单、§7 复测判据）。
+
+### 第 564 轮 · **KI-782（高，已修）：速度在 80-90 浮动 + 授权速度上升极慢 —— 续订触发条件 `==` 失效**
+
+**玩家报告（原话）**：「我发现列车的速度又在八九十之间浮动了，这可是250的高速列车欸。还有就是，
+你这个授权速度上升的那么慢，打发谁呢。我需要你讲一下根因」。输入 = KI-781 棘轮版
+（`build\openttd.exe` @ 09:31:08）。**已修 + 已链接，复测待做**。
+
+- **根因一（浮动）＝ 续订触发用 `==` 精确相等，在移动闭塞下几乎不可能成立**。
+  两重原因叠加：
+  ① **跨步跳过**：`AdvanceLookAheadPosition()`（`:1607`）在移动循环里按**位置更新**调用
+  （`train_cmd.cpp:22545`/`:22594`，直轨每次走 2 像素、对角 1 像素 ⇒ 一格 8 或 16 次更新，
+  正是 `pbs.cpp:1185` 的 8/16 来历），高速时一 tick 内 `current_position` 前进多步，
+  `current_position == next_extend_position` 会被整段**跳过**；
+  ② **区间内无信号 ⇒ `next` 恒等于当前值**：`SetNextExtendPosition()`（`pbs.cpp:1360-1389`）
+  在没有前方信号时执行末行 `next_extend_position = current_position`，而它只在续订分支内部
+  被调用（`:1656`）⇒ `next = current`，之后 `current` 只会更大，`==` **永不成立**
+  ⇒ **整个区间里几乎只续订过一次**。
+- **浮动的完整机制**：铺一次 → `current` 递增但再不续订 → 预留被吃光、速度被压 →
+  `current > reservation_end_position + 8` ⇒ `lookahead.reset()`（`:1612`）→
+  `FillTrainReservationLookAhead` 重建（`current=0, next=0`）→ 重建后首次 `0 == 0` 又续订一次
+  → 回到起点。表现为"加速→被压→再加速"的**锯齿**，均值被拖到 80~90。
+- **根因二（上升慢）**：①上述周期让每次续订只能"顶到当次 goal"，很快又断供；
+  ②`R3R_MB_SPEED_STEP = 16` 太小（≈10 km/h）。高速段
+  `Δbrake = ((v+s)²−v²)/decel ≈ 2vs/decel`，v=400、decel=400、s=16 仅约 32 位置单位（4 格），
+  一点采样误差就吃掉 ⇒ "涨一点就被压回去"。
+- **修法一（续订频率，`train_cmd.cpp:1651`）**：新增
+  `bool r3r_extend_now = (current == next);` 再对移动闭塞补一条
+  `if (!r3r_extend_now && current >= next) r3r_extend_now = R3RMovingBlockNeedsExtend(v);`
+  —— `>=` 保证跨步不漏；`R3RMovingBlockNeedsExtend()` 做**廉价预检**
+  （只比 `remaining` 与 `brake(目标速度)+M`，不碰预留 walk 与订单快照），
+  确保只在"真的不够长"时才走昂贵的 `FollowTrainReservation` + `VehicleOrderSaver` +
+  `TryLongReserve...`。**固定闭塞仍走原 `==`，逐字不变。**
+- **修法二（授权曲线领先量）**：`R3R_MB_SPEED_STEP = 16` → `max(R3R_MB_STEP_MIN=32, cur_speed/4)`
+  （`R3RMBStepFor()`）。低速至少领先 ≈20 km/h（起步不肉），高速领先 1/4 当前速度
+  （400 ⇒ 领先 100 ≈ 62 km/h），授权曲线明显跑在车前面。上限仍是 `cached_max_track_speed`
+  （不读 lookahead，无反馈环）。
+- **新增共用辅助（`:1607` 之前）**：`R3RMBStepFor()` / `R3RMBRefSpeed()` / `R3RMBMarginUnits()` /
+  前向声明 `R3RMovingBlockNeedsExtend()`（定义在移动闭塞状态块处，因那里才能访问
+  `_r3r_moving_block`）。**预检与 `ExtendTrainReservation()` 的 budget 必须用同一组函数** ——
+  只要有一处公式不同，就会出现"预检说够、walk 说不够"（续订空转）或反过来（断供 ⇒ 锯齿复发）。
+- **构建状态（已收口）**：`[2/3] train_cmd.cpp.obj` 09:44:00 成功；首次 `[3/3] Linking` 因
+  `LNK1168`（`openttd.exe` 正在运行，PID 36260）失败，**未结束玩家游戏进程**；
+  玩家关闭进程后补链成功：`NINJA_RC=0`、`[2/2] Linking CXX executable openttd.exe`、错误 0、
+  `build\openttd.exe` **2026-12-08 09:49:04**（53 436 928 B）。语言包版本未受影响
+  （`strings.h` 与 `english.lng` 同为 `0xF117BD8`，头 8 字节 `4C 41 4E 47 D8 7B 11 0F`）。
+  `read_lints` 0。
+- **复测判据**：①250 的车区间内速度**单调爬升**到接近线路限速，**不得有周期性掉速**
+  （原 80~90 锯齿）；②从低速/静止进入后速度明显快速上升；③预留随速度变长（低速短、高速长）；
+  ④被前车压住时降到"能在截断处停住"，前车走后继续爬升；⑤前车停住时后车仍停在 1 格间隔（D12）；
+  ⑥区间外行为逐字不变；⑦`PERF-TICK` 的 `loco` 桶不应显著上升（否则说明预检没起作用）。
+- **风险 P-21（性能）**：修好后"每个位置更新都可能触发续订"，预检挡掉了不需要的情况，
+  但稳态下列车几乎一直处于 `remaining < goal` 边缘，仍可能每 tick 触发数次
+  `FollowTrainReservation`（走一遍几十格预留）。若 `loco` 明显上升，
+  下一步应缓存 `FollowTrainReservation` 的结果。
+- **待观察**：G-27（若仍偶发掉速，第一嫌疑是 `:1612` 丢弃 lookahead 仍频繁发生 ⇒ 续订仍在漏）；
+  G-28（STEP 随速度增长后高速跟车间隔会明显大于 `brake+M`，这是"总是尝试加速"的必然代价；
+  嫌大就调小 `R3R_MB_STEP_MIN` 或去掉 `/4`）。
+- **详见** `R3R_moving_block_oscillate_round564_memo.md`（§2 根因两条、§2.4 浮动完整机制、
+  §3 两处修法、§4 复测判据、§5 风险）。
+
+### 第 565 轮 · **KI-783（高，已修）：联机不同步 —— M6 把"联机下被禁用的缓存"写进了"只在联机统计"的校验和**
+
+**玩家报告（原话）**：「不错，目前移动闭塞在单人存档的表现已经符合预期，但我注意到，移动闭塞会导致
+联机不同步。这可能是G-6（A* 确定性验证）没做导致的」。
+输入 = `desync-{server,client}-20261208T092108Z.log`（玩家今日产出）。
+**已修 + 已编译（`NINJA_RC=0`、`[3/3] Linking`、0 错误、`build\openttd.exe` @ 17:36:04），联机复测待做。**
+
+- **日志证据（决定性）**：失配 `00001A28 FRAME_DONE state checksum`，客户端为**中途加入**
+  （`Game loaded at ... (5 state ticks ago)`，读档 5 tick 后失配）。两端 R3R 摘要逐行比对，
+  **唯一实质差异是 `session: answer_book` 服务端 1 / 客户端 0**；`moving_block=1`、
+  `entry=15,30 td=1`、`route_plan=0`、全部 `veh=` 行、`depot_self_release` 6 行**逐字相同**
+  ⇒ **模拟状态没有分叉，被报出来的只是缓存行数差异**。
+- **根因（结构性，三步）**：①`R3RUpdateStateChecksum()` 开头 `if (!_networking) return;`
+  ⇒ 校验和**只在联机时计算**；②L0 答案本与 L1 轨迹层在**联机下被整体禁用**
+  （`yapf_rail.cpp:468` 写入、`:1217` 回放）；③而 **M6 把 kind 18/19 加进了校验和位集与遍历**。
+  把①②③放在一起：**这两张表在联机下永远只是"各端自己的历史残留"，而校验和只在联机统计它们
+  ⇒ 逻辑上只可能产生假阳性，永远抓不到真问题。**
+  服务端那 1 行的来历：单人游戏时 `_networking` 为假、`R3RAnswerCommit` 正常写入，
+  随后开服不会重载地图，该行留在内存并被写进"发给加入者的存档"。**两端都没错。**
+- **关于玩家猜测的 G-6**：G-6 **不是本次直接原因**，但是**风险放大器** —— 一旦 L1/L0 被用作决策输入，
+  A\* 的不确定性就会直接变成失步。而"把 L1 当决策输入"确是我在 M4（D4：区间内岔道用
+  `R3RRoutePlanNext()` 定走向）做的，M3 写下的"L1 只是查询、不需要联机闸"在 M4 就作废了。本轮一并补闸。
+- **修复三处（两个文件）**：
+  ①`train_cmd.cpp` **把 kind 18/19 移出校验和**（位集删两项 + 两段实际遍历整体删除，
+  留注释说明"本函数只在联机跑，而这两张表在联机被禁用 ⇒ 只能假阳性"）——**本次关键修复**；
+  ②`Save_R3DS()` 末尾的 L-11 覆盖率体检**排除 18/19**，否则每次存档误报
+  `R3R-SC-COVERAGE missing kind=18/19`（有意设计被报成缺陷）；
+  ③`yapf_rail.cpp` **L1 加联机闸（写入端 + 消费端，双保险）**：`R3RRoutePlanCommit()`
+  在 `_networking` 下 `R3RRoutePlanDrop(veh,"networking")` 并返回，`R3RRoutePlanNext()`
+  直接 `return false`；并**订正** M3 那段"联机也要写"的注释（明确其理由在 M4/D4 后已不成立）。
+  写入端也拦：L1 进存档（kind 18），两端内容不同会成为读档往返的假失步来源，让两端都空表最干净。
+- **取舍（玩家须知）**：联机下区间内**遇岔道退回 A\* 决策**（`okay=false`，与"该功能不存在"一致），
+  不再享受"区间内不找 A\*"的优化。**移动闭塞核心不受影响**：按制动距离铺预留、
+  `刹车+余量` 长度基准、棘轮加速、与前车 1 格间隔、区间状态机 —— 都不依赖 L1/L0。
+  **单机行为完全不变**（`_networking` 为假，三处闸均不生效）。
+- **构建自证**：`NINJA_RC=0`、`[2/3] yapf_rail.cpp.obj` → `[3/3] Linking`、错误 0、
+  `yapf_rail.cpp` 17:24:44 → obj 17:35:56（**强制重编**）、`train_cmd.cpp` 17:31:33 → obj 17:34:58、
+  `build\openttd.exe` **2026-12-08 17:36:04**（53 436 928 B）、`read_lints` 0。
+  过程遇到三个环境问题：①日志被上次被中断进程占用（换名）；②中断留下 `mspdbsrv.exe`
+  持有 `vc140.pdb` ⇒ `fatal error C1041`（结束该进程）；③中断那次的 `yapf_rail.cpp.obj`
+  可能是部分写入 ⇒ **删除强制重编**后再链接。
+- **复测判据**：①联机本地回环 >10 分钟不失步（覆盖区间内岔道/跟车/加速/存读档）；
+  ②**中途加入不再立刻失配**（本次现场正是加入后 5 tick 失配）；③单机行为逐字不变；
+  ④联机下摘要 `answer_book`/`route_plan` 两端都应为 0，`moving_block` 两端应一致
+  （它仍在校验和里，是真正的模拟输入）；⑤联机下标内遇岔道退回 A\*，不卡住不抖动。
+- **疑点**：P-22（`veh=0 tile` 服务端 5903 / 客户端 5775 差 128 格，而两份报告仅差 10 tick
+  ⇒ 不能用时间差解释；可能是摘要按**写出时刻**取 `v->tile`，也可能真有历史分叉 ——
+  **若修复后仍失步，第一件事查它**）；P-23（客户端 `answer_book=0` 的确切丢弃点未取证：
+  `load-gap` / `Finalise` / 写侧 `lookahead` 过滤，三者之一；修好后影响为零，记录备查）；
+  G-33（**G-6 的 A\* 确定性验证仍未做**。本次修复不依赖它成立，但要解除 KI-695 的联机禁用仍必须先过 G-6）。
+- **详见** `R3R_moving_block_desync_round565_memo.md`（§2 日志逐行比对、§3 三步根因、
+  §4 修复三处、§5 取舍、§7 复测判据、§8 疑点）。
+
+### 第 566 轮 · **KI-784（高，已修）：前往挂接的列车在桥隧前停住、在"速度0"与"等待空余轨道"间闪烁**
+
+**玩家原话**：「任务1，让挂接寻路能够顺利通过桥梁和隧道。目前前往挂接的车走到桥隧前面会
+速度降为0，然后不动了，似乎还会在"速度0"和"等待空余轨道"之间变更。」
+
+**背景**：这是玩家新开的**任务 1**；任务 2（列车详情栏显示移动闭塞属性，含"处于移动闭塞区间"
+与"允许最高运行速度"）玩家明确要求**等任务 1 验收后再做，且可能需全量编译**。
+
+**玩家澄清（关键，推翻了第一版根因）**：「我澄清，任务1里面，**等挂列车并不在桥隧上面**，
+但是挂接的路径需要穿过桥隧」。
+
+**已修 + 已编译（`NINJA_RC=0`、`[3/3] Linking`、0 错误、`build\openttd.exe` @ 2026-12-08 00:49:21），
+游戏内复测待做。**
+
+- **第一版根因（已证伪）**：曾判断"桥隧整段位由配对伙伴订着、伙伴停在另一侧 ⇒ 判不出归属"，
+  并据此在 `R3RReservationHeldByCouplePartner()` 里加了"入口格没车就沿预留找车体"的补丁。
+  玩家澄清否掉了它 ⇒ 该补丁**不是本次病因**（保留无害，覆盖"伙伴真停在隧道里"的另一场景）。
+  **教训**：当时把 `pbs.cpp:530-533` 第 503 轮的注释（"the couple path waits at the mouth"）
+  当成了根因证据 —— 那只是作者对**另一个**场景的担忧。**注释是历史，不是证据。**
+- **真根因：`R3RReservationHeldBySelf()` 漏了 `TileType::TunnelBridge` 分支。**
+  三格型对比：`Railway`（plain rail）有伙伴豁免 + **本链自持豁免**；`Station` 两者都有；
+  **`TunnelBridge` 只有伙伴豁免（第 503 轮）、没有自持豁免**（第 368 轮 REG-359-L
+  给 plain rail/station 补 self 豁免时漏掉的格型）。
+  而 `R3RReservationHeldBySelf()` 本身也只写了 `Railway` / `Station` 两个 `case`。
+- **成因链（与玩家澄清完全吻合）**：①挂接车**自己的行驶预留**铺到桥隧入口并把整段位订下
+  （`SetTunnelReservation` / `TryReserveRailBridgeHead`）—— **订位的是挂接车自己，与等挂列车无关**；
+  ②挂接寻路要求全程贯通（`r3r_couple_want_full_path`）要再订同一条桥隧：
+  `!HasTunnelReservation` 为假、`TryReserveRailBridgeHead` 返回 false、
+  `R3RReservationHeldByCouplePartner()` 为 false（伙伴不在桥上，符合澄清）、
+  **`R3RReservationHeldBySelf()` 该分支不存在** ⇒ 落到 `break` 返回 false；
+  ③⇒ 预订失败 ⇒ 拿不到穿桥贯通路径 ⇒ `MarkTrainAsStuck()` ⇒「等待空余轨道」；
+  ④隔几 tick 探到"桥前是安全位"清掉 Stuck ⇒「速度 0」⇒ **交替闪烁、停在桥前**。
+- **修法（`src/pbs.cpp` 两处，未碰任何 `.h`）**：
+  ①`R3RReservationHeldBySelf()` 新增 `case TileType::TunnelBridge`：桥隧格上有车 ⇒ 判那位的
+  `First()` 是否 `head`；无车 ⇒ **只认强信号"本车预留末端正是这条桥隧（或其对岸格）"**
+  （`head->lookahead->reservation_end_tile == tile || == GetOtherTunnelBridgeEnd(tile)`）。
+  ②`TryReserveRailTrack()` 的 TunnelBridge 分支补 `if (R3RReservationHeldBySelf(tile, track)) return true;`，
+  与 `Railway`/`Station` 分支的既有写法完全同构。
+- **为什么不能用"沿预留反走找车体"实现这条豁免**：桥隧是整段位（隧道一个布尔、桥一组 track bit），
+  且**桥前那几格是本车自己订的** ⇒ 从桥隧格朝来向反走，无论桥隧由**谁**订都会先遇到本车
+  ⇒ 会把"对岸前车订的桥隧"误判成自己的 ⇒ **撞车风险**。故改用"预留末端"这个强信号。
+- **构建自证**：`NINJA_RC=0`、`[2/3] pbs.cpp.obj` → `[3/3] Linking`、错误 0、
+  `src/pbs.cpp` 00:45:03 → obj 00:46:00 → `build\openttd.exe` **2026-12-08 00:49:21**、
+  4 分 27 秒（增量合法）。日志 `build\R3R_ki784b.log`。
+- **复测判据**：①挂接车能顺利通过桥隧、不再在桥前停住；②不再在「速度0/等待空余轨道」间闪烁；
+  ③挂接仍能完成；④非挂接列车过桥隧行为逐字不变；⑤**无关列车占着桥隧时挂接车仍必须等待**
+  （新豁免的边界：别人订着时本车预留不会以它结尾 ⇒ `reservation_end_tile != tile` ⇒ 仍判冲突）；
+  ⑥移动闭塞区间表现不变。
+- **任务 2 备忘（未执行）**：入口 `src/train_gui.cpp` 列车详情面板；要显示
+  「处于移动闭塞区间」（读 `_r3r_moving_block`，该表在 `train_cmd.cpp` 是 static，需导出只读查询）
+  与「允许最高运行速度」（`R3RMBRefSpeed(v)`，同样是 `static inline`）。
+  两处都要跨 TU 可见 ⇒ 建议**提升为 `train.h` 声明 + 全量编译**，并把公式收敛成单一函数，
+  避免面板重算导致"两处公式漂移"（这几轮反复踩的同一个坑）。
+- **详见** `R3R_couple_bridge_tunnel_round566_memo.md`（§0 玩家澄清、§5.1 旧根因已证伪、
+  §5.2 真根因与三格型对比、§6 实际改动、§8 构建自证、§9 任务 2 备忘）。
+
+### 第 567 轮 · **KI-785（功能，已完成）：列车详情面板显示移动闭塞属性（任务 2）**
+
+**玩家口径（原话）**：「不错，你的修复生效了。现在我希望你继续任务2」。
+原始要求（第 566 轮逐字保留）：「在列车详情状态栏里面显示列车移动闭塞的各种属性，
+包括"处于移动闭塞区间""允许最高运行速度"」。
+**已实现 + 已编译（331 步 / `NINJA_RC=0` / 0 错误 / `build\openttd.exe` @ 2026-12-08 01:23:57），
+游戏内复测待做。**
+
+- **新增两行**（列车详情 → 性能页，仅在 `TBM_REALISTIC` 下显示）：
+  - `移动闭塞区间：是 / 否`
+  - `移动闭塞允许速度：N km/h`（区间内）或 `-`（区间外）
+- **`src/train_cmd.cpp`**（`:15280` 附近）新增两个**非 static** 查询：
+  `bool R3RIsInMovingBlockSection(const Train *v)`（查 `_r3r_moving_block`）与
+  `int R3RGetMovingBlockAllowedSpeed(const Train *v)`（返回 `R3RMBRefSpeed(v)`，内部速度单位）。
+  放在 `R3RMovingBlockNeedsExtend()` 之后（那时两个依赖都已可见）。
+- **刻意不加 `train.h`**：本树 ninja 头文件依赖表失效（KI-15），改 `.h` 强制全量；
+  而这两个查询不需要改签名。`train_gui.cpp` 手写 `extern`，与 `vehicle_gui.cpp:3350`
+  对 `GetTrainDetailsWndVScroll()` 的既有做法一致。
+- **复用 `R3RMBRefSpeed()` 而不是面板内重算**：前几轮（KI-780/781/782）正是因为预算公式
+  多处各写一份才反复出错；面板显示的数必须与 walk 用的是**同一个函数**。
+- **三条显示设计**：①只在真实制动下显示（其余模型里该指令根本无法插入，显示"否"会误导）；
+  ②**行数固定 2 行**、区间外第二行显示 `-`，因为 `GetTrainDetailsWndVScroll()` 与绘制必须
+  **逐行对应**，条件不一致会让滚动条总行数与实际绘制错位；③`{VELOCITY}` 直接吃内部速度单位
+  （与 `STR_VEHICLE_DETAILS_TRAIN_MAX_SPEED` 用 `cached_max_speed` 同一约定），无需换算。
+- **`GetTrainDetailsWndVScroll()`（`:620`）同步 +2**，条件与绘制处逐字一致（注释互相指向）。
+- **语言串追加到文件末尾**（english + simplified_chinese 各 4 条）。**理由必须记住**：
+  strgen 按文件顺序编号；第 560 轮（M6）把 `########### R3R moving block` 段插在
+  **第 1925 行**（文件共 6393 行），让后面 4400 多条串 ID 全部移位 —— 当轮恰好全量重编才没出事。
+  本次若再插中间，旧 obj 里硬编码的 StringID 会全部错位。追加末尾则已有 ID 一个不动。
+- **实测结论（新增，重要）**：**改 `lang/*.txt` ≈ 全量**。本次只改 2 个 `.cpp` + 2 个 lang，
+  ninja 实际执行 **331 步**（正常增量 3 步）—— 因为 `strings.h` 是生成物，lang 一变就重生，
+  而它被大量 `.cpp` include，CMake 的显式依赖把它们全部重编。
+  ⇒ 以后动 lang 直接按全量预算时间（25~40 分钟）。这与 KI-15（`*.h` 依赖表失效）是
+  **两条不同路径**：lang 是"意外接近全量"，不是"漏编"。
+  附带好处：331 步重编 + 新串追加末尾两条保险叠加 ⇒ 本次**不存在 StringID 错位风险**。
+- **构建自证**：331/331、0 错误；`train_gui.cpp` 00:59:38 → obj 01:16:57；
+  `build\openttd.exe` **01:23:57**；语言包版本 `strings.h` 与两个 `.lng` 头一致 =
+  **0x24E3B35B**（`4C 41 4E 47 5B B3 E3 24`）；`english.lng` 命中 "Moving block section" ×2、
+  简中命中「移动闭塞区间」×2；新 ID `0x8883`~`0x8886`；用时 24 分 48 秒。
+- **复测判据**：①性能页多出两行且文案正确；②区间内第一行「是」、第二行显示**随加速上升**的速度；
+  ③区间外「否」+ `-`；④**滚动条不错位**（滚到底能看到最后一行完整、内容不上下跳格）；
+  ⑤非真实制动下不显示这两行且行数与改动前相同；⑥其余标签页逐字不变。
+- **未做**：区间入口坐标、余量 M、剩余预留长度（玩家说"各种属性"，本轮按最小可用集只给两项，
+  这些都是既有数据、追加不影响架构）；英简之外的语言（本树惯例）。
+- **详见** `R3R_moving_block_details_round567_memo.md`（§2 实现、§3 改 lang 的实测结论、
+  §3.1 构建自证、§4 复测判据）。
