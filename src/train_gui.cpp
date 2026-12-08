@@ -620,6 +620,9 @@ int GetTrainDetailsWndVScroll(VehicleID veh_id, TrainDetailsWindowTabs det_tab)
 		if (_settings_game.vehicle.train_acceleration_model != AccelerationModel::Original) {
 			num += 3; // needs three more: speed, power/weight ratio, TE/weight ratio
 		}
+		/* R3R (第 567 轮, 任务 2): 移动闭塞的两行，必须与 DrawTrainDetails 的条件**逐字一致**。
+		 * 那里是固定两行（区间外第二行显示 `-`），所以这里也是无条件 +2。 */
+		if (_settings_game.vehicle.train_braking_model == TBM_REALISTIC) num += 2;
 	} else {
 		for (const Train *v = Train::Get(veh_id); v != nullptr; v = v->GetNextVehicle()) {
 			GetCargoSummaryOfArticulatedVehicle(v, _cargo_summary);
@@ -637,6 +640,14 @@ int GetTrainDetailsWndVScroll(VehicleID veh_id, TrainDetailsWindowTabs det_tab)
 
 	return num;
 }
+
+/* R3R (第 567 轮, 任务 2): 移动闭塞属性的只读查询，定义在 `train_cmd.cpp`。
+ *
+ * 手写 extern 而不加到 `train.h`：本树 ninja 的头文件依赖表已失效（KI-15），
+ * 改 `.h` 会把一次两分钟的增量变成四十分钟的全量；而这两个查询不需要改任何签名。
+ * 本文件对 `vehicle_gui.cpp` 的 `DrawTrainDetails` 等也是同样的做法。 */
+extern bool R3RIsInMovingBlockSection(const Train *v);
+extern int R3RGetMovingBlockAllowedSpeed(const Train *v);
 
 /**
  * Draw the details for the given vehicle at the given position
@@ -772,6 +783,34 @@ void DrawTrainDetails(const Train *v, const Rect &r, int vscroll_pos, uint16_t v
 				const int64_t empty_force_weight_ratio = GetTrainMaxTractiveEffortToWeightRatio(v, empty_weight);
 				const int64_t loaded_force_weight_ratio = GetTrainMaxTractiveEffortToWeightRatio(v, loaded_weight);
 				DrawString(r.left, r.right, y + text_y_offset, GetString(STR_VEHICLE_DETAILS_TRAIN_TE_WEIGHT_RATIO, empty_force_weight_ratio, loaded_force_weight_ratio));
+				y += line_height;
+			}
+		}
+
+		/* R3R (第 567 轮, 任务 2): 移动闭塞属性。
+		 *
+		 * 只在真实制动下显示 —— 其余制动模型里「移动闭塞区间开始」指令根本无法插入
+		 * （M1 的插入校验），显示"否"只会让人以为功能坏了。
+		 *
+		 * 两行的行数是**固定**的（区间外第二行显示 `-`），而不是"区间内才多一行"：
+		 * `GetTrainDetailsWndVScroll()` 与这里必须逐行对应，条件一旦不一致，
+		 * 滚动条的总行数就会与实际绘制对不上（内容上下错位）。
+		 * 「允许最高运行速度」取的是授权曲线上的值（`R3RMBRefSpeed`），
+		 * 也就是"我现在被允许跑多快"，与移动闭塞的核心机制是同一个数。 */
+		if (_settings_game.vehicle.train_braking_model == TBM_REALISTIC) {
+			const bool r3r_mb_active = R3RIsInMovingBlockSection(v);
+			if (--vscroll_pos < 0 && vscroll_pos >= -vscroll_cap) {
+				DrawString(r.left, r.right, y + text_y_offset,
+						r3r_mb_active ? STR_VEHICLE_DETAILS_R3R_MB_SECTION_YES : STR_VEHICLE_DETAILS_R3R_MB_SECTION_NO);
+				y += line_height;
+			}
+			if (--vscroll_pos < 0 && vscroll_pos >= -vscroll_cap) {
+				const int r3r_mb_speed = R3RGetMovingBlockAllowedSpeed(v);
+				if (r3r_mb_active && r3r_mb_speed > 0) {
+					DrawString(r.left, r.right, y + text_y_offset, GetString(STR_VEHICLE_DETAILS_R3R_MB_ALLOWED_SPEED, (uint)r3r_mb_speed));
+				} else {
+					DrawString(r.left, r.right, y + text_y_offset, STR_VEHICLE_DETAILS_R3R_MB_ALLOWED_SPEED_NA);
+				}
 				y += line_height;
 			}
 		}
