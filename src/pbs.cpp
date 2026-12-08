@@ -405,14 +405,33 @@ static bool R3RReservationHeldByCouplePartner(TileIndex tile)
 
 		case TileType::TunnelBridge: {
 			/* Rail tunnel / bridge: HasAcrossTunnelBridgeReservation() is a boolean as
-			 * well (tunnel: HasTunnelReservation, bridge: reserved trackdir bits). Same
-			 * inference, same deliberate blind spot: an interior tunnel tile never
-			 * carries a vehicle, so the owner cannot be resolved there and this returns
-			 * false -- the tile stays a conflict and the couple path waits outside. */
+			 * well (tunnel: HasTunnelReservation, bridge: reserved trackdir bits).
+			 *
+			 * R3R (第 566 轮, KI-784): 第 503 轮留下的"空隧道判不出归属 ⇒ 当冲突"这个
+			 * 盲区，正是玩家 2026-12-08 报的「挂接车卡在桥隧口、在'速度 0'与
+			 * '等待空余轨道'之间闪烁」。
+			 *
+			 * 现场机制：桥隧的整段位由**配对伙伴**（等着被挂的那列车）订着，而它停在
+			 * 桥隧**另一侧**，入口格上没有车 ⇒ 旧写法直接返回 false ⇒ 判成硬冲突 ⇒
+			 * 挂接寻路拿不到"穿过桥隧"的贯通路径 ⇒ MarkTrainAsStuck。
+			 *
+			 * 补判：入口格没车时，沿预留往桥隧方向走，找到**第一个车体**再判归属。
+			 * 两个方向都试，但只接受"命中者就是伙伴"这一个答案 ——
+			 * 反方向会立刻撞上我们自己（我们正停在口外），而 `hit == partner` 的严格
+			 * 比较让"命中自己"自然落空，不会把所有桥隧都误判成空气（那是撞车风险）。 */
 			if (GetTunnelBridgeTransportType(tile) != TransportType::Rail) return false;
 			if (!HasAcrossTunnelBridgeReservation(tile)) return false;
 			const Vehicle *const v = GetFirstVehicleOnTile(tile, VehicleType::Train);
-			return v != nullptr && static_cast<const Train *>(v)->First() == partner;
+			if (v != nullptr) return static_cast<const Train *>(v)->First() == partner;
+			const Trackdir into = GetTunnelBridgeEntranceTrackdir(tile);
+			if (!IsValidTrackdir(into)) return false;
+			const RailTypes rts = Train::From(actor)->GetIndirectCompatibleRailTypes();
+			for (int dir = 0; dir < 2; dir++) {
+				const Train *const near = R3RFollowReservationToNearbyTrain(tile,
+						(dir == 0) ? into : ReverseTrackdir(into), rts);
+				if (near != nullptr && near->First() == partner) return true;
+			}
+			return false;
 		}
 
 		default:
@@ -532,6 +551,15 @@ bool TryReserveRailTrack(TileIndex tile, Track track, bool trigger_stations)
 				 * resolves tiles that carry a train, so a tunnel's interior tiles stay a
 				 * conflict and the couple path waits at the mouth (conservative). */
 				if (R3RReservationHeldByCouplePartner(tile)) {
+					return true;
+				}
+				/* R3R (第 566 轮, KI-784): ...or already booked by *ourselves*.
+				 *
+				 * 这是本轮的实际病因：挂接车自己的行驶预留把桥隧整段订下了，
+				 * 挂接寻路再订同一条就被自己挡住 ⇒ 拿不到贯通路径 ⇒ Stuck 闪烁。
+				 * 与 plain rail / station 两个分支的既有豁免同构，只是此前漏了这个格型
+				 * （见 `R3RReservationHeldBySelf()` 里那段说明）。 */
+				if (R3RReservationHeldBySelf(tile, track)) {
 					return true;
 				}
 			}
@@ -2233,6 +2261,41 @@ static bool R3RReservationHeldBySelf(TileIndex tile, Track track)
 			if (!HasStationRail(tile) || !HasStationReservation(tile)) return false;
 			const Train *const owner = GetTrainForWholeTileReservation(tile);
 			return owner != nullptr && owner->First() == head;
+		}
+
+		/* R3R (第 566 轮, KI-784): **隧道/桥梁整段位的"本链自持"豁免**。
+		 *
+		 * 现场（玩家 2026-12-08）：「前往挂接的车走到桥隧前面会速度降为 0，
+		 * 在'速度0'和'等待空余轨道'之间变更」，并澄清「**等挂列车并不在桥隧上面**，
+		 * 但是挂接的路径需要穿过桥隧」。
+		 *
+		 * 成因：挂接车**自己的行驶预留**一路铺到桥隧入口，并按桥隧的"整段位"规则
+		 * 把它订了下来（`HasTunnelReservation` / `TryReserveRailBridgeHead`）。
+		 * 随后挂接寻路（要求全程贯通，`r3r_couple_want_full_path`）要再订同一条桥隧：
+		 *   - `!HasTunnelReservation` 为假（已订）、`TryReserveRailBridgeHead` 返回 false，
+		 *   - `R3RReservationHeldByCouplePartner()` 也返回 false（伙伴根本不在桥上），
+		 *   - 而这里**没有** `R3RReservationHeldBySelf()` 兜底（Railway/Station 都有）
+		 * ⇒ 预订失败 ⇒ 拿不到穿桥路径 ⇒ `MarkTrainAsStuck()` ⇒ 「等待空余轨道」；
+		 * 隔几个 tick 探到"桥前是安全位"又清掉 Stuck ⇒ 闪回「速度 0」。
+		 *
+		 * 这是第 368 轮（REG-359-L）给 plain rail / station 补 "self 豁免" 时**漏掉的格型**。
+		 *
+		 * 判据为什么不能用"沿预留反走找车体"：桥隧是整段位，且桥前那几格是本车自己订的，
+		 * 从桥隧格朝来向走，无论桥隧是**谁**订的都会先遇到本车 ⇒ 会把"对岸前车订的桥隧"
+		 * 误判成自己的（撞车风险）。因此这里只认一个强信号：
+		 * **本车的预留末端正是这条桥隧**（或其对岸格）—— 若桥隧被别人订着，
+		 * 本车的预留根本不可能以它结尾。 */
+		case TileType::TunnelBridge: {
+			if (GetTunnelBridgeTransportType(tile) != TransportType::Rail) return false;
+			if (!HasAcrossTunnelBridgeReservation(tile)) return false;
+
+			/* 桥隧格上有车：那位就是订阅者（或至少是最该被问的那位）。 */
+			const Vehicle *const on_tile = GetFirstVehicleOnTile(tile, VehicleType::Train);
+			if (on_tile != nullptr) return static_cast<const Train *>(on_tile)->First() == head;
+
+			if (head->lookahead == nullptr) return false;
+			const TileIndex end = head->lookahead->reservation_end_tile;
+			return end == tile || end == GetOtherTunnelBridgeEnd(tile);
 		}
 
 		default:
