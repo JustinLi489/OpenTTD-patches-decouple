@@ -32406,3 +32406,37 @@ D3/D4 不想让信号灯检测几何，倾向给车库车站打补丁；D5 仅�
 - **教训（第三次同类）**：前两次是"没核对 phase 就改函数"，这次是"同名逻辑存在于两个函数、
   替换命中错的那个"。⇒ 批量替换前必须先确认目标函数的**作用域边界**
   （`grep -n "^static PBSTileInfo ExtendTrainReservation"` 一眼可见有两个）。
+
+### R3R-v1.1.1 发行 · **KI-811：删除调查探针，发行版不再写 R3R_debug.log**
+
+- **背景**：第 570~577 轮调查期间加的探针直接 `fopen("R3R_debug.log","a")`，
+  绕过了 `-DR3R_PROBES_DEFAULT=0`（那套门只关 `R3RDbgWrite` 系），
+  所以发行版会在用户 exe 旁持续写日志。发行前必须移除。
+- **已删除**：
+  - `train_cmd.cpp`：`R3RProbeLogLine()` / `R3RProbeExtExit()` / `R3RProbeExtTrace` /
+    `EXT-EXIT` / `BACKOUT-CLEAR`，及只为它们服务的 `r3r_written_bits`、`r3r_walk_steps`、
+    `r3r_fail_tile/td`、`r3r_backout_reason`、`r3r_backout_owner*`、
+    `r3r_backout_need_bits`、`r3r_backout_resv_bits`、`r3r_set` lambda。
+  - `pbs.cpp`：`R3RProbeLog()` / `R3RProbeForeignClear()` / `R3RProbeAir()` /
+    `R3RProbeWholeClear()` 及调用点、`R3RResvPhaseName()`、
+    `UnreserveRailTrack()` 中只为触发探针的空 `if/else if`。
+  - `yapf_rail.cpp`：`R3RProbeYapfClear()` / `r3r_written_path` / `R3RIsWrittenTile()` /
+    两处 `R3RCouplePfScope` + `r3r_couple_pf_reserving`。
+- **刻意保留（非探针，删了会改行为）**：
+  ① `R3RResvPhaseGuard` / `r3r_resv_actor` —— 挂接 air 豁免读它判归属，守卫是唯一写入者；
+  ② `r3r_backout_ledger` —— stale-own-bit 的 `else if` 用它做行为判据；
+  ③ `r3r_air_bits` —— 第 571 轮"回滚不得释放 air 格"的依据。
+  因此 `r3r_resv_phase` 字符串仍被赋值但无人读，属刻意保留。
+- **发行构建**：`build-release` 增量 `[7/7] Linking`，exit 0；
+  `openttd.exe` 2026-12-09 **23:01:31**，24 011 776 B；
+  版本串 `R3R-v1.1.1`（`_openttd_revision_modified = 0`，无 `-m`）；
+  提交 `c3302ec5bc9395ba67655f444f6c3138f584daae`。
+- **探针入库自证**：发行 exe 内 `R3RRESV-EXT-EXIT` / `R3RRESV-BACKOUT-CLEAR` /
+  `R3RRESV-AIR` / `R3RRESV-YAPF-CLEAR` / `R3R_debug.log` / `R3RProbe` 命中数**全为 0**。
+- **打包**：`R3R-v1.1.1-win64-2026-12-09.zip`，16 367 071 B，142 条目，
+  顶层 `OpenTTD-R3R-v1.1.1/`；与 v1.1.0 逐文件比对 135 个文件一致。
+  包内 exe md5 `3c53283b1e0c77a97b5fbfb60171cadc` 与 build-release 相同。
+- **打包工具坑**：① `Compress-Archive`(PS5.1) 生成反斜杠条目 ⇒ 弃用；
+  ② GNU tar 的 `-a` 对 `.zip` 无效，写出未压缩 tar（46.9 MB）⇒ 弃用；
+  ③ 正解 `7z a -tzip -mx=9`。
+- **详见** `R3R_release_v1.1.1_memo.md`。
