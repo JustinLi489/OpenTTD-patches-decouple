@@ -32238,3 +32238,171 @@ D3/D4 不想让信号灯检测几何，倾向给车库车站打补丁；D5 仅�
 - **本轮未改 B1~B7 任何行为** —— 按铁律「授权才可改」，需玩家逐条或整体授权。
 - **构建**：`[4/4] Linking`，exit 0；`build\openttd.exe` 2026-12-09 **20:40:28**（53 447 680 B）；
   `read_lints` 0。
+
+### 第 574 轮 · **KI-807：删除与原生寻路的不必要分叉（直接删代码，接回原生）**
+
+- **玩家指令（原话）**：「注意，我说的是挂接寻路现在是从原生上面出来的分支，而不必要的分支是
+  直接删除代码，然后这方面的动作接回原生」。
+  ⇒ 口径纠正：挂接寻路作为「原生分出来的分支」保留；**不必要的分叉直接删代码**，不加阀门。
+  上一轮的 `R3RUseR3RReservePath` 加阀方案已 `git checkout` 撤销。
+  可回退点：提交 `846e32acd0`。
+- **判定原则**：一处代码算「不必要的分叉」当且仅当 ①对普通列车求值；②不是挂接/解挂功能必需
+  （判据不内在地限定在那两种车上）。
+- **已删除（三处 + 两个死函数）**：
+  1. **B3** `ReverseTrainDirection()` 里的 `R3RMarkForceReplan(consist);` —— 原生同一位置没有这一行。
+  2. **B2** `R3RTryPathReserveCore()` 的通用 one-shot 触发块（`r3r_pending_replan` →
+     `SetForceReserveOnce()`，会把 `force_proceed` 顶成 `TFP_SIGNAL`）及其 38 行注释。
+  3. **B4** `r3r_zero_reach` / `r3r_force_replan` 两个局部量与早退条件的前置判断 ——
+     早退恢复成原生的 `if (origin.okay && (moving_front->tile != origin.tile || first_tile_okay))`。
+  4. 死函数 `R3RMarkForceReplan()` / `R3RConsumeForceReplan()`（删除后无调用点）。
+- **保留（并说明理由，推翻上一轮 B 清单的三处判断）**：
+  - **B1a** `R3RDepotSelfReleased()`：判据内在地限定为"库格预留确实归本车"，
+    原生"库内车的库格预留不可能是自己的"这一假设被解挂/出库场景打破 ⇒ 功能必需。
+  - **B1b** `R3RCouplePartialReserved()`：只在 `_r3r_couple_partial_reserve` 有行时成立 ⇒ 纯挂接分支。
+  - **B2 的 RAII guard**：armed 条件是 `HasForceReserveOnce()`，只有挂接 commit point / 解挂置位
+    ⇒ 挂接分支。
+  - `_r3r_force_replan` 表本身（恒为空）：存档 kind 11 与校验和牵动面大，删表风险高于收益。
+- **已知行为变化（须玩家知晓）**：
+  1. **"边走边铺"回到原生形态** —— B4 删除的直接后果（行程单被清 → 回溯从脚下开始 →
+     脚下是安全位 → 早退）。若在原生形态下确实构成缺陷，需**单独授权**再修。
+  2. **掉头后不再强制重算** —— B3/B2 删除后，原生"掉头后脚下是安全位即算完成"生效。
+- **构建**：`[5/5] Linking` → 删死函数后 `[3/3] Linking`，两次 exit 0，无 error/warning；
+  `src/train_cmd.cpp` 21:02:39 → `build\openttd.exe` 2026-12-09 **21:03:02**（53 447 680 B）；
+  `read_lints` 0。
+- **残留检查**：上述五个符号的引用只剩表定义/存档/校验和/摘要与说明性注释，
+  行为上已无「掉头强制重算」与「预留不得止于脚下」的偏离。
+- **详见** `R3R_delete_redundant_divergence_round574_memo.md`。
+
+### 第 575 轮 · **KI-808："等价"分支也接回原生（GetTrainForReservation / TryReserveRailTrackdir / ReserveRailStationPlatform）**
+
+- **玩家指令（原话）**：「关于那些挂接寻路与原生寻路等价的分支，我建议还是试试接回原生
+  （并删除分支代码），因为等价毕竟听起来不太令人安心，可能打破了某些假设」。
+- **改动三处**：
+  1. **`GetTrainForReservation()` → 0.73.5 原文逐字**。它此前是 R3R 重写版
+     （循环内调 `R3RFollowReservationToOwner()`）。该函数是**共用路径**：
+     `rail_cmd.cpp` / `station_cmd.cpp` / `infrastructure.cpp` / `train_cmd.cpp` /
+     `yapf_rail.cpp` 共 20 余处原生调用点都问它"这一位归谁"；"等价"只是当时的断言，
+     两版任何一方以后改动都会静默分叉，影响面覆盖拆轨、建站、信号、预留审计。
+  2. **`TryReserveRailTrackdir()` → 0.73.5 原文逐字**。此前只多抽了一个局部变量，
+     另有一段描述"自己的位算成功"的 KI-361 注释 —— 而该行为**在代码里已不存在**，
+     注释纯属误导，一并删除。
+  3. **`ReserveRailStationPlatform()` → 0.73.5 原文**，只保留一处挂接放行：
+     `if (HasStationReservation(tile) && !R3RStationPlatformReservationIsAir(tile)) return false;`
+     此前整段被改成逐格 `TryReserveRailTrack()`，并为此引入只为绕断言而存在的
+     `plat_tracks == NONE` 检查。
+- **新增的挂接专用判据**：`R3RStationPlatformReservationIsAir(tile)`（`pbs.cpp`，非 static），
+  = `R3RReservationHeldByCouplePartner(tile) || R3RReservationHeldBySelf(tile, INVALID_TRACK)`；
+  两条都要求链头订单 `OT_GOTO_COUPLE` + 活的双向配对锁 ⇒ 非挂接恒 false。
+  `yapf_rail.cpp` 用手写 `extern` 引用（不改 `.h`，避免全量重编）。
+- **保留**：`R3RFollowReservationToOwner()` —— 带 `end_tile` 出参，只服务
+  `R3RReservationHeldBySelf()` 的 KI-561 库口判据与 `GetTrainForReservationArbitrated()`。
+- **逐字比对自证**：去掉注释行后 `diff` 为空 ——
+  `GetTrainForReservation: 完全一致`、`TryReserveRailTrackdir: 完全一致`；
+  `ReserveRailStationPlatform()` 与原文唯一差异就是那一行挂接放行。
+- **构建**：`[4/4] Linking`，exit 0；`pbs.cpp` 21:14:20→obj 21:15:04、
+  `yapf_rail.cpp` 21:14:27→obj 21:15:05；`build\openttd.exe` 2026-12-09 **21:16:33**
+  （53 447 680 B）；`read_lints` 0。
+- **复测判据**：①普通列车在拆轨/建站/站台预订/信号变绿上与 0.73.5 一致；
+  ②挂接仍能完成；③若挂接在站台失败，先查 `R3RStationPlatformReservationIsAir()` 的两条豁免
+  是否覆盖该现场（KI-345 伙伴位 / KI-368 自己位）。
+- **详见** `R3R_delete_redundant_divergence_round574_memo.md` §8。
+
+### 第 576 轮 · **KI-809（高，已修并编译）：挂接机车的释放沿预留越界，清掉车底的两格**
+
+- **玩家报告（原话）**：「前几轮有一个现象2，veh0执行前往挂接命令时把别人的预留清除了两格」。
+- **日志逐字对上**（`build\R3R_debug.log` 第 580 行为例）：
+  ```
+  FOREIGN-CLEAR phase=controller actor=0 tile=1084,1459 track=1 owner=84 stand=85 ord=16
+  FOREIGN-CLEAR phase=controller actor=0 tile=1084,1458 track=1 owner=84 stand=85 ord=16
+  ```
+  `phase=controller` ⇒ 来自 `TrainController()` → `FreeTrainTrackReservation()`（**不是** Extend 回滚）；
+  `actor=0` = veh0（挂接订单）；**`stand=85`** ⇒ 动手时格上停的是 85 号车；
+  `owner=84` ⇒ 沿链回溯尽头是 84 号车；**恰好两格** —— 与玩家描述完全吻合。
+- **订正第 572~573 轮的错判**：当时以「795/795 `wrote=1`」宣布"现象 2 不成立"，
+  但那次统计只覆盖 `phase=extend-backout` 与 `yapf-resv`，**漏掉了 `phase=controller`**；
+  并把上面这 2 条读成"自己清自己"（实际 `stand=85` 正说明格上是别人）。
+  **教训：统计必须按 phase 分开，否则一个 phase 的干净会掩盖另一个 phase 的问题。**
+- **根因**：原生能无条件释放，依赖隐含前提「一条预留的尽头是安全位（信号/站台尽头/线路尽头）」
+  —— 沿几何路径走，碰到没预留的格就停。R3R 的挂接刻意打破它：会合点按定义紧贴等待车底，
+  机车预留最后一格就是车底脚下那一段，而车底自己也压着整格预留
+  ⇒ **两条预留首尾相接** ⇒ 沿机车预留走到尽头后继续走进车底的位，
+  `ClearPathReservation()` 无条件清 ⇒ 别人的两格被抹掉。
+  这是 KI-210「两条预留相接时沿链越界」的同一形态，当时只修了**回收器**，没修**释放器**。
+- **修法**（`FreeTrainTrackReservation()`）：
+  ```cpp
+  // 改前（第 573 轮）: if (!R3R_PATHFINDING_NATIVE) { ...归属检查... }
+  // 改后（第 576 轮）: if (consist->current_order.IsType(OT_GOTO_COUPLE) || !R3R_PATHFINDING_NATIVE) { ... }
+  ```
+  ⇒ 挂接订单一律过归属守卫（挂接是原生之上分出来的分支，专属判据可保留）；
+  普通订单继续走原生的无条件释放（0.73.5 逐字一致）。
+- **构建**：`[3/3] Linking`，exit 0；`train_cmd.cpp` 21:27:15 → obj 21:27:58；
+  `build\openttd.exe` 2026-12-09 **21:30:25**（53 451 776 B）；`read_lints` 0。
+- **复测判据**：①`FOREIGN-CLEAR phase=controller actor=<挂接车> ... stand=<他车>` 归零；
+  ②veh0 前往挂接时 84 在 1084,1458/1459 的位不再消失；③挂接仍能完成；
+  ④普通列车释放行为与 0.73.5 一致。
+- **详见** `R3R_release_overrun_round576_memo.md`。
+
+### 第 577 轮 · **KI-810（高，已修并编译）：`dry_run` 只挡"写"不挡"擦" —— 挂接试算的回滚清掉别人的两格**
+
+- **玩家报告（原话）**：「前几轮有一个现象2，veh0执行前往挂接命令时把别人的预留清除了两格」。
+  第 576 轮的修复**无效**（玩家实测），已回退。
+- **`dry_run` 是 R3R 自造的旁路**（第 531 轮 KI-711），原生没有：语义是"只探路、不写地图"，
+  用于挂接订单只借 `ExtendTrainReservation()` 的"能不能走通"结论，真实订轨交给
+  `R3RReservePathSequence()`。引入理由：Extend 是按 `v->dest_tile`（订单车站）方向铺路，
+  与挂接的会合点方向不同时那段预留没人走 ⇒ 孤儿预留。
+- **真根因**：`dry_run` 只挡住了**写**，没挡住**擦**。Extend 失败出口的回滚循环沿
+  **几何路径**逐格 `UnreserveRailTrackdir()`，它默认"路上每一格都是自己刚写的" ——
+  这在原生成立（原生永远真订），但挂接走 `dry_run = true` **一格都没写** ⇒ 清的全是别人的位。
+- **日志铁证**（`build\R3R_debug.log` 21:33，veh0 ord=16 每 20 tick 一轮）：
+  ```
+  BACKOUT-CLEAR veh=0 ord=16 tile=1084,1461 wrote=1 walked=4 wrote_n=4
+  BACKOUT-CLEAR veh=0 ord=16 tile=1084,1460 wrote=1 walked=4 wrote_n=4
+  BACKOUT-CLEAR veh=0 ord=16 tile=1084,1459 wrote=1 walked=4 wrote_n=4
+  FOREIGN-CLEAR phase=extend-backout actor=0 tile=1084,1459 owner=84 stand=-1 ord=16
+  BACKOUT-CLEAR veh=0 ord=16 tile=1084,1458 wrote=1 walked=4 wrote_n=4
+  ```
+  `phase=extend-backout` ⇒ **不是** `FreeTrainTrackReservation()`（第 576 轮改的地方没被走到，
+  所以那次修复必然无效）；`wrote=1` 是**探针误标**（dry_run 实际一格没写）。
+- **修法**：
+  1. 行为：`if (!dry_run) while (...) { ...回滚释放... }` —— dry_run 整段跳过。
+     普通订单 `dry_run` 恒 `false`，与 0.73.5 逐字一致。
+  2. 探针：`wrote=` 判据补 `!dry_run`，不再误标。
+  3. 回退第 576 轮的「只对挂接订单加归属守卫」——它不但没修好，本身还有害：
+     `GetTrainForReservation()` 沿链走到尽头才回答，本车自己的位若与别的车首尾相接会被
+     答成"别人的"⇒ 守卫跳过释放 ⇒ **本车自己的位永久残留**（日志 `actor=0 owner=57 stand=0` 族）。
+- **构建**：`[3/3] Linking`，exit 0；`train_cmd.cpp` 21:35:16 → obj 21:39:08；
+  `build\openttd.exe` 2026-12-09 **21:40:28**（53 451 776 B）；`read_lints` 0。
+- **复测判据**：①`FOREIGN-CLEAR phase=extend-backout` 行数 = 0（正面判据）；
+  ②84/85 在 `1084,1458`/`1084,1459` 的位不再消失；③挂接仍能完成；
+  ④普通列车行为与 0.73.5 一致。
+- **教训（写入备忘 §9）**：①探针字段必须有"该读数在什么前提下才有意义"的守卫，
+  否则会被自己的日志骗（本轮 `wrote=1` 即此）；②改之前先把日志里的 `phase=` 映射到具体函数。
+- **详见** `R3R_dryrun_backout_round577_memo.md`。
+
+#### KI-810 追加（第 577 轮续）：首版补丁打在错误的函数里，已修正
+
+- **玩家反馈**：「你的修复好像还没有生效啊」。
+- **日志证据**（`build\R3R_debug.log` 21:43，101 行）：探针修复**已生效**
+  （`wrote=0 wrote_n=0`，正确反映 dry_run 下一格未写），但回滚**仍在校**：
+  ```
+  BACKOUT-CLEAR veh=0 ord=16 tile=1084,1459 wrote=0 wrote_n=0 tick=59149
+  FOREIGN-CLEAR phase=extend-backout actor=0 tile=1084,1459 owner=84 stand=85
+  FOREIGN-CLEAR phase=extend-backout actor=0 tile=1084,1458 owner=84 stand=85
+  ```
+- **成因**：`train_cmd.cpp` 里有**两个**函数含"几何路径回滚"：
+  `ExtendTrainReservationNative()`（**普通订单**走，`dry_run` 恒 false）与
+  `ExtendTrainReservationImpl()`（**挂接订单**走，`dry_run = true`）。
+  首版替换按 `while (tile != stopped ...)` 匹配，命中文件里**第一个**即 `Native`，
+  那道 `if (!dry_run)` 永不成立 ⇒ 等于什么都没做；挂接真正走的 `Impl` 没被保护。
+- **修正**：①`Native` 还原成 0.73.5 原文（去掉误加的守卫，维持"普通订单逐字走原生"）；
+  ②`Impl` 的回滚加 `if (!dry_run) while (...)`；
+  ③自检：`Native` 范围命中 0、`Impl` 范围命中 1。
+- **构建**：`[3/3] Linking`，exit 0；`src/train_cmd.cpp` 21:45:34 →
+  `build\openttd.exe` 2026-12-09 **21:47:41**（53 451 776 B）；`read_lints` 0。
+- **正确性依据（三可核事实）**：①挂接订单走 `Impl`（`R3RMustUseNativePathfinding()` 对
+  `OT_GOTO_COUPLE` 返回 false）；②`Impl` 的 `dry_run` 为 true（非车库型挂接）；
+  ③`Impl` 回滚现被 `!dry_run` 拦住 ⇒ `BACKOUT-CLEAR` 与
+  `FOREIGN-CLEAR phase=extend-backout` 应**完全消失**。
+- **教训（第三次同类）**：前两次是"没核对 phase 就改函数"，这次是"同名逻辑存在于两个函数、
+  替换命中错的那个"。⇒ 批量替换前必须先确认目标函数的**作用域边界**
+  （`grep -n "^static PBSTileInfo ExtendTrainReservation"` 一眼可见有两个）。
