@@ -572,121 +572,29 @@ bool TryReserveRailTrack(TileIndex tile, Track track, bool trigger_stations)
 }
 
 /**
- * R3R (第 526 轮, KI-694): "这个位已经连续无主几个 tick 了"的观察表。
+ * R3R (第 569 轮, KI-786): **"回收无主位"已整体删除。**
  *
- * 键 = (tile << 3) | track，值 = 上一次被判无主的 `_tick_counter`。
+ * 这里原本是第 525 轮 (KI-690) 加的 `r3r_orphan_seen` 观察表与
+ * `R3RReapOrphanReservationBits()`：订路时若某格订不上，就先猜"这格是不是没人认领的
+ * 孤儿位"，猜是就把它清掉、当场重订。三个文件里的接线
+ * （`yapf_rail.cpp` 的 `ReserveSingleTrack()`、本文件的实现与观察表、
+ * `train_cmd.cpp` 的入档/校验和/摘要）已一并移除。
  *
- * 第 525 轮续 (KI-692) 把它从函数内 static 提到文件级，只为了让存档块能读到它：
- * 它的**唯一用途**是让回收动作跨 tick 生效（"同一根轨至少在上一 tick 也无主"），
- * 于是一张空表会让 T 时刻刚成立的判据推迟到 T+1 —— 服务端已经清掉了孤儿位、
- * 中途加入的客户端还在等一 tick，两端从那一 tick 起对地图的认知就分叉。
- * 因此它和 `_r3r_decomp_seams` 一样属于"必须随存档走"的会话态。
+ * 删因（玩家 2026-12-09 拍板，原话「原生遇到无主位就是靠玩家手动拆除轨道再重建来清除的」）：
+ *  - 判据是**推断**的：沿预留走到尽头看有没有车 + 所有链头（只问 `tr->First()`）的
+ *    可达范围。真实制动下预留长达几十格、终点是列车前方尚未有车的未来安全位，
+ *    "走到尽头没有车"极易成立 ⇒ 活车的长预留被判成孤儿 ⇒ 清掉别人正在用的位，
+ *    且与重订发生在同一 tick 同一函数内（现场表现：预留冲进别人独占的路径、
+ *    双方预留一起紊乱）。
+ *  - 这条函数是主寻路与挂接寻路**共用**的订路入口，没有订单闸门 ⇒ 回归落在普通列车上。
+ *  - 原生不存在"孤儿位"概念：`TryReserveTrack()` 对已订/交叉的位一律返回 false，
+ *    订不上就退回、绝不改地图；残留位由玩家手动拆轨重建清除。
+ *
+ * 手工清理仍可用控制台命令 `r3r_resv_purge`（第 238 轮，玩家显式触发），
+ * 它不会在每 tick 的寻路里静默改地图。
  */
-static std::map<uint64_t, uint32_t> r3r_orphan_seen;
 
-/** R3R (第 526 轮, KI-694): 读档前清空，见 R3RSessionStateReset()。 */
-void R3ROrphanSeenClear()
-{
-	r3r_orphan_seen.clear();
-}
-
-/** R3R (第 526 轮, KI-694): 存档写入端遍历用。 */
-size_t R3ROrphanSeenCount()
-{
-	return r3r_orphan_seen.size();
-}
-
-/**
- * R3R (第 526 轮, KI-694): 按序号取第 @p index 行（`std::map` 遍历，顺序确定）。
- * @return false 表示 index 越界。
- */
-bool R3ROrphanSeenGet(size_t index, uint32_t *tile, uint8_t *track, uint32_t *tick)
-{
-	auto it = r3r_orphan_seen.begin();
-	std::advance(it, index);
-	if (it == r3r_orphan_seen.end()) return false;
-	if (tile != nullptr)  *tile  = (uint32_t)(it->first >> 3);
-	if (track != nullptr) *track = (uint8_t)(it->first & 0x7);
-	if (tick != nullptr)  *tick  = it->second;
-	return true;
-}
-
-/** R3R (第 526 轮, KI-694): 读档回填一行。 */
-void R3ROrphanSeenPut(uint32_t tile, uint8_t track, uint32_t tick)
-{
-	if (r3r_orphan_seen.size() > 8192) r3r_orphan_seen.clear();
-	r3r_orphan_seen[((uint64_t)tile << 3) | (uint64_t)(track & 0x7)] = tick;
-}
-
-/**
- * R3R (第 525 轮, KI-690): 回收"无主"的普通轨预留位。
- *
- * 预留位在地图上不记主人，归属只能靠 FollowReservation() 沿链走到末端再问"谁站在那儿"
- * （GetTrainForReservation）。一旦链末端既没有车、又没有任何链的可达范围覆盖该格，这个位
- * 就是孤儿：它永远挡着别人，却没有任何车会来释放它（第 243 轮续十二的定期审计
- * R3RReservationAudit()/RESV-REAP 已不在当前源码里，日志亦零条）。
- *
- * 四条判据同时成立才清，且只清冲突的**那一根 Track**：
- *  1. plain rail（站台/车库/桥隧/道口的预留是整格布尔值，语义不同，一律不碰）；
- *  2. 顺预留找不到主人（GetTrainForReservation == nullptr）；
- *  3. 所有链头的可达范围都不覆盖该格（TrainReservationPassesThroughTile 全 false，
- *     与既有探针 FSCP-REACH-NONE 同一把尺子）；
- *  4. 该格上没有任何车节压在这根 Track 上（绝不清车脚下的位）。
- *
- * @return 清掉的 Track 数（0 = 该格没有孤儿）
- */
-int R3RReapOrphanReservationBits(TileIndex tile)
-{
-	if (!IsTileType(tile, TileType::Railway) || !IsPlainRail(tile)) return 0;
-	const TrackBits held = GetRailReservationTrackBits(tile);
-	if (held == TRACK_BIT_NONE) return 0;
-
-	TrackBits occupied = TRACK_BIT_NONE;
-	for (const Train *tr : VehiclesOnTile<VehicleType::Train>(tile)) {
-		if (tr->track == TRACK_BIT_WORMHOLE) continue;
-		occupied |= (TrackBits)((uint)tr->track & (uint)TRACK_BIT_MASK);
-	}
-
-	/* KI-561 盲区：停在车库里的车，其门外那一段预订无法被 FollowReservation() 追到
-	 * （走不回车库格），三条判据会同时成立而其实是活车的位。紧贴车库的格一律不动 ——
-	 * 宁可少清一格，也不能把活车的路线当孤儿清掉。 */
-	for (DiagDirection d : EnumRange(DiagDirection::Begin, DiagDirection::End)) {
-		if (IsRailDepotTile(tile + TileOffsByDiagDir(d))) return 0;
-	}
-
-	int cleared = 0;
-	for (Track t = TRACK_BEGIN; t < TRACK_END; t++) {
-		if (!HasBit(held, t)) continue;
-		if (HasBit(occupied, t)) continue;
-		if (GetTrainForReservation(tile, t) != nullptr) continue;
-		bool reached = false;
-		for (Train *tr : Train::Iterate()) {
-			if (tr->First() != tr) continue;
-			if (TrainReservationPassesThroughTile(tr, tile)) { reached = true; break; }
-		}
-		if (reached) continue;
-		/* R3R (第 525 轮续, KI-692): 必须**跨 tick 陈旧**才清。
-		 *
-		 * 只看一瞬间不够：机车刚铺下的位，若它的入口格当 tick 恰好被判成"车底的空气"
-		 * （RESV-PAIR-AIR 不写地图），这一串位与机车之间就断开，三条判据全部成立 ——
-		 * 现场（build\R3R_debug.log:3232-3242）一次清掉 9 格刚铺的活位，接着
-		 * CPL-NORES-BLOCK / COUPLE-FAIL，机车钉死 100 tick。
-		 * 判据改成"同一位至少在**上一个 tick** 也被判无主"。真正的孤儿（车底开走留下的）
-		 * 天然满足；刚铺的位在下一 tick 一旦被正常归属就会把记录抹掉。 */
-		const uint64_t r3r_orphan_key = ((uint64_t)tile.base() << 3) | (uint64_t)t;
-		const auto r3r_orphan_it = r3r_orphan_seen.find(r3r_orphan_key);
-		if (r3r_orphan_it == r3r_orphan_seen.end()) {
-			if (r3r_orphan_seen.size() > 8192) r3r_orphan_seen.clear();
-			r3r_orphan_seen[r3r_orphan_key] = (uint32_t)_tick_counter;
-			continue;
-		}
-		if ((uint32_t)(_tick_counter - r3r_orphan_it->second) < 2) continue;
-		r3r_orphan_seen.erase(r3r_orphan_it);
-		UnreserveRailTrack(tile, t);
-		++cleared;
-	}
-	return cleared;
-}
+/* R3R (第 569 轮, KI-786): `R3RReapOrphanReservationBits()` 已整体删除，删因见上。 */
 
 
 /**

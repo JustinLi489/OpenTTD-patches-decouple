@@ -55,9 +55,9 @@ bool R3RCouplePathBlockedByThirdParty()
 	return _r3r_couple_path_blocked;
 }
 
-/* R3R (第 525 轮, KI-690): pbs.cpp 里的"无主预留位回收"。手写前向声明，不改 .h
- * （本树 ninja 不跟踪头文件依赖，改 .h 会触发全量重编）。 */
-int R3RReapOrphanReservationBits(TileIndex tile);
+/* R3R (第 569 轮, KI-786): 原第 525 轮的手写前向声明
+ * `R3RReapOrphanReservationBits()` 已随"回收无主位"整体删除（见 ReserveSingleTrack()
+ * 里的说明）。pbs.cpp 里的同名实现与观察表也一并移除。 */
 
 /* R3R (第 342 轮, 方案 ε-A): 把"自锁交叉"这个失败原因交回调用方。
  *
@@ -670,16 +670,28 @@ private:
 				this->res_fail_td = td;
 			}
 		} else {
-			bool r3r_track_reserved = TryReserveRailTrackdir(veh, tile, td);
-			if (!r3r_track_reserved) {
-				/* R3R (第 525 轮, KI-690): 订不上时先看是不是"无主位"在挡路 —— 无主位不是
-				 * 合法障碍（没有任何车会来释放它，见 pbs.cpp 的 R3RReapOrphanReservationBits），
-				 * 清掉冲突的那根 Track 再重试一次。只有真订不上才付这个代价。 */
-				if (R3RReapOrphanReservationBits(tile) > 0) {
-					r3r_track_reserved = TryReserveRailTrackdir(veh, tile, td);
-				}
-			}
-			if (!r3r_track_reserved) {
+			/* R3R (第 569 轮, KI-786): **不再回收"无主位"**。
+			 *
+			 * 第 525 轮 (KI-690) 曾在这里插入"订不上就先把无主位清掉再重试一次"
+			 * （`R3RReapOrphanReservationBits()`）。那个动作的判据是**推断**出来的
+			 * 归属（沿预留走到尽头看有没有车 + 所有链头的可达范围），而这条函数是
+			 * 主寻路与挂接寻路**共用**的订路入口，没有订单闸门。
+			 *
+			 * 玩家 2026-12-09 现场（v1.1.0 发行版、真实制动、无移动闭塞、两例都是
+			 * 普通寻路）：「一列车的预留尝试铺设进入已经被预留独占的路径…自己跟别人的
+			 * 预留都紊乱了」。真实制动下预留长达几十格、终点是列车前方还没车停的未来
+			 * 安全位，正是"走到尽头没有车"最容易成立的情形 ⇒ 判据把**活车的长预留**
+			 * 判成无主 ⇒ 清掉别人正在用的位 ⇒ 同一 tick 在这里重订成功。
+			 *
+			 * 原生没有"孤儿位"这个概念：`TryReserveTrack()` 对已订/交叉的位一律返回
+			 * false，订不上就退回、绝不改地图；残留的无主位由玩家手动拆轨重建清除
+			 * （玩家 2026-12-09 拍板："我们把'回收无主位'整体删除"，口径同原生）。
+			 *
+			 * 因此恢复原生语义：订不上 = 失败，已订部分由上层 `TryReservePath()` /
+			 * `ReserveSingleTrack()` 的回滚逻辑处理。手工清理仍可用控制台命令
+			 * `r3r_resv_purge`（第 238 轮），它只清"确实没有车站在尽头"的位，且由玩家
+			 * 显式触发，不会在每 tick 的寻路里静默改地图。 */
+			if (!TryReserveRailTrackdir(veh, tile, td)) {
 				/* Tile couldn't be reserved, undo. */
 				this->res_fail_tile = tile;
 				this->res_fail_td = td;

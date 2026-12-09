@@ -19312,6 +19312,11 @@ static TrainMovedChangeSignalEnum TrainMovedChangeSignal(Train *consist, TileInd
  * 第 304 轮：`kind == 1`（孤儿预留时间戳）随周期性孤儿审计一并删除；读到旧档里的
  * kind 1 行按"未知种类"忽略，旧档因此照常能进，不升 SLV。第 526 轮把孤儿观察表
  * 以 kind 15 重新引入（它现在只记"这个位从哪一 tick 起无主"，不是回收判据本身）。
+ *
+ * 第 569 轮 (KI-786)：kind 15 也随"回收无主位"整体删除（玩家拍板，口径同原生：
+ * 无主位由玩家手动拆轨重建清除）。枚举值**保留为 R3RDSK_RETIRED_ORPHAN_SEEN = 15**、
+ * 不重排后续编号 —— 改号会让 v1.0.7~v1.1.0 存档里的既有行被读成别的种类。
+ * 读侧走 `default:` 忽略，写侧不再产生，因此也不需要进校验和/摘要。
  */
 struct R3RDesyncStateRec {
 	uint8_t  kind; ///< row kind, see the #R3RDesyncStateKind list below
@@ -19347,7 +19352,7 @@ enum R3RDesyncStateKind : uint8_t {
 	R3RDSK_JUST_REVERSED          = 12, ///< key = vehicle
 	R3RDSK_DEPOT_SELF_RELEASE     = 13, ///< key = vehicle, tile, tick
 	R3RDSK_COUPLE_PARTIAL_RESERVE = 14, ///< key = vehicle, tile, tick, b = logged flag
-	R3RDSK_ORPHAN_SEEN            = 15, ///< tile, a = track, tick (table lives in pbs.cpp)
+	R3RDSK_RETIRED_ORPHAN_SEEN    = 15, ///< retired in round 569 (KI-786), ignored on load
 	/* R3R (第 537 轮, KI-723): 预留闭合环的失败备忘（`_r3r_loop_memo`）。
 	 *
 	 * 这张表是 KI-694 之后**唯一**还没进存档、却会改变模拟结果的会话态：命中时它
@@ -19435,9 +19440,10 @@ static const NamedSaveLoad _r3r_desync_state_desc[] = {
 };
 
 /* R3R (第 556 轮, M2): 孤儿观察表的读写端在 pbs.cpp（表本身是那里的文件级
- * static）。用 extern 前向声明而不是加头文件，避免一次不必要的全量重编。 */
-extern void R3ROrphanSeenClear();
-extern size_t R3ROrphanSeenCount();
+ * static）。用 extern 前向声明而不是加头文件，避免一次不必要的全量重编。
+ *
+ * R3R (第 569 轮, KI-786): 该表与它的回收器已随"回收无主位"整体删除
+ * （玩家 2026-12-09 拍板），因此这里不再有 R3ROrphanSeen* 的声明。 */
 
 /* R3R (第 557 轮, M3): L1 轨迹层的读写端在 yapf_rail.cpp，同样用手写 extern
  * （沿用本文件既有的跨文件通信做法，见 yapf_rail.cpp 上方那段说明）。 */
@@ -19464,8 +19470,6 @@ extern void R3RAnswerLoadOrigin(uint32_t veh, uint32_t tile, uint32_t td);
 extern void R3RAnswerLoadDest(uint32_t veh, uint32_t dest);
 extern void R3RAnswerLoadStep(uint32_t veh, uint32_t step, uint32_t tile, uint32_t td);
 extern void R3RAnswerLoadFinalise();
-extern bool R3ROrphanSeenGet(size_t index, uint32_t *tile, uint8_t *track, uint32_t *tick);
-extern void R3ROrphanSeenPut(uint32_t tile, uint8_t track, uint32_t tick);
 
 /**
  * R3R (第 526 轮, KI-694): 清空**全部** R3R 会话态表。
@@ -19506,7 +19510,6 @@ void R3RSessionStateReset()
 	_r3r_waiter_nobook_logged.clear();
 	_r3r_dispatch_no_slot.clear();
 	_r3r_dispatch_empty_notified.clear();
-	R3ROrphanSeenClear();
 }
 
 /**
@@ -19833,16 +19836,8 @@ void Save_R3DS()
 		}
 	}
 
-	/* kind 15：孤儿观察表（pbs.cpp）。std::map 本身有序，按序号取即可。 */
-	{
-		const size_t n = R3ROrphanSeenCount();
-		for (size_t j = 0; j < n; j++) {
-			uint32_t tile = 0, tick = 0;
-			uint8_t track = 0;
-			if (!R3ROrphanSeenGet(j, &tile, &track, &tick)) break;
-			R3RAppendDesyncRow(slt, i, R3RDSK_ORPHAN_SEEN, 0, (uint32_t)track, 0, tile, tick);
-		}
-	}
+	/* kind 15：孤儿观察表 —— 第 569 轮 (KI-786) 已随"回收无主位"整体删除，
+	 * 不再写出；旧的 kind 15 行读入时由 `default:` 忽略（见 R3RDSK_RETIRED_ORPHAN_SEEN）。 */
 
 	/* kind 16：预留闭合环失败备忘（第 537 轮, KI-723）。unordered_map，排序后写，
 	 * 让"存→读→再存"可复现；打包格式见 R3RDSK_LOOP_MEMO 的注释。 */
@@ -20033,10 +20028,6 @@ void Load_R3DS()
 						TileIndex(rec.tile), (uint32_t)rec.tick, rec.b != 0 };
 				break;
 
-			case R3RDSK_ORPHAN_SEEN:
-				R3ROrphanSeenPut(rec.tile, (uint8_t)rec.a, (uint32_t)rec.tick);
-				break;
-
 			case R3RDSK_LOOP_MEMO: {
 				/* R3R (第 537 轮, KI-723): 打包格式见 R3RDSK_LOOP_MEMO。`key`+`a` 存的是
 				 * 完整的 64 位键（高/低 32 位），不能只存"车 + 起点格"—— 8192 x 8192
@@ -20080,8 +20071,9 @@ void Load_R3DS()
 				break;
 
 			default:
-				/* R3RDSK_RETIRED_ORPHAN_STAMP and any future kind are ignored on purpose:
-				 * a later version may add rows here and an older binary must still load. */
+				/* R3RDSK_RETIRED_ORPHAN_STAMP (1) / R3RDSK_RETIRED_ORPHAN_SEEN (15) and any
+				 * future kind are ignored on purpose: a later version may add rows here and
+				 * an older binary must still load. */
 				break;
 		}
 	}
@@ -20304,7 +20296,6 @@ void R3RUpdateStateChecksum()
 			| (1u << (uint32_t)R3RDSK_JUST_REVERSED)
 			| (1u << (uint32_t)R3RDSK_DEPOT_SELF_RELEASE)
 			| (1u << (uint32_t)R3RDSK_COUPLE_PARTIAL_RESERVE)
-			| (1u << (uint32_t)R3RDSK_ORPHAN_SEEN)
 			| (1u << (uint32_t)R3RDSK_LOOP_MEMO)
 			| (1u << (uint32_t)R3RDSK_MOVING_BLOCK);
 	/* R3R (第 565 轮, KI-783): **`R3RDSK_ROUTE_PLAN`(18) 与 `R3RDSK_ANSWER_BOOK`(19)
@@ -20534,20 +20525,9 @@ void R3RUpdateStateChecksum()
 		}
 	}
 
-	/* 孤儿观察表（pbs.cpp）：std::map，按序号取即为键序。 */
-	{
-		const size_t n = R3ROrphanSeenCount();
-		for (size_t j = 0; j < n; j++) {
-			uint32_t tile = 0, tick = 0;
-			uint8_t track = 0;
-			if (!R3ROrphanSeenGet(j, &tile, &track, &tick)) break;
-			UpdateStateChecksum(((uint64_t)tile << 16) ^ 0x1C ^ ((uint64_t)track << 8));
-			/* R3R (第 537 轮续, L-15): `tick` 是"这个位从哪一 tick 起无主"，
-			 * `R3RReapOrphanReservationBits()` 用它判"上一 tick 也无主才回收"
-			 * （`_tick_counter - tick < 2` ⇒ 本轮跳过，pbs.cpp:655）。 */
-			UpdateStateChecksum(((uint64_t)tile << 16) ^ 0x2D ^ ((uint64_t)track << 8) ^ (uint64_t)tick);
-		}
-	}
+	/* 孤儿观察表（pbs.cpp）—— 第 569 轮 (KI-786) 已随"回收无主位"整体删除：
+	 * 表本身不再存在，回收器也不再用它判"上一 tick 也无主才回收"，故没有对应的
+	 * 校验和项。旧的 kind 15 行只存在于 v1.0.7~v1.1.0 的存档里，读入时忽略。 */
 
 	/* R3R (第 537 轮, L-5/KI-727): 站场调度池。
 	 *
@@ -20963,10 +20943,10 @@ void R3RWriteDesyncSummary(std::string &out)
 			_r3r_decomp_seams.size(), _r3r_waiter_purged.size(), _r3r_wbar_state.size(),
 			_r3r_couple_enter_tick.size(), _r3r_pair_scan_tick.size(), _r3r_pair_verdict.size());
 	fmt::format_to(std::back_inserter(out),
-			"  session: commit_fail={} no_target={} wait_heals={} autoreserve={} force_replan={} just_reversed={} depot_self_release={} partial_reserve={} orphan_seen={}\n",
+			"  session: commit_fail={} no_target={} wait_heals={} autoreserve={} force_replan={} just_reversed={} depot_self_release={} partial_reserve={}\n",
 			_r3r_couple_commit_fail.size(), _r3r_couple_no_target.size(), _r3r_couple_wait_heals.size(),
 			_r3r_couple_autoreserve.size(), _r3r_force_replan.size(), _r3r_just_reversed.size(),
-			_r3r_depot_self_release.size(), _r3r_couple_partial_reserve.size(), R3ROrphanSeenCount());
+			_r3r_depot_self_release.size(), _r3r_couple_partial_reserve.size());
 
 	/* R3R (第 538 轮, KI-749): **`_r3r_loop_memo` 必须可见**。
 	 *
@@ -21184,21 +21164,7 @@ void R3RWriteDesyncSummary(std::string &out)
 		}
 		dump_budget(used, "partial_reserve", keys.size());
 	}
-	/* 孤儿观察表：`std::map`，按序号取即为键序（与校验和同源）。 */
-	{
-		const size_t n = R3ROrphanSeenCount();
-		size_t used = 0;
-		for (size_t j = 0; j < n; j++) {
-			uint32_t tile = 0, tick = 0;
-			uint8_t track = 0;
-			if (!R3ROrphanSeenGet(j, &tile, &track, &tick)) break;
-			if (used >= MAX_ROWS) break;
-			fmt::format_to(std::back_inserter(out), "  orphan_seen tile={} track={} tick={}\n",
-					tile, (uint32_t)track, tick);
-			++used;
-		}
-		dump_budget(used, "orphan_seen", n);
-	}
+	/* 孤儿观察表 —— 第 569 轮 (KI-786) 已整体删除（见 R3RDSK_RETIRED_ORPHAN_SEEN）。 */
 
 	/* R3R (第 537 轮续, L-11): 覆盖率体检结论。
 	 *
