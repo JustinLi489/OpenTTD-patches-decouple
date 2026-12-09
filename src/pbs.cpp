@@ -21,11 +21,13 @@
 #include "train.h"
 #include "couple_group.h"
 #include "sl/saveload.h"
+#include "string_func.h"
 
 #include "table/strings.h"
 
 #include <vector>
 #include <unordered_map>
+#include <cstdio>
 
 #include "safeguards.h"
 
@@ -292,6 +294,27 @@ static bool R3RReservationHeldBySelf(TileIndex tile, Track track);
 static Train *R3RFollowReservationToNearbyTrain(TileIndex tile, Trackdir trackdir, RailTypes rts);
 
 /**
+ * R3R (第 572 轮续, KI-792, **只读**): 当前是否**在挂接寻路器内部**。
+ *
+ * 这个标志**不参与任何判定**，只给探针分类用：`R3RRESV-AIR` 的 `cpf=` 字段告诉
+ * 我们这条"伙伴/自己的位当空气"的豁免是**挂接寻路器本身**用的，还是
+ * **前往挂接的机车的普通行驶预留**用的。
+ *
+ * 第 571 轮续曾把它做成判定闸门（普通行驶不得享用该豁免），结果**正常挂接全部失败**
+ * —— 玩家 2026-12-09 实测。按玩家要求，行为改动全部回退，此处只保留观测用途。
+ *
+ * 由 `YapfTrainCoupleChooseTrack()` / `FindNearestCoupleTrain()`（yapf_rail.cpp）
+ * 在调用期间置位，其余时刻恒 false。
+ */
+static bool r3r_couple_pf_reserving = false;
+
+/** R3R (第 572 轮续, KI-792, 只读): 由挂接寻路器在订路期间开关，仅供探针分类。 */
+void R3RSetCouplePfReserving(bool on)
+{
+	r3r_couple_pf_reserving = on;
+}
+
+/**
  * R3R (第 345 轮): is this tile's reservation held *only* by the couple partner of
  * the train that is currently reserving?
  *
@@ -327,6 +350,8 @@ static Train *R3RFollowReservationToNearbyTrain(TileIndex tile, Trackdir trackdi
  */
 static bool R3RReservationHeldByCouplePartner(TileIndex tile)
 {
+	/* R3R (第 572 轮续, KI-792): 本函数**不做任何行为闸门**（第 571 轮续那版曾加过，
+	 * 导致正常挂接全部失败，已回退）。它现在只被探针问"这一位是谁的"。 */
 	if (r3r_resv_actor == VehicleID::Invalid()) return false;
 
 	const Vehicle *const actor = Vehicle::GetIfValid(r3r_resv_actor);
@@ -439,6 +464,11 @@ static bool R3RReservationHeldByCouplePartner(TileIndex tile)
 	}
 }
 
+/* R3R (第 570 轮, KI-787, 只读探针): 定义在下方的说明处；此处只为 TryReserveRailTrack() 引用。 */
+static void R3RProbeAir(const char *kind, TileIndex tile, Track track);
+/* R3R (第 571 轮, KI-787, 只读探针): 整格位（站台/桥隧/道口）的释放记录。 */
+static void R3RProbeWholeClear(TileIndex tile);
+
 /**
  * Try to reserve a specific track on a tile
  * @param tile the tile
@@ -460,7 +490,7 @@ bool TryReserveRailTrack(TileIndex tile, Track track, bool trigger_stations)
 					/* R3R (第 345 轮): the bits belong to our pair partner -- air for us.
 					 * Nothing is written: the partner keeps owning them and releases them
 					 * itself (the two chains are joined right after the couple). */
-					
+					R3RProbeAir("pair", tile, track);
 					return true;
 				}
 				if (!changed && R3RReservationHeldBySelf(tile, track)) {
@@ -469,9 +499,10 @@ bool TryReserveRailTrack(TileIndex tile, Track track, bool trigger_stations)
 					 * tile right in front of it), so it is air for the couple path as well.
 					 * Nothing is written: we already own the bit, and the driving reservation
 					 * stays responsible for releasing it. */
-					
+					R3RProbeAir("self", tile, track);
 					return true;
 				}
+
 				if (changed && _settings_client.gui.show_track_reservation) MarkTileGroundDirtyByTile(tile, VMDF_NOT_MAP_MODE);
 				return changed;
 			}
@@ -509,6 +540,7 @@ bool TryReserveRailTrack(TileIndex tile, Track track, bool trigger_stations)
 				 * nothing is written -- the partner keeps the bit and releases it once the
 				 * two chains are joined (R2/R3 deliberately deferred). */
 				if (R3RReservationHeldByCouplePartner(tile)) {
+					R3RProbeAir("pair-cr", tile, track);
 					return true;
 				}
 			}
@@ -527,10 +559,12 @@ bool TryReserveRailTrack(TileIndex tile, Track track, bool trigger_stations)
 			}
 			/* R3R (第 345 轮): the whole-tile bit is held by our pair partner. */
 			if (R3RReservationHeldByCouplePartner(tile)) {
+				R3RProbeAir("pair-stn", tile, track);
 				return true;
 			}
 			/* R3R (第 368 轮, REG-359-L): ... or by ourselves (see the plain rail branch). */
 			if (R3RReservationHeldBySelf(tile, track)) {
+				R3RProbeAir("self-stn", tile, track);
 				return true;
 			}
 			break;
@@ -551,6 +585,7 @@ bool TryReserveRailTrack(TileIndex tile, Track track, bool trigger_stations)
 				 * resolves tiles that carry a train, so a tunnel's interior tiles stay a
 				 * conflict and the couple path waits at the mouth (conservative). */
 				if (R3RReservationHeldByCouplePartner(tile)) {
+					R3RProbeAir("pair-tb", tile, track);
 					return true;
 				}
 				/* R3R (第 566 轮, KI-784): ...or already booked by *ourselves*.
@@ -560,6 +595,7 @@ bool TryReserveRailTrack(TileIndex tile, Track track, bool trigger_stations)
 				 * 与 plain rail / station 两个分支的既有豁免同构，只是此前漏了这个格型
 				 * （见 `R3RReservationHeldBySelf()` 里那段说明）。 */
 				if (R3RReservationHeldBySelf(tile, track)) {
+					R3RProbeAir("self-tb", tile, track);
 					return true;
 				}
 			}
@@ -569,6 +605,113 @@ bool TryReserveRailTrack(TileIndex tile, Track track, bool trigger_stations)
 			break;
 	}
 	return false;
+}
+
+/**
+ * R3R (第 570 轮, KI-787, 只读探针): 把"这次释放到底清掉了谁的位"记下来。
+ *
+ * 背景：第 569 轮整删"回收无主位"之后，玩家复测仍有"普通寻路预留冲进别人独占路径、
+ * 双方预留一起紊乱"，且涉事列车**订单里有"前往挂接"**、现场在**站台/咽喉**、运行中才出现
+ * ⇒ 嫌疑转向"air 豁免答成功但不写地图 + 回滚端 `UnreserveSingleTrack()` 无归属检查"
+ * 与"stale-own-bit 定向释放"这两类**清别人的位**的动作。
+ *
+ * 所有释放最终都走 `UnreserveRailTrack()`，所以在这一个点上判"该位是不是真的属于当前
+ * actor"就够了。只在该位**确实属于别人**时打一行，因此日志量很小、开销也小
+ * （先看有没有车站在格上，再走一次归属链）。
+ *
+ * 输出到工作目录下的 `R3R_debug.log`（与历次探针同一约定），**不需要任何 `-d` 参数**：
+ * 用 `-d` 走 `Debug(desync, ...)` 会踩到 `R3RAnswerReplay()` 在 `desync >= 2` 时关闭
+ * 答案本的副作用，那就不是同一条代码路径了。
+ */
+
+/** R3R (第 570 轮, KI-787): 探针的行写出端。追加写、逐行 flush，进程内只开一次。 */
+static void R3RProbeLog(const std::string &line)
+{
+	static FILE *r3r_probe_file = nullptr;
+	static bool r3r_probe_tried = false;
+	if (!r3r_probe_tried) {
+		r3r_probe_tried = true;
+		r3r_probe_file = fopen("R3R_debug.log", "a");
+	}
+	if (r3r_probe_file == nullptr) return;
+	fputs(line.c_str(), r3r_probe_file);
+	fputc('\n', r3r_probe_file);
+	fflush(r3r_probe_file);
+}
+
+static void R3RProbeForeignClear(TileIndex tile, Track t)
+{
+	const Vehicle *const actor_v = (r3r_resv_actor != VehicleID::Invalid()) ? Vehicle::GetIfValid(r3r_resv_actor) : nullptr;
+	const Train *const actor = (actor_v != nullptr && actor_v->type == VehicleType::Train) ? Train::From(actor_v)->First() : nullptr;
+	const Vehicle *const stand_v = GetFirstVehicleOnTile(tile, VehicleType::Train);
+	const Train *const stand = (stand_v != nullptr && stand_v->type == VehicleType::Train) ? Train::From(stand_v) : nullptr;
+	const Train *const owner = GetTrainForReservation(tile, t);
+	const bool owner_mine = (owner != nullptr && owner->First() == actor);
+	const bool stand_mine = (stand != nullptr && stand->First() == actor);
+	/* 有主且不是我们的 ⇒ 明确清了别人的位；无主但车上站着别的车 ⇒ 同样可疑。 */
+	if ((owner != nullptr && !owner_mine) || (owner == nullptr && stand != nullptr && !stand_mine)) {
+		R3RProbeLog(fmt::format("R3RRESV-FOREIGN-CLEAR phase={} actor={} tile={},{} track={} owner={} stand={} ord={} tick={}",
+				R3RResvPhaseName(),
+				(actor != nullptr) ? (int)actor->index.base() : -1,
+				TileX(tile), TileY(tile), (int)t,
+				(owner != nullptr) ? (int)owner->index.base() : -1,
+				(stand != nullptr) ? (int)stand->index.base() : -1,
+				(actor != nullptr) ? (int)actor->current_order.GetType() : -1,
+				_tick_counter));
+	}
+}
+
+/**
+ * R3R (第 570 轮, KI-787, 只读探针): 记录一次"air 豁免"的放行。
+ *
+ * pair/self 两条豁免都是**答成功但不写地图**（`TryReserveRailTrack()` 的 partner/self 分支）。
+ * 一旦同一次订路在后面某格失败，回滚端 `UnreserveSingleTrack()`（yapf_rail.cpp）
+ * 会把这些"空气格"照样解除 —— 清掉的就是别人真实持有的位。把放行与随后的
+ * `R3RRESV-FOREIGN-CLEAR` 按 `tile/track` 对上，即可确认这条链。
+ */
+static void R3RProbeAir(const char *kind, TileIndex tile, Track t)
+{
+	const Vehicle *const actor_v = (r3r_resv_actor != VehicleID::Invalid()) ? Vehicle::GetIfValid(r3r_resv_actor) : nullptr;
+	const Train *const actor = (actor_v != nullptr && actor_v->type == VehicleType::Train) ? Train::From(actor_v)->First() : nullptr;
+	const Train *const owner = (IsTileType(tile, TileType::Railway) && IsPlainRail(tile))
+			? GetTrainForReservation(tile, t)
+			: (IsRailStationTile(tile) || IsRailWaypointTile(tile) ? GetTrainForWholeTileReservation(tile) : nullptr);
+	R3RProbeLog(fmt::format("R3RRESV-AIR kind={} phase={} cpf={} actor={} tile={},{} track={} owner={} ord={} tick={}",
+			kind, R3RResvPhaseName(), r3r_couple_pf_reserving ? 1 : 0,
+			(actor != nullptr) ? (int)actor->index.base() : -1,
+			TileX(tile), TileY(tile), (int)t,
+			(owner != nullptr) ? (int)owner->index.base() : -1,
+			(actor != nullptr) ? (int)actor->current_order.GetType() : -1,
+			_tick_counter));
+}
+/**
+ * R3R (第 571 轮, KI-787, 只读探针): 记录一次**整格位**（站台/路点/桥隧/道口）的释放。
+ *
+ * 这四类位的释放是"一格布尔值"，清一格等于把整段平台/整座桥隧归零，
+ * 所以它们是第 570 轮现场里破坏力最大的那一半（日志当时只覆盖了普通轨，看不见它们）。
+ * 只在"该位上站着别的车、或沿链问到的归属是别的车"时写一行。
+ */
+static void R3RProbeWholeClear(TileIndex tile)
+{
+	const Vehicle *const actor_v = (r3r_resv_actor != VehicleID::Invalid()) ? Vehicle::GetIfValid(r3r_resv_actor) : nullptr;
+	const Train *const actor = (actor_v != nullptr && actor_v->type == VehicleType::Train) ? Train::From(actor_v)->First() : nullptr;
+	const Vehicle *const stand_v = GetFirstVehicleOnTile(tile, VehicleType::Train);
+	const Train *const stand = (stand_v != nullptr && stand_v->type == VehicleType::Train) ? Train::From(stand_v) : nullptr;
+	const Train *const owner = IsRailStationTile(tile) ? GetTrainForWholeTileReservation(tile) : stand;
+	const char *kind = IsRailStationTile(tile) ? (IsRailWaypointTile(tile) ? "waypoint" : "station")
+			: (IsTileType(tile, TileType::TunnelBridge) ? "tunnelbridge" : "crossing");
+	const bool owner_mine = (owner == nullptr || owner->First() == actor);
+	const bool stand_mine = (stand == nullptr || stand->First() == actor);
+	if (!owner_mine || !stand_mine) {
+		R3RProbeLog(fmt::format("R3RRESV-WHOLE-CLEAR phase={} actor={} tile={},{} kind={} owner={} stand={} ord={} tick={}",
+				R3RResvPhaseName(),
+				(actor != nullptr) ? (int)actor->index.base() : -1,
+				TileX(tile), TileY(tile), kind,
+				(owner != nullptr) ? (int)owner->index.base() : -1,
+				(stand != nullptr) ? (int)stand->index.base() : -1,
+				(actor != nullptr) ? (int)actor->current_order.GetType() : -1,
+				_tick_counter));
+	}
 }
 
 /**
@@ -624,6 +767,17 @@ void UnreserveRailTrackdir(TileIndex tile, Trackdir td)
 void UnreserveRailTrack(TileIndex tile, Track t)
 {
 	assert_msg_tile(TrackdirBitsToTrackBits(GetTileTrackdirBits(tile, TransportType::Rail, 0)) & TrackToTrackBits(t), tile, "track: {:X}", t);
+
+	/* R3R (第 570 轮, KI-787, 只读探针): 所有释放的唯一汇合点。只在"这一位确实属于
+	 * 别人"时写一行（判据见 R3RProbeForeignClear()），因此日志量与开销都很小。 */
+	if (IsTileType(tile, TileType::Railway) && IsPlainRail(tile) &&
+			HasReservedTracks(tile, TrackToTrackBits(t))) {
+		R3RProbeForeignClear(tile, t);
+	} else if (IsRailStationTile(tile) || IsRailWaypointTile(tile) ||
+			IsTileType(tile, TileType::TunnelBridge) ||
+			(IsTileType(tile, TileType::Road) && IsLevelCrossing(tile))) {
+		R3RProbeWholeClear(tile);
+	}
 
 	switch (GetTileType(tile)) {
 		case TileType::Railway:

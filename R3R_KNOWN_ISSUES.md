@@ -31737,3 +31737,504 @@ D3/D4 不想让信号灯检测几何，倾向给车库车站打补丁；D5 仅�
   对方预留不消失；②真实制动长预留完整、无洞；③挂接仍能挂上（卡无主位时 `r3r_resv_purge`
   后继续）；④旧档可进、kind 15 被忽略、不升 SLV、联机两端摘要逐字相同；⑤校验和无假失步。
 
+
+### 第 570 轮 · **KI-787（高，重新打开）：整删"回收无主位"后问题依旧 —— 放宽定性，转查"定向释放"**
+
+- **玩家报告（原话）**：「我注意到问题依然没有解决，刚才的'问题已解决'是我的误判」。
+  ⇒ 第 569 轮删除 `R3RReapOrphanReservationBits()`（提交 `1fa195ccf9`）之后，
+  "普通寻路预留冲进别人独占路径 / 双方预留紊乱"**仍可观察到** ⇒ KI-786 的 R-1 即使成立也不是唯一成因。
+- **已排除**：移动闭塞（现场无区间）；partner/self air 豁免（`pbs.cpp:336`/`:2193` 要求 `OT_GOTO_COUPLE`）；
+  绕过冲突检查的裸写入（`SetTrackReservation` 只被 `TryReserveTrack/UnreserveTrack` 与拆轨裁剪调用）；
+  孤儿回收（已整删，exe 内 `orphan_seen` 命中 0）。
+- **新嫌疑 S-1（首要）**：`train_cmd.cpp:15786-15793` 的 **stale-own-bit 定向释放**——
+  `r3r_backout_ledger == 自己的链` 时调 `R3RReleaseReservationChecked(..., "stale-own-bit")`
+  清掉该位、再把该格当普通 choice 交回寻路器当场重订。**没有任何订单类型闸门**，
+  普通列车照样走；而 `r3r_backout_ledger` 来自 `GetTrainForReservation()` 的**推断**归属
+  （该推断的不可靠性见 `pbs.cpp:1937-1960` KI-210、`pbs.cpp:2019-2047` REG-359-E）。
+  真实制动下长预留终点无车 ⇒ 推断更易落到邻车身上 ⇒ 误清误订。
+- **新嫌疑 S-2**：`FreeTrainTrackReservation(consist, origin, orig_td)` 的 origin 变体
+  （`train_cmd.cpp:15012`，上游无此签名）只在起点有一道 `TracksOverlap()` 保守闸，
+  逐格释放用 `GetTrainForReservation()` 判归属（`:15126-15131`），答 nullptr 就照放。
+- **新嫌疑 S-3**：air 豁免"答成功但不写地图"（`pbs.cpp:459-565`）与回滚端
+  `UnreserveSingleTrack()`（`yapf_rail.cpp:705-718`，无归属检查）配合，会清掉真实所属的位；
+  仅对 `OT_GOTO_COUPLE` 生效 ⇒ 只能解释"订单里有前往挂接"那一例。
+- **待玩家确认**：Q-1 复测用的是本次编译的 `build\openttd.exe`（08:41:18）还是 v1.1.0 发行包
+  （后者必然仍有问题，包内不含本次删除）；Q-2 涉事车订单里有无"前往挂接"；
+  Q-3 现场是岔道/站台/直线、同向排队还是交会；Q-4 读档即现还是运行后出现。
+- **取证计划**：在 `pbs.cpp` 的 `UnreserveRailTrack()`（所有释放的唯一汇合点）加一行只读日志
+  `phase= actor= tile= track= wasres= owner= stand= mine=`，走 `Debug(desync, 2, ...)`
+  （与第 557 轮 MB-STATE 同一通道），只改 `pbs.cpp`、不动 `.h`、增量重编 4 步。
+- **玩家答复（2026-12-09）**：Q-1 用的是 **08:41 那个已含删除的 exe** ⇒ 回归不止 R-1 一条路径；
+  Q-2 **"按理说主动冲突方订单里都有'前往挂接'"** ⇒ air 豁免的闸门是开着的；
+  Q-3 **站台/咽喉**；Q-4 **运行一段时间后才出现**。
+- **嫌疑排序更新：S-3 升为首要**。机制链：`TryReserveRailTrack()` 的 pair/self 豁免
+  **返回 true 却不写地图**（`pbs.cpp:459-474`、`:528-541`、`:511-517`、`:560-571`）⇒
+  上层 `TryReservePath()` 当作"订好了"继续往后（`yapf_rail.cpp:1158`）⇒ 后面某格失败时
+  `atomic` 分支与 `undo_reservation()` 调 `UnreserveSingleTrack()`
+  （`yapf_rail.cpp:705-718`，**无归属检查**）把那些"空气格"真的清掉 ⇒ 清的就是别人
+  （伙伴/第三列车）真实持有的位。而两条豁免的判据本身都是**沿预留链的推断**
+  （`R3RReservationHeldBySelf` 第 545 轮 KI-769 的"一端本链+另一端无人即可"；
+  `R3RReservationHeldByCouplePartner` 的"两向第一个车体都是伙伴"），真实制动下长预留
+  尽头无车，最容易把第三列车的位判成本链/伙伴的。站台/咽喉正是多车长预留首尾相接的几何。
+- **已落地的只读探针（第 570 轮，仅改 `src/pbs.cpp`）**：
+  ①`R3RRESV-AIR kind= phase= actor= tile= track= owner=`（7 条豁免放行处）；
+  ②`R3RRESV-FOREIGN-CLEAR phase= actor= tile= track= owner= stand= ord=`
+  （`UnreserveRailTrack()` 入口，**只在"该位确实不属于 actor"时输出**）。
+  两行都**追加写入工作目录的 `R3R_debug.log`**（不需要 `-d` 参数；用 `Debug(desync,...)`
+  会因 `R3RAnswerReplay()` 在 `desync>=2` 时关闭答案本而改变代码路径）。
+  构建：`[2/3] pbs.cpp.obj` → `[3/3] Linking`，exit 0；exe **2026-12-09 09:19:09**（53 411 840 B）；
+  字面量 `R3RRESV-FOREIGN-CLEAR`/`R3RRESV-AIR`/`R3R_debug.log` 各 1 命中。
+  **未提交**（随本轮修复一起提交）。
+- **状态**：重新定性中；探针版已编译待玩家复现取日志。详见
+  `R3R_orphan_reap_reopen_round570_memo.md` §4.1/§4.2/§6。
+
+### 第 571 轮 · **KI-788（高，已修并编译）：air 豁免把"能通过"当成了"能清" —— 回滚清掉伙伴的整段平台位**
+
+- **现场日志**（`build\R3R_debug.log`，2026-12-09 09:25，415 行，探针版 exe 09:19）：
+  `R3RRESV-AIR` 318 条（`pair-stn` 264 / `self` 45 / `self-stn` 9），
+  `R3RRESV-FOREIGN-CLEAR` 97 条（`yapf-resv` 58 / `controller` 36 / `extend-backout` 3）。
+  **97 条全部 `ord=16`（`OT_GOTO_COUPLE`）** ⇒ 加害方永远是"前往挂接"的机车的
+  **普通行驶/挂接预留**，与玩家"订单里有前往挂接但不在执行"吻合。
+- **决定性形态**（`:46-105`，8 轮以上）：`actor=87` 每 20 tick 重复
+  `AIR kind=pair-stn tile=1078,1469..1476`（把伙伴**整段站台**当 air 通过）
+  → 随后 `FOREIGN-CLEAR tile=1078,1467/1468 owner=3` → 下一 tick 重来，永不成功。
+- **根因（静态可证，已与上游对照）**：`TryReserveRailTrack()` 的 pair/self air 豁免
+  **返回 true 却不写地图**，这个 true 被上层当成"这格归我"；
+  一旦后面某格真失败，回滚路径无条件释放这些**根本没写过**的位：
+  ①`CYapfReserveTrack::UnreserveSingleTrack()` 的站台分支是
+  `SetRailStationReservation(tile,false)` —— **一格等于整段平台**；
+  ②`ExtendTrainReservation()` 的 back-out 无条件 `UnreserveRailTrackdir()`；
+  ③`FreeTrainTrackReservation()` 对整格位没有归属守卫。
+  上游之所以无害：其 `ReserveSingleTrack()` 在第一个被占的站台格就失败、回滚到它就停，
+  永远不会越过别人的平台；R3R 的豁免让路径继续往里走，才使回滚第一次覆盖"没写过的位"。
+- **修法（第 571 轮，原则 = 只释放本次调用真正写下的位）**：
+  `yapf_rail.cpp` 新增 `r3r_air_path` 记录"订之前已订着"的格（`TryReserveTrack()` 对已订位
+  返回 false，所以"订前已订 + 成功"只可能是 air，精确、不做归属推断），
+  `UnreserveSingleTrack()` 站台段逐格跳过、普通轨按 `(tile,td)` 跳过；
+  `train_cmd.cpp` 的 `ExtendTrainReservation()` 同样记录并在 back-out 跳过，
+  `FreeTrainTrackReservation()` 对站台/路点/桥隧/道口的整格位加归属守卫（车主是别人就不清）。
+- **构建**：`[5/5] Linking`，exit 0；obj 09:29:15/16/28；`build\openttd.exe`
+  **2026-12-09 09:34:23（53 430 272 B）**；`read_lints` 0；环境仍需手工补 `INCLUDE`/`LIB`。
+  探针保留并新增 `R3RRESV-WHOLE-CLEAR`（覆盖站台/路点/桥隧/道口，修复前是盲区）。
+- **复测判据**：①`WHOLE-CLEAR kind=station` 且 owner/stand 是他人的行 = 0；
+  ②87/84/0 那种 20 tick 一轮的清位循环消失、挂接能推进到会合点；
+  ③伙伴自己的整段平台预留不再被抹掉；④普通列车行为逐字不变。
+- **详见** `R3R_orphan_reap_reopen_round570_memo.md` §7（判读）、§8（修复与自证）。
+
+### 第 572 轮 · **KI-790（高，已修并编译）＋ KI-791（现象 1，取证中）：豁免只给挂接寻路器、回滚按写入白名单；单机车停在非安全位卡住**
+
+**玩家澄清（原话，2026-12-09）**：
+> 1，veh87于(1083,1447)解挂后，往(1082,1438)脱离，走普通寻路，注意到预留曾短暂在(1084,1443)这个
+> 不安全位截止，因为通往下一个安全位即目的地的路径被占用。
+> 2，veh0于(1084,1462)尽头式路点转头后，往(1084,1454~1447)的站台到发线挂接（根据配对列车推断），
+> 走挂接寻路。通往下一个安全位即目的地的路径被占用，于是它清除了(1084,1458-1459)的别人的有主的
+> 由普通寻路发出的预留。
+
+#### KI-790（已修）：挂接订单的机车清掉别人的有主预留
+
+- **现场逐字对上**：`R3RRESV-FOREIGN-CLEAR phase=extend-backout actor=0 tile=1084,1459 track=1 owner=84`。
+- **根因**：①`TryReserveRailTrack()` 的 air 豁免（伙伴/自己的位当空气，`pbs.cpp:492/499/545/564/569/590/600`）
+  闸门只有"链头订单是 GOTO_COUPLE 且有活配对锁"，**前往挂接的机车在行驶途中同样满足** ⇒
+  豁免对普通行驶预留生效；②豁免 `return true` 却不写地图；③回滚沿**几何路径**逐格
+  `UnreserveRailTrackdir()`，默认路上每一格都是自己订的 ⇒ 路过的别人的位被清。
+  原生无此问题：第一格订不上即失败、回滚到失败点就收手，几何路径上不会有别人的位。
+- **修法**（两条规则）：
+  1. **豁免只给挂接寻路器**：新增 `r3r_couple_pf_reserving`（`pbs.cpp`），只在
+     `YapfTrainCoupleChooseTrack()`（挂接寻路真实入口）与回退路径 `FindNearestCoupleTrain()`
+     期间置位；四处豁免全部加闸门；`IsWaitingPositionFree()` 的同源判据**不加**闸门
+     （挂接寻路必须能把伙伴的格当终点）。
+  2. **回滚只释放本次真正写下的位**：`ExtendTrainReservationImpl()` 新增 `r3r_written_bits`
+     白名单，订一格记一格，失败时逆序释放记录；`UnreserveSingleTrack()` 站台段逐格跳过 air 格、
+     普通轨按 `(tile,td)` 跳过。
+- **为什么第 571 轮不够**：那一版只在回滚里"跳过 air 格"，而 1084,1459 既不是 air 也不是本次订过的格，
+  是几何路径"路过"的别人的位 ⇒ 判据必须是"本次写过"，不是"本次没跳过"。
+- **构建**：`[5/5] Linking`，exit 0；`build\openttd.exe` 2026-12-09 **18:49:18**（53 430 272 B）；
+  字面量 `R3RRESV-EXT-EXIT`/`WHOLE-CLEAR`/`FOREIGN-CLEAR`/`AIR` 各 1；`read_lints` 0。
+- **复测判据**：①普通行驶期间 `R3RRESV-AIR kind=pair-*` 为 0；②
+  `FOREIGN-CLEAR`/`WHOLE-CLEAR` 中 owner/stand 为他人的行 = 0；③挂接仍能完成。
+
+#### KI-791（取证中）：单机车解挂后，预留停在不安全位并卡住
+
+- **代码考古（回答"原生何时引入"）**：
+  - `10d8fb6456`（svn r13952，**2008-08-02**，michi_cc）PBS 预留体系，含 `TryReserveSafeTrack()`
+    与 "we are probably lost" 兜底；
+  - `e9b62103e4`（svn r13954，**2008-08-02**，同作者）"路径终点可能落在**非安全位**，于是按后续
+    订单继续延伸" —— 即今天 `while (!IsSafeWaitingPosition(...))` 循环。
+  - 上游 `upstream/master`（2026-12-05）逐字仍在：`src/train_cmd.cpp:2893` / `:2919`。
+  - R3R 未改这段：`TryReserveSafeTrack()` 本体未动、`YapfTrainFindNearestSafeTile()` 只多出参
+    `found_path`、`FindSafePositionProc()` 一字未改。
+  ⇒ **"预留可停在非安全位"是 2008-08-02 的原生行为，不是 R3R 造的。**
+- **但"卡住"有 R3R 的份**：第 539/546 轮把兜底改成 `res_dest.tile == INVALID_TILE` 且一格未订时
+  `FreeTrainTrackReservation()` +（`mark_stuck` 或 `cur_speed != 0`）`MarkTrainAsStuck()`
+  （`train_cmd.cpp:17788-17794`）。单机车无后续订单缓冲，一旦在岔道被钉住就无推力重算。
+  第 354 轮曾以 `RESV-TERM ... tail=1 safe=0 tcount>=2`（G-5）记录过，当时按"原生允许"搁置。
+- **本轮只加只读探针**：`ExtendTrainReservation()` 拆成外壳 + Impl，每个 return 打标签，
+  外壳写 `R3RRESV-EXT-EXIT veh= ord= why= origin= ret= ok= safe= free= spd= stuck= tick=`，
+  `safe=`/`free=` 是对终点**独立重算**的见证（不参与判定）。
+  出口标签：`loop-memo`/`mb-budget-ok`/`stn-bounded`/**`choice`**/`closed-loop`/`mb-couple-kept`/
+  `mb-end`/`mb-gap`/`mb-partial`/`safe`/`end-of-line`/回滚取 `r3r_backout_reason`。
+- **状态**：取证中，修法待 `safe=0` 的 `why=` 落地后再定。详见
+  `R3R_air_scope_ext_exit_round572_memo.md` §2/§4/§6。
+
+#### KI-792（第 572 轮续）：KI-790 的行为修复**已全部回退，改为探针**
+
+- **玩家裁决（原话）**：「你现象2怎么还引入回归啊，现在正常挂接的列车都挂不上了。如果你还是不能给出
+  一个确定的答案，就快把现象2的'修复'回退掉，然后改成探针」。
+- **我的错误（记下来，避免重犯）**：第 572 轮把 air 豁免的闸门收紧成"只有挂接寻路器能用"，
+  依据是"249 条 `pair-stn` 全来自 `phase=yapf-resv`"。**这条推理有两处错**：
+  ①`CYapfReserveTrack::TryReservePath()` 内部自带 `R3RResvPhaseGuard("yapf-resv")`，
+  它会**覆盖**外层的 `yapf-couple`，所以挂接寻路器打印的也是 `yapf-resv` ——
+  我把"所有订路都叫 yapf-resv"误读成"这些订路都不是挂接寻路"；
+  ②豁免在挂接流程里有多个入口（`ExtendTrainReservation` 的挂接分支、`DoTrainCouplePathfind()`、
+  `R3RReservePathSequence()` 等），我只在两个入口置位标志 ⇒ 其余入口失去豁免 ⇒ 正常挂接全挂不上。
+  ⇒ **在不知道"谁在用这条豁免"之前，不该按 phase 收紧它。**
+- **回退清单**：写入侧四处 air 豁免闸门（全部撤掉）；`ExtendTrainReservation` 的写入白名单回滚
+  （退回几何路径遍历，仅保留第 571 轮的"跳过 air 格"）。
+- **保留**：第 571 轮的整格位归属守卫（日志证明有效：`WHOLE-CLEAR` 已归零）；
+  `r3r_couple_pf_reserving` 变量**降级为只读**，只给探针写 `cpf=` 字段。
+- **探针**：`R3RRESV-AIR kind= phase= cpf= actor= tile= track= owner= ord= tick=`、
+  `R3RRESV-WHOLE-CLEAR`、`R3RRESV-FOREIGN-CLEAR`、`R3RRESV-EXT-EXIT`。
+  `cpf=1` ⇒ 挂接寻路器本身在用豁免；`cpf=0` ⇒ 前往挂接机车的普通行驶预留在用。
+  **这份分布才是"现象 2 该收紧哪一侧"的唯一确定依据**；若结论落在 `cpf=0`，
+  接线也必须**逐入口**做，不能再按 phase 猜。
+- **构建**：`[4/4] Linking`，exit 0；`build\openttd.exe` 2026-12-09 **18:58:38**（53 435 392 B）；
+  字面量 4 个探针 + `cpf=` 各 1；`read_lints` 0。行为与 v1.1.0 的差异只剩
+  第 571 轮的"回滚跳过 air 格 + 整格位归属守卫"，其余全部为只读探针。
+- **待复测**：①正常挂接恢复（首要）；②`cpf=` 分布；③`R3RRESV-EXT-EXIT` 里 `safe=0` 的 `why=`。
+
+#### KI-793（第 572 轮续二，已修并编译）：探针在 `follow_track.hpp:143` 断言崩溃
+
+- **玩家报告**：「follow_track.hpp 143行断言崩溃了，一看就是你探针搞的鬼」。
+- **确认是探针的错**。`src/pathfinder/follow_track.hpp:143` 是 `CFollowTrackT::Follow()` 开头的
+  `dbg_assert_tile`（校验 `old_td` 在 `old_tile` 上存在）。断言触发 ⇒ 有调用喂了**不配对的 (格, 轨向)**。
+- **成因**：`ExtendTrainReservation()` 有两个出口故意返回 `PBSTileInfo(ft.new_tile, ft.old_td, ...)`
+  （`train_cmd.cpp:15763` 的 `stn-bounded`、`:15884` 的 `choice`）——**新格配旧格的轨向**，
+  是给上层"从这一格重算"的约定，本来就不是合法的 (格, 轨向)。第一版 `R3RProbeExtExit()`
+  直接拿它调 `IsSafeWaitingPosition()`（内部 `ft.Follow()`）⇒ 必崩。**纯探针 bug，与游戏逻辑无关。**
+- **修法**：探针先校验 `(GetTileTrackdirBits(ret.tile,...) & TrackdirToTrackdirBits(ret.trackdir)) != NONE`，
+  不合法就只记 `pair=0` 并不调用任何走 `Follow()` 的函数；`origin=` 也加 `IsValidTile` 守卫。
+  新增字段 `pair=`：`1` = 合法、`safe/free` 有意义；`0` = 上游"新格+旧轨向"约定出口，`safe/free` 记 0
+  （**不是"不安全"，只是不可判定**）。
+- **构建**：`[3/3] Linking`，exit 0；`src/train_cmd.cpp` 19:03:39 → obj 19:04:28；
+  `build\openttd.exe` 2026-12-09 **19:05:40**（53 435 392 B）；字面量 `pair=` 命中 1。
+- **行为**：与第 572 轮续的回退版相同（KI-790 行为改动全部回退，只留第 571 轮回滚跳过 air 格 +
+  整格位归属守卫），本轮只动探针。
+- **判读**：`why=choice|stn-bounded` 且 `pair=0` 属正常；**`pair=1` 且 `safe=0` 才是现象 1 要抓的行**。
+
+#### KI-794（第 572 轮续三）：`cpf=` 否掉"按调用者收紧豁免"；现象 1 是"被占⇒停在非安全位⇒卡死"；再加两条只读判据
+
+- **第二次实测日志**（`build\R3R_debug.log` 19:08，572 行）：`AIR` 290（`cpf=1` 240 / `cpf=0` 50）、
+  `EXT-EXIT` 187（`reserve-fail` 110 / `choice` 77）、`FOREIGN-CLEAR` 95、`WHOLE-CLEAR` **0**。
+- **决定性**：`AIR` 的 `pair-stn` 共 249 条，其中 **240 条 `cpf=1`（挂接寻路器内部）**，
+  只有 9 条 `cpf=0`。⇒ 第 572 轮把这条豁免判成"普通行驶滥用"**方向完全错误**，
+  这正是收紧闸门后**正常挂接全部失败**的原因（掐掉的恰是挂接必需的部分）。
+  **结论：这条豁免不能按调用者收紧；KI-790 的行为修复永久作废。**
+- **现象 1 形态确认**（与玩家描述逐字吻合）：
+  `EXT-EXIT veh=87 ord=6 why=choice origin=1084,1443 ret=1084,1442 ok=0 pair=1 safe=0 free=0 spd=0 stuck=1 tick=58049`
+  ⇒ 预留确实停在 `1084,1443` 这个不安全位（`safe=0` 独立复核一致），且车已 `stuck=1`。
+  另一例 `veh=84 ord=1` 从 tick 58026 起 `origin=1077,1469` **一直不动**、`ret=1080,1463` `free=0`、
+  `spd` 35→0、随后每 20 tick `stuck=1` 重复 —— **被别人的预留挡住 ⇒ 停在非安全位 ⇒ 卡死**。
+  根因不是回滚清位，而是"通往下一个安全位的那一位被占"。
+- **现象 2 仍发生但成因未锁定**：日志末行
+  `FOREIGN-CLEAR phase=extend-backout actor=0 tile=1084,1459 track=1 owner=84 stand=-1 ord=16 tick=58609`；
+  `WHOLE-CLEAR=0` 说明第 571 轮的整格位守卫仍有效。剩余 95 条都是普通轨，且 `owner=` 是**推断**
+  （`stand=-1`，格上无车），**无法区分"清的是 84 的真位"与"清的是自己的位、链尽头撞上 84"**。
+- **新增两条只读判据（不改行为）**：
+  1. `R3RRESV-BACKOUT-CLEAR veh= ord= tile= track= wrote=0/1 walked= wrote_n= tick=`
+     —— `wrote=1` = 清自己刚写的位（正常回滚）；`wrote=0` = **清自己没写过的位**（现象 2 确证）。
+     这是唯一绕开归属推断的判据（不猜主人，只看"我写过没有"）。
+  2. `R3RRESV-EXT-EXIT ... blk=<车号>` —— 终点那一轨被谁占着，直接回答现象 1 的"挡住它的是谁"，
+     用于判断是否两车互等（死锁）。
+- **构建**：`[3/3] Linking`，exit 0；`src/train_cmd.cpp` 19:10:19 → obj 19:11:04；
+  `build\openttd.exe` 2026-12-09 **19:12:08**（53 435 392 B）；字面量三条各 1；`read_lints` 0。
+- **状态**：取证中；行为与 v1.1.0 的差异仍只有第 571 轮那两项（回滚跳过 air 格、整格位归属守卫）。
+
+#### KI-795（第 572 轮续四）：回滚清位**已排除**（666/666 `wrote=1`）；`owner=` 是假警报，改用 `wrote=`；YAPF 回滚补判据
+
+- **第三次实测**（`build\R3R_debug.log` 19:16，1267 行）：`BACKOUT-CLEAR` 666 / `AIR` 317 /
+  `EXT-EXIT` 187 / `FOREIGN-CLEAR` 97 / `WHOLE-CLEAR` 0。
+- **确定结论①：`ExtendTrainReservation` 的回滚没有清别人的位。**
+  666 条 `BACKOUT-CLEAR` **全部 `wrote=1`**（清的都是本次自己刚写的）。
+  3 条 `FOREIGN-CLEAR phase=extend-backout` 与 `BACKOUT-CLEAR wrote=1` 完全重合
+  （同 tick 同 tile 同 track：`1084,1459`/`1084,1458`，tick 58609/58909/58929；
+  veh0 那次 `walked=4 wrote_n=4`），⇒ 那 3 条是**假警报**：写完自己几格后，链向东走撞上 84 的车体，
+  `GetTrainForReservation()` 于是回答 `owner=84`。**`owner=` 这个字段从此不再用于定性。**
+- **确定结论②：`cpf=` 早已否掉"按调用者收紧豁免"**（见 KI-794，240/249 条是挂接寻路器自己）。
+- **确定结论③：现象 1 形态**——`veh=84 ord=1 origin=1077,1469` 自 tick 58026 起不动、
+  `ret=1080,1463 free=0`、`spd` 35→0→`stuck=1` 每 20 tick 重复；`veh=87 ord=6 origin=1084,1443
+  safe=0 stuck=1` 与玩家描述逐字一致 ⇒ **被占 ⇒ 停在非安全位 ⇒ 卡死**。
+  第一版 `blk=` 用 `ret.trackdir` 查预留（两个约定出口返回"新格+旧轨向"，该轨向在新格不存在）
+  ⇒ 全 `blk=-1`，本轮改为扫该格所有预留轨取非本链主人。
+- **剩余的未定性集合**：`FOREIGN-CLEAR` 97 条里 58 条 `phase=yapf-resv`（`UnreserveSingleTrack`）、
+  36 条 `phase=controller`（`FreeTrainTrackReservation`）——**这两条路径此前没有 `wrote=` 判据**。
+- **本轮新增（只读）**：
+  1. `R3RRESV-YAPF-CLEAR veh= ord= tile= track= wrote=0/1 owner= tick=`
+     —— `CYapfReserveTrack::UnreserveSingleTrack()` 每次真正清位前一行；
+     `wrote=1` = 清自己刚写的；**`wrote=0` = 清自己没写的**（现象 2 确证）。
+     新增 `r3r_written_path` 记录非 air 的成功预订，三个订路入口清空。
+  2. `EXT-EXIT` 的 `blk=` 改为扫全格预留轨、取非本链主人。
+- **构建**：`[3/3] Linking`，exit 0；`yapf_rail.cpp` 19:18:49→obj 19:19:30、
+  `train_cmd.cpp` 19:21:11→obj 19:21:30；`build\openttd.exe` 2026-12-09 **19:23:26**（53 445 120 B）；
+  字面量 `R3RRESV-YAPF-CLEAR` 1、`blk=` 1；`read_lints` 0。
+- **下一轮判读**：`YAPF-CLEAR` 出现 `wrote=0` ⇒ 现象 2 定位于 YAPF 回滚；
+  全 `wrote=1` ⇒ 只剩 `controller` 那条（36 条），届时给 `FreeTrainTrackReservation()` 加同判据；
+  `EXT-EXIT` 的 `safe=0` 若出现 A→B、B→A 互指 ⇒ 两车互等（死锁），
+  修法转向"预留不得停在道岔/不安全位"。
+
+#### KI-796（第 572 轮续五）：YAPF 回滚也清白（129/129）⇒ **现象 2 的"清别人预留"正式排除**；真形态是"每 20 tick 写两格又收回"
+
+- **第四次实测**（`build\R3R_debug.log` 19:26，1337 行）：`BACKOUT-CLEAR` 634（全 `wrote=1`）/
+  `YAPF-CLEAR` **129（全 `wrote=1`）** / `AIR` 290 / `EXT-EXIT` 187 / `FOREIGN-CLEAR` 97。
+- **确定结论：两条回滚路径都不清别人的位。**
+  `BACKOUT-CLEAR` 666/666（上轮）+ `YAPF-CLEAR` 129/129（本轮）全部 `wrote=1`
+  ⇒ 清掉的每一格都是本次调用自己刚写的。`FOREIGN-CLEAR` 里剩下的 `controller` 36 条
+  从 `stand=` 看也全是"自己站在格上清自己的位"（`actor=0 owner=57 stand=0` ×12、
+  `actor=0 owner=84 stand=85` ×2）。**⇒ 现象 2 的"清别人预留"假设正式排除。**
+- **现象 2 的真实形态**：`1084,1458/1459` 在整份日志里只有 veh0 的
+  `BACKOUT-CLEAR wrote=1 walked=4 wrote_n=4`（tick 58609→58889，15 轮以上，每 20 tick 一轮）
+  **和唯一 1 条 `FOREIGN-CLEAR owner=84`**；**从来没有 84 的写入/AIR 记录**。
+  ⇒ veh0 每 20 tick 真的写下这两格、失败、再收回自己这两格；`owner=84` 是沿链推断的假读数。
+  玩家看到的"清了别人的预留"＝**自己的两格写进去又收回来**，视觉上像钻进别人走廊又清空。
+  **没有任何别人的位被清掉。**
+- **真正的缺陷在"为什么每 20 tick 重试一次注定失败的延伸"**：
+  `EXT-EXIT ret=1080,1463` 的 72 条**全部 `free=0`**，而 `blk` 全 `-1`。
+  `blk=-1` 有两种含义：该格没预留（正常）／**有预留但沿链查不到主人（无主位/幽灵预留）**，
+  后者会把车永久挡住。⇒ 本轮新增 `res=`（该格预留位掩码）与 `none=1`（有预留但无主）来区分。
+  若确认存在无主位，则第 569 轮删除自动回收的代价在此显形：孤儿位永久残留、挡住咽喉区，
+  且持续产生，手动拆轨不可行。
+- **构建**：`[3/3] Linking`，exit 0；`train_cmd.cpp` 19:28:12 → obj 19:28:53；
+  `build\openttd.exe` 2026-12-09 **19:29:45**（53 445 120 B）；字面量 `res=`/`none=` 各 1；`read_lints` 0。
+- **下一轮判据（二元）**：`EXT-EXIT` 里 `free=0` 且 `none=1` ⇒ 无主位挡路（要恢复定向回收）；
+  `free=0` 且 `none=0` 且 `res=0` ⇒ 该格无预留，挡路在"下一格"或 trace-restrict（另查）。
+
+#### KI-797（第 572 轮续六）：795/795 回滚全为自清 ⇒ 现象 2 彻底排除；`free=` 短路与 `blk=` 只查终点格都是我探针的 bug
+
+- **第五次实测**（`build\R3R_debug.log` 19:33，1396 行）：`BACKOUT-CLEAR` 666（全 `wrote=1`）/
+  `YAPF-CLEAR` 129（全 `wrote=1`）/ `AIR` 317 / `EXT-EXIT` 187 / `FOREIGN-CLEAR` 97。
+- **累计 795 次回滚清位，795 次 `wrote=1`** ⇒ 回滚从不碰别人的位。
+  **现象 2 的"清掉别人的有主预留"结论：排除。** 玩家看到的"钻进别人走廊又清空"是
+  本车每 20 tick 写两格又收回自己两格（`1084,1458/1459` 全日志无 84 的写入记录，
+  只有 veh0 自己的 `BACKOUT-CLEAR wrote=1` 与 1 条假警报 `FOREIGN-CLEAR owner=84`）。
+- **本轮发现我自己的两个探针 bug**：
+  1. `const bool free = safe && IsWaitingPositionFree(...)` —— `safe=0` 时 `free` 被短路成 0，
+     187/187 全是 `free=0`，这个字段此前完全不具信息量；
+  2. `blk=` 只查**终点格**的预留。实测 `res=0`（终点格无预留）却仍失败
+     ⇒ 真正挡路在**更前方那一格**，而此前没有记录"哪一格被拒绝"。
+- **修法（只读）**：`free` 改为独立计算；新增 `fail=x,y` / `failres=` / `failown=` / `failnone=`
+  记录 `TryReserveRailTrackdir()` 失败的那一格及其预留位/主人/是否无主。
+- **已知几何**：`ret=1080,1463` 的 72 条 `safe=0`、`res=0`（该格无预留）；
+  y=1462/1463/1464 三列车（veh 0/87/84）在 x=1074 汇入同一条 y=1463（梯线合流）。
+  `veh=84 ord=1` 自 tick 58026 起 `origin=1077,1469` 不动、`spd` 35→0→`stuck=1` 每 20 tick 重复。
+- **构建**：`[3/3] Linking`，exit 0；`train_cmd.cpp` 19:36:02 → obj 19:36:20；
+  `build\openttd.exe` 2026-12-09 **19:38:31**（53 447 680 B）；字面量 `failown=` 1；`read_lints` 0。
+  构建中修掉两个自引错误（结构体定义顺序、`INVALID_TD`→`INVALID_TRACKDIR`），
+  并撤销一处误插入（曾把记录语句打进 `AdvanceLookAheadPosition` 的站台裁剪循环）。
+- **下一轮判据**：看 `fail=` 那一格的 `failown=`/`failnone=`：
+  ①`failnone=1` ⇒ 无主位挡路（第 569 轮删回收的代价，需定向回收）；
+  ②`failown=<他车>` ⇒ 真被别的车占着，查那辆车为何不动（死锁/排队）；
+  ③`failres=0` ⇒ 该格未预留，失败来自信号/90°转弯/订单等非预留原因。
+
+#### KI-798（第 572 轮续七）：`failnone=0` 全部 ⇒ 无主位假设排除；现象 2「清别人预留」不成立；现象 1 分两种（找不到安全位 / 下一格被占）
+
+- **第六次实测**（`build\R3R_debug.log` 19:41，1295 行）：`BACKOUT-CLEAR` 594（全 `wrote=1`）/
+  `YAPF-CLEAR` 129（全 `wrote=1`）/ `AIR` 290 / `EXT-EXIT` 187 / `FOREIGN-CLEAR` 95。
+- **定论一：没有任何无主位。** `fail=` 有效的 187 条里 **`failnone=1` 一次都没出现**：
+  `failres=0/failown=-1` 77 条（失败格无预留，来自信号/90°/订单）、
+  `failown=0` 75 条（被 veh 0 的预留挡）、`failown=57` 14、`failown=87` 11、`failown=3` 7、`failown=84` 3。
+  ⇒ **第 569 轮删掉"回收无主位"没有留下幽灵位**，该假设排除。
+- **定论二：现象 2「清掉别人的有主预留」不成立。** 累计 795 次回滚清位（666 `BACKOUT-CLEAR` +
+  129 `YAPF-CLEAR`）**全部 `wrote=1`**；`1084,1458/1459` 在整份日志里**无 veh 84 的任何写入记录**，
+  只有 veh0 自己的写入-回收循环（每 20 tick 一轮）与 1 条假警报 `FOREIGN-CLEAR owner=84`
+  （`owner=` 沿链推断、`stand=-1`，已被多轮证据证明不可用于定性）。
+  ⇒ 玩家看到的"清空别人预留"＝**本车把自己两格写进去又收回**，地图上别人的位一格未动。
+- **定论三：现象 1 是两种不同形态，都**不是**"被无主位挡住"**：
+  | 车 | ret | safe | free | 机制 |
+  |---|---|---|---|---|
+  | veh 87 | `1084,1442` | 0 | **1** | 前方完全空闲，**找不到安全等待位**（下一格是岔道且无信号） |
+  | veh 84 | `1080,1463` | 0 | 0（`res=0`） | 终点格空闲，但**下一格**被别人预留（`IsWaitingPositionFree()` 会检查终点之后那一格） |
+  `veh=87` 现场：`origin=1083,1447 ret=1084,1442 safe=0 free=1 spd=2` → 约 20 tick 后
+  `origin=1084,1443 spd=0 stuck=1`。**与"别人占着"无关**。
+- **时间线**：`55549-56251` 84 被 0 挡（1076/1077,1463）；`56252-56270` 0 反被 87 挡（1079,1463）；
+  `56291-56771` 84 被 0 挡；`56811-56931` 84 被 3 挡；`57103-57127` 87 被 84 挡。
+  同一格 `1079,1463` 的"主人"在 0→87→3→84 之间变化 ⇒ **归属推断在多车长预留首尾相接时不稳定**
+  （KI-210/KI-359 老问题），但每一方都能查到活车。
+- **本轮修掉的探针 bug**：`free` 原来写成 `safe && IsWaitingPositionFree(...)`，被短路；
+  现改为独立计算，并新增 `fail=/failres=/failown=/failnone=` 记录失败格。
+- **构建**：`[3/3] Linking`，exit 0；`build\openttd.exe` 2026-12-09 **19:38:31**（53 447 680 B）。
+- **下一步（最后一个探针）**：现象 1 的缺口在 `extend` 之后的链
+  ——「`ExtendTrainReservation` 报不安全 ⇒ A* ⇒ 仍订不到安全位 ⇒ `MarkTrainAsStuck`」。
+  `EXT-EXIT` 只覆盖延伸层，看不到这一段。需在 `ChooseTrainTrack()` 决策点记录
+  `res_dest`/`okay`/`result_flags`/`TryReserveSafeTrack()` 成败/是否 `MarkTrainAsStuck`。
+
+#### KI-799（第 572 轮续八）：**判读纠正** —— 两个现象的共同缺陷是"预留终止于不安全位"，不是"谁清了谁"
+
+- **玩家裁决（原话，2026-12-09）**：「我对你的判读十分不满。这两件事都是实打实的缺陷，
+  一个是预留不安全并导致列车卡住，另一个也是预留不安全并埋下隐患」。
+- **我的错误**：把"现象 2 有没有清掉别人的位"当成待答问题，并因 `wrote=1`（795/795）宣布
+  "现象 2 不成立"。**问错了问题**：`wrote=1` 只证明"没有越权清位"，
+  不证明"预留是安全的"。§15.3 的读数本来就已证明缺陷存在：
+  | 车 | ret | `safe` | 后果 |
+  |---|---|---|---|
+  | veh 87 | `1084,1442` | **0** | 停在 `1084,1443`（岔道）后**卡死** |
+  | veh 0 | 4 格全撤 | **0** | 每 20 tick 把 4 格写进 `1084,1458..1461` 再撤 ⇒ 反复侵入他车走廊，**埋隐患** |
+- **机制（代码锚点）**：
+  1. `ExtendTrainReservationImpl()` 的"安全位"检查（`IsSafeWaitingPosition`，约 `:15942`）
+     在**踏上新格之后**，而"岔道/目标"检查在**踏上去之前** ⇒ 遇岔道时直接
+     `return PBSTileInfo(ft.new_tile, ft.old_td, false)`（`why=choice`，`:15884`），
+     **最后真正订下的格就是那个没过安全检查的格** ⇒ 预留终点必然不安全。
+  2. `ChooseTrainTrack()` 见 `!res_dest.okay` 且非挂接 ⇒ `MarkTrainAsStuck()` +
+     `FreeTrainTrackReservation()`（`:17851-17856`）；速度归零后进 `j < adv_spd` 停驶分支，
+     该分支**不再订路**（KI-348）⇒ "无预留 ⇒ 无速度 ⇒ 不重算"自锁，永久卡死。
+  3. 挂接订单的 4 格是 walk 出来的，失败整段 back-out，下一扫描周期（20 tick）从同一 origin 重来
+     ⇒ 反复侵入他车走廊。
+- **修法（未实施，待拍板）**：
+  - **A（现象 1）**：停驶分支给"Stuck 且速度 0"的车加周期重试 —— 用现成
+    `R3RMarkForceReplan()`（`:5735`）+ `TryPathReserve()`（`:5990` 同款），
+    成功即 `Reset(VehicleRailFlag::Stuck)`。打破自锁，不动判定。
+  - **B（现象 2）**：把"预留终点必须是安全位"落成硬约束 —— `ExtendTrainReservationImpl()`
+    在 `why=choice`/失败出口时把预订**回退到本次 walk 经过的最后一个安全位**并以它作终点返回
+    （`okay=true`）。当前实现连这个游标都没有（一到安全位就 return）。
+  - 两条都在原生共用路径上，B 尤其有风险，故本轮只记录不实施。
+- **状态**：判读已纠正；探针版 `build\openttd.exe` 2026-12-09 19:38:31 仍在；未提交。
+
+#### KI-800（第 572 轮续九，代码考古）：2008 年"不安全位"是**正在修的 bug**，不是设计；原生对"订不到安全预留"的处置是**周期重试 + 可掉头**
+
+- **证据（三个同日提交，2008-08-02，michi_cc / YAPP 工程）**：
+  | 提交 | 时间 | 说明（逐字） |
+  |---|---|---|
+  | `10d8fb6456` | 22:53 | `-Add [YAPP]: Trains now reserve paths trough PBS signals.` |
+  | `e9b62103e4` | 22:54 | `-Codechange [YAPP]: On reserving a path that ends at the destination, **the path could end at a non-safe tile**. In this case, **extend the reservation based on the next vehicle orders**.` |
+  | `4339948b1f` | 22:55 | `-Codechange [YAPP]: Try to extend a train reservation as far as possible and only call into the pathfinder on track choices.` |
+- **订正（KI-799 §2 的措辞）**：r13954 的 diff **只新增了 87 行"延伸"逻辑**，没有任何"允许不安全位"的代码。
+  它描述的是**要修的 bug**：寻路器目的地（站台中间/路点/岔道）本身不是安全等待位，
+  于是沿**后续订单**继续算，把预留延伸到下一个真正的安全位。
+  ⇒ **设计目标是"预留永远终止于安全位"**，不是相反。
+- **兜底 `TryReserveSafeTrack()` 也不是"随便停"**：函数注释逐字为
+  `Try to reserve any path to a safe tile, ignoring the vehicle's destination.`
+  `Safe tiles are tiles in front of a signal, depots and station tiles at end of line.`
+  调用点注释 `No possible reservation target found, we are probably lost.`
+  ⇒ 订单用尽/目的地不可达时的最后手段，**目标仍是最近的安全格**。
+- **`okay=false` 的真实语义**：`ExtendTrainReservation()` 在岔道/目标处返回
+  `PBSTileInfo(ft.new_tile, ft.old_td, false)`（**新格 + 旧轨向**），是"**从这一格继续**"的口令，
+  不是"预留到此为止"。语义 = 「我确定性走到这里；后续走向是决策，交给 A* 并由它把预留在安全位收尾」。
+  ⇒ `EXT-EXIT` 里出现 `safe=0` **本身不是缺陷**，是交接点；
+  缺陷在于**交接之后 A* 没把预留铺到安全位，且车没有按原生口径"等待并重试"**。
+- **原生的自愈机制（关键发现）**：`TrainLocoHandler()` 的 `Handle stuck trains` 块
+  （上游 `:4086` 一带 / 本树 `:24324`）会在 `Stuck` 置位后每 `path_backoff_interval`（默认 8 tick）
+  重试一次 `TryPathReserve()`，累计 `wait_for_pbs_path`（天）后按 `reverse_at_signals` 掉头，
+  再一轮不行才发"列车卡住"新闻。**⇒ "订不到安全预留"的原生处置是周期重试，不是永久冻结。**
+- **由此得到的焦点（下一步）**：veh 87 在 tick 58049 之后 **740 tick 零事件**，
+  说明上述重试块**没有为它运行**。要么 `Stuck` 被别处清掉，要么 `TryPathReserve` 在建路前早退。
+  这是一个窄问题，下一步只查这一点。
+- **状态**：本轮纯考古，未改码、未编译；`build\openttd.exe` 仍是 19:38:31 探针版。
+
+### 第 573 轮 · **KI-801（清单 + 假设）：R3R 对原生寻路机制的改动全表；"前瞻陈旧 ⇒ 原生重试块被永久绕开"**
+
+- **动机（玩家原话）**：「或许我们需要了解R3R更改了哪些原生寻路机制？」
+- **基准**：JGRPP **0.73.5**（`fafab88eb1^2` = `5389ea187f`）。全文见
+  `R3R_native_pathfinding_delta_inventory_round573_memo.md`。
+- **净改动**：`yapf_costrail.hpp` **+22/-2**（3 处，全会合点门控）、
+  `follow_track.hpp` **+3/-1**（1 个开关，默认原生）、`yapf_base.hpp` +6（1 个只读 getter）、
+  `yapf_destrail.hpp` +546（新增挂接目的地类 + yard 过滤）、
+  `pbs.cpp` +1135/-44、`yapf_rail.cpp` +1960/-14（多为注释/探针）。
+- **A 类：完全未改（关键）**：`IsSafeWaitingPosition()` **零改动**；
+  `TryReserveSafeTrack()`/`YapfTrainFindNearestSafeTile()` 判据未改；
+  `DoTrainPathfind()`/`TryPathReserve()`/`ChooseTrainTrack()` 签名未改；
+  普通列车的 YAPF 成本模型、节点预算、启发式未改。
+  ⇒ **"安全位"这个核心判据本身，R3R 一个字都没动。**
+- **B 类：改了但有门控**（普通列车不受影响）：`platform_leap`（默认 true，仅挂接关闭）、
+  costrail 3 处（`R3RMeetActive()`）、`CYapfDestinationTrainRailT`、
+  `IsWaitingPositionFree()` 2 处伙伴豁免、`TryReserveRailTrack()` 4 处 air 豁免、
+  `train_cmd.cpp` 全部 R3R 插入点（`OT_GOTO_COUPLE`）。
+- **C 类：改了共用路径（重点）**：
+  1. `ExtendTrainReservation()` **被整体重写** —— 签名多 `origin`/dry_run，新增闭环检测、
+     站台边界、移动闭塞、挂接保留目的地等**十余个提前退出条件**。
+     安全位判据没变，但**"什么时候退出循环"变了**。
+  2. `FreeTrainTrackReservation()` 被重写 —— 多 `origin/orig_td`；普通轨加归属检查（KI-479）；
+     整格位的归属检查到第 571 轮才有。
+  3. `TryReserveRailTrackdir()` 语义变化：自己的位算成功（KI-361）。
+  4. `yapf_destrail.hpp` yard 过滤（普通车站寻路也受影响，按订单字段门控）。
+  5. `SetRailStationPlatformReservation()` 改逐格预订（第 432 轮）。
+- **新假设（待验证，KI-802 候选）**：`TryPathReserve()` 的早退
+  `if (!r3r_force_replan && origin.okay && (moving_front->tile != origin.tile || first_tile_okay))`
+  会**每 tick `Reset(VehicleRailFlag::Stuck)`**；而 `origin.okay` 来自
+  `IsSafeWaitingPosition(lookahead->reservation_end_tile)` —— 真实制动下那是**计划终点**
+  而非实际已订终点。R3R 大量调用带 origin 的 `FreeTrainTrackReservation()`
+  （**不 reset 前瞻**，`train_cmd.cpp:15016` 只在 `origin == INVALID_TILE` 时 reset）
+  ⇒ 陈旧前瞻存活 ⇒ 早退恒真 ⇒ `Stuck` 每 tick 被清 ⇒
+  **`TrainLocoHandler()` 的原生重试块永不运行** ⇒ 740 tick 零事件。
+  验证：在早退处加一行记录 `origin.okay/origin.tile/mf->tile/lookahead 终点/实际终点 safe`。
+- **状态**：清单完成；假设待一次只读日志确认。未改码、未编译。
+
+### 第 573 轮 · **KI-802：C 类改动加"原生优先"总阀门（默认走原生），并订正上一轮清单的三处错误**
+
+- **玩家指令（原话）**：「我要求C类全部回退原生，或至少用阀门让原生回退原生。并为你更改一份长期规则：
+  R3R的更改除非我的明确授权，不得更改原生既有行为」。
+  ⇒ 长期规则已写入项目记忆 `ide-aaff203f-ff31-4f5d-93ac-ee0f2677d014.md`。
+- **阀门**：`static constexpr bool R3R_PATHFINDING_NATIVE = true;`
+  （`train_cmd.cpp` 与 `yapf_rail.cpp` 各一份，值须一致）。
+  `true` = 普通订单逐字走 JGRPP 0.73.5 原生实现；`false` = 走 R3R 版。
+  挂接订单不受阀门约束（原生没有该功能，不算改变原生行为）。
+- **三个门控点**：
+  1. `ExtendTrainReservation()` —— 新增 `ExtendTrainReservationNative()`，
+     **从 `git show 5389ea187f:src/train_cmd.cpp` 整段复制 114 行原文**（仅加未使用的 `dry_run` 形参），
+     普通订单一律走它；R3R 版改名 `ExtendTrainReservationImpl()` 只服务挂接。
+  2. `FreeTrainTrackReservation()` 的释放归属守卫（KI-479/KI-787）—— 阀门打开时
+     `r3r_owned` 恒 `true`，即**无条件释放**，与原生 `ClearPathReservation()` 一致。
+  3. `TryReservePath()` 的答案本缓存 —— 阀门打开时**不读缓存**（`R3RAnswerReplay()` 不调用），
+     每次真算，与原生等价。（此项是上一轮清单漏列的，属于改变原生行为的性能优化。）
+- **订正上一轮清单的三处错误**（均为「原生本来就是这样，我误判为 R3R 改动」）：
+  - C-1：原生 0.73.5 的 `ExtendTrainReservation()` **本来就有** `origin` 与
+    `temporary_slot_state` 形参，不是 R3R 加的签名；真正的差异是函数体 114 行 → 716 行。
+  - C-2：原生 `FreeTrainTrackReservation()` **本来就有** `(Train*, TileIndex, Trackdir)`。
+  - C-3/C-4/C-5 经核实**不影响普通列车**：C-3 的两条豁免要求 `current_order` 是
+    `OT_GOTO_COUPLE` + 活配对锁；C-4 的 yard 过滤门控是 `GetR3RYard() != R3R_YARD_NONE`
+    （默认 NONE）；C-5 的逐格预订在普通列车上与原生等价（Station 分支语义相同）。
+- **构建**：`[3/3] Linking`，exit 0；`build\openttd.exe` 2026-12-09 **20:28:05**（53 447 680 B）；
+  `read_lints` 0。修掉一处顺序错误（阀门常量定义晚于使用点，`error C2065`）。
+- **已知副作用（须玩家裁决）**：**移动闭塞对普通列车失效** —— 移动闭塞按定义就是改变
+  普通列车预留长度，与铁律冲突。它是第 551~567 轮玩家明确要求的功能，
+  恢复需另行授权（改阀门为 `false`，或给移动闭塞单独开"仅在区间内走 R3R 延伸"的判据）。
+- **下一步**：实机确认原生模式下现象 1（预留停在非安全位 ⇒ 卡死）是否回到原生自愈
+  （`Handle stuck trains` 每 `path_backoff_interval` 重试）。若仍卡死，则为原生自身缺陷，
+  再谈是否授权偏离。
+- **详见** `R3R_native_valve_round573_memo.md`。
+
+### 第 573 轮续 · **KI-803/KI-804/KI-805：两项授权落地 + 分叉点清单**
+
+- **玩家原话（2026-12-09）**：「现象1已经被修复，此外，我为你授权：1，普通寻路可以走答案本。
+  2，移动闭塞可以影响原生寻路，因为移动闭塞本身就是相对于原生固定闭塞，即我授权移动闭塞。
+  按你推荐的2执行。此外，关于现象2，由于我们的挂接寻路已经变为原生寻路加特殊判据，
+  因此一切不必要的与原生寻路的分叉点都应该被找出来」
+- **现象 1 结案**：玩家实测确认已修复（原生自愈生效）。KI-791/KI-799 的现象 1 部分关闭。
+- **KI-803 授权 A 落地（答案本）**：`yapf_rail.cpp` 新增独立常量
+  `R3R_ANSWER_BOOK_ENABLED = true`（原先被 `R3R_PATHFINDING_NATIVE` 关闭），
+  客户端在 `R3RMeetTile() == INVALID_TILE` 时读答案本。答案本仍逐格走
+  `ReserveSingleTrack()` 真订，订不上即作废回落 A*，不会让预留越过原生判据。
+- **KI-804 授权 B 落地（移动闭塞，按"仅区间内"门控）**：`train_cmd.cpp` 新增
+  `R3RMovingBlockActive(v)` —— ①本车已在区间（`_r3r_moving_block` 有行）；
+  ②行进前端站在区间入口灯上；③行进前端**下一格**是入口灯。任一成立才走 R3R 版延伸，
+  其余普通列车继续走 0.73.5 原文实现。分发点为
+  `if (R3RMustUseNativePathfinding(v) && !R3RMovingBlockActive(v))`。
+- **KI-805 分叉点清单**（详见 `R3R_authorized_divergence_inventory_round573b_memo.md`）：
+  - **已核实等价/已授权（无需处理）**：`FollowReservation()` **与原生逐字相同**（305 行 vs 305 行 diff 为空）；
+    `GetTrainForReservation()` 行为等价；`TryReserveRailTrack()` 4 处 air 豁免、
+    `IsWaitingPositionFree()` 2 处伙伴豁免、`TryReserveRailTrackdir()`、
+    `ReserveRailStationPlatform()`、`platform_leap`、costrail 3 处、yard 过滤 —— 全部门控或等价；
+    三条等待门（`R3RIsParkedWaiting` / `R3RShouldActAsWaitingForCouple` / `R3RShouldHoldForCouple`）
+    经核实**全部按 `OT_GOTO_COUPLE` 或 R3R 独有编组门控**。
+  - **❌ 不必要的分叉（普通列车也会走到，待授权后回退/加阀）**：
+    - **B1** `R3RTryPathReserveCore()` 的 depot 分支：新增 `r3r_depot_resv && R3RDepotSelfReleased()`、
+      `R3RCouplePartialReserved()` 两条豁免，**普通列车也走这条判断**（原生是"库被占 ⇒ mark_stuck"）。
+    - **B2** 同函数的 one-shot 强制预留：`R3ROneShotReserveGuard` + `SetForceReserveOnce()` +
+      临时置 `force_proceed = TFP_SIGNAL`，对普通列车掉头后生效，改变信号语义。
+    - **B3** `R3RMarkForceReplan()`（`ReverseTrainDirection` 内）：对所有列车置一次性标记 ⇒
+      原生"掉头后脚下是安全位就算完成"的早退被跳过。
+    - **B4** `r3r_zero_reach`（KI-336/523）：对所有行驶中列车额外要求"预留不能止于车头脚下"，
+      改变"何时算已订好一条路"——**这是现象 1 那条"停住 ⇒ 早退清 Stuck ⇒ 不再重试"链条的直接参与者**。
+    - **B7** `R3RIsCarOnlyFormation()` / `R3RChainHasRealTraction()` 停驶门：R3R 独有编组所需，
+      无法回避，但它在 `TrainLocoHandler` 里对所有列车求值。
+  - 建议顺序：先 **B3/B4**（直接关系到预留何时算完成），再 **B1/B2**，**B7** 保留。
+- **本轮未改 B1~B7 任何行为** —— 按铁律「授权才可改」，需玩家逐条或整体授权。
+- **构建**：`[4/4] Linking`，exit 0；`build\openttd.exe` 2026-12-09 **20:40:28**（53 447 680 B）；
+  `read_lints` 0。
