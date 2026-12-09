@@ -100,6 +100,10 @@ void R3RProbeYapfClear(const Train *v, TileIndex tile, Trackdir td, bool wrote)
  */
 static constexpr bool R3R_ANSWER_BOOK_ENABLED = true;
 
+/* R3R (第 575 轮, KI-808): 站台整格位的"挂接空气"判据，实现与说明在 pbs.cpp。
+ * 手写前向声明，不改 .h（本树改 .h 会触发全量重编）。 */
+extern bool R3RStationPlatformReservationIsAir(TileIndex tile);
+
 /* R3R (第 572 轮, KI-790): 挂接寻路的订路开关，实现与说明在 pbs.cpp。
  * 手写前向声明，不改 .h（本树 ninja 不跟踪头文件依赖，改 .h 会触发全量重编）。 */
 extern void R3RSetCouplePfReserving(bool on);
@@ -696,43 +700,32 @@ private:
 	 * @param dir The direction to reserve further tiles in.
 	 * @return \c true iff reservation succeeded.
 	 */
-	bool ReserveRailStationPlatform(TileIndex &tile, DiagDirection dir, Trackdir td)
+	/**
+	 * Reserve a railway platform. Tile contains the failed tile on abort.
+	 * @param tile The start tile.
+	 * @param dir The direction to reserve further tiles in.
+	 * @return \c true iff reservation succeeded.
+	 *
+	 * R3R (第 575 轮, KI-808): **恢复成 0.73.5 原文**，只加一处挂接放行。
+	 *
+	 * 玩家 2026-12-09：「关于那些挂接寻路与原生寻路等价的分支，我建议还是试试接回原生
+	 * （并删除分支代码），因为等价毕竟听起来不太令人安心，可能打破了某些假设」。
+	 *
+	 * 之前的版本把整段平台改成逐格 `TryReserveRailTrack()`（为了借用它的 air 豁免），
+	 * 并为此额外加了 `plat_tracks == NONE` 的断言保护 —— 那是对共用路径的改写。
+	 * 现在回到原生的 `HasStationReservation → 失败 / 否则整格置位`，
+	 * 只在"整格位已被订着"这一支上问一句挂接专用的
+	 * `R3RStationPlatformReservationIsAir()`：是伙伴/自己的就继续往前，
+	 * 否则照原生失败。普通列车因此逐字走原生。
+	 */
+	bool ReserveRailStationPlatform(TileIndex &tile, DiagDirection dir)
 	{
 		TileIndex     start = tile;
 		TileIndexDiff diff = TileOffsByDiagDir(dir);
 
 		do {
-			/* R3R (第 402 轮, KI-571): 原来这里是硬判 `HasStationReservation(tile)`
-			 * ⇒ 只要整格位被任何人占着就整段失败。而 `TryReserveRailTrack()` 的
-			 * Station 分支早已有 RESV-PAIR-AIR / RESV-SELF-AIR 语义（第 345/368 轮）：
-			 * 归**配对伙伴**或**自己**的整格位是"空气"——不写、不失败。
-			 *
-			 * 站台段正是挂接的终点段，目标车底自己占着平台末端完全正常（物理事实）：
-			 * 现场 booked=2/3、`tile=248,133 owner=5 selfheld=0`，而 veh=5 就是配对
-			 * 目标链的一员 —— 硬判让整段平台一格都订不上，机车再也进不了站台。
-			 * 改走同一个入口后：空格照旧订上；伙伴/自己的位当空气继续推进
-			 * （于是 130/131/132 这些**没被车底压住**的格能被订到，机车才能开进去
-			 * 贴住车底）；别人的位仍然失败，不越权。
-			 * trigger_stations=false：随机化仍在末尾统一触发一次，与改动前一致。 */
-			/* R3R (第 432 轮, KI-626): 上面那笔改动把"整格位预留"换成了逐格
-			 * TryReserveRailTrack()，于是这个循环**第一次真的逐格检查"这格有没有
-			 * 这条轨"**——而 `td` 只是**进入站台那一格**的 trackdir，整段平台每格
-			 * 都在复用它。IsCompatibleTrainStationTile() 只保证同站/同轴/轨型兼容，
-			 * 并不保证每格都真有入口那条轨（站台两端接不同 track 的弯道时就会不同），
-			 * 走到那种格必然触发 pbs.cpp:545 的断言（现场 tile 107,127）。
-			 *
-			 * 关键：TryReserveRailTrack() 的 Station 分支写的是**整格位**
-			 * (SetRailStationReservation)，`track` 参数在那一支一次都没被读——
-			 * 只被 545 行的断言检查。所以这里改用**该格真实存在的轨道**喂进去，
-			 * 对预留语义零影响，只是让断言拿到一个必然成立的值。 */
-			const TrackBits plat_tracks = TrackdirBitsToTrackBits(GetTileTrackdirBits(tile, ::TransportType::Rail, 0));
-			if (plat_tracks == TRACK_BIT_NONE) return false;
-			const Track plat_track = FindFirstTrack(plat_tracks);
-			/* R3R (第 571 轮, KI-787): 订之前整格位就已订着 ⇒ 本次只 air 通过，不写地图。 */
-			const bool r3r_plat_was_booked = HasStationReservation(tile);
-			if (!TryReserveRailTrack(tile, plat_track, false)) return false;
-			if (r3r_plat_was_booked) this->r3r_air_path.emplace_back(tile, td);
-			else this->r3r_written_path.emplace_back(tile, td);
+			if (HasStationReservation(tile) && !R3RStationPlatformReservationIsAir(tile)) return false;
+			SetRailStationReservation(tile, true);
 			MarkTileDirtyByTile(tile, VMDF_NOT_MAP_MODE);
 			tile = TileAdd(tile, diff);
 		} while (IsCompatibleTrainStationTile(tile, start) && tile != this->origin_tile);
@@ -758,7 +751,7 @@ private:
 	{
 		const Train *const veh = (reserver != nullptr) ? reserver : Yapf().GetVehicle();
 		if (IsRailStationTile(tile)) {
-			if (!ReserveRailStationPlatform(tile, TrackdirToExitdir(ReverseTrackdir(td)), td)) {
+			if (!ReserveRailStationPlatform(tile, TrackdirToExitdir(ReverseTrackdir(td)))) {
 				/* Platform could not be reserved, undo. */
 				this->res_fail_tile = tile;
 				this->res_fail_td = td;

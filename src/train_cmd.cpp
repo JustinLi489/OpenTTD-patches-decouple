@@ -5728,24 +5728,10 @@ static void R3RMarkChainJustReversed(const Train *consist);
  * never leak onto another train; consumed by the very next call of that chain. */
 static btree::btree_set<VehicleID> _r3r_force_replan;
 
-/**
- * R3R (KI-351, 第 340 轮): arm the one-shot forced re-plan for this chain.
- * @param consist Front vehicle of the chain that just changed direction.
- */
-static void R3RMarkForceReplan(const Train *consist)
-{
-	_r3r_force_replan.insert(consist->index);
-}
-
-/**
- * R3R (KI-351, 第 340 轮): consume the one-shot forced re-plan flag.
- * @param consist Front vehicle about to reserve a path.
- * @return True if the next reservation attempt must bypass the early exit.
- */
-static bool R3RConsumeForceReplan(const Train *consist)
-{
-	return _r3r_force_replan.erase(consist->index) > 0;
-}
+/* R3R (第 574 轮, KI-807): `R3RMarkForceReplan()` 与 `R3RConsumeForceReplan()`
+ * 已随「掉头后强制重算」整套一并删除（玩家 2026-12-09 指示：不必要的分支直接删代码、
+ * 接回原生）。表 `_r3r_force_replan` 仍然保留，因为它的存档 kind 11 与校验和
+ * 牵动面较大；它现在恒为空（唯一的 insert 点已删），读档回填的行也不会再被消费。 */
 
 /**
  * Turn a train around.
@@ -5981,12 +5967,14 @@ static void ReverseTrainDirection(Train *consist)
 		if (moving_front_td != INVALID_TRACKDIR && IsTunnelBridgeWithSignalSimulation(moving_front->tile) && !(moving_front->track & TRACK_BIT_WORMHOLE) && TrackdirExitsTunnelBridge(moving_front->tile, moving_front_td)) first_tile_okay = false;
 
 		if (moving_front_td != INVALID_TRACKDIR && IsRailStationTile(moving_front->tile)) SetRailStationPlatformReservation(moving_front->tile, TrackdirToExitdir(moving_front_td), true);
-		/* R3R (KI-351, 第 340 轮): the reservation was just released a few lines above,
-		 * so there is no usable path ahead no matter what first_tile_okay says -- that
-		 * flag only proves the tile we stand on is a safe position. Let the core
-		 * re-plan once, otherwise a reversal at a waypoint/platform never lays a path
-		 * at all and the chain has to grow its reservation tile by tile. */
-		R3RMarkForceReplan(consist);
+		/* R3R (第 574 轮, KI-807): **这里原本还有一行 `R3RMarkForceReplan(consist);`，
+		 * 已按玩家 2026-12-09 的指示删除并接回原生**（原话：「不必要的分支是直接删除代码，
+		 * 然后这方面的动作接回原生」）。
+		 *
+		 * 那一行让"任何列车掉头后"都强制重算一次，绕开下面 TryPathReserve() 内部
+		 * "脚下已是安全位就算完成"的早退 —— 原生没有这个行为，它认为掉头后
+		 * 只要脚下是安全位就已经有可用路径。删除后 `_r3r_force_replan` 表恒为空
+		 * （表本身仍保留，因为它的存档 kind 11 与校验和牵动面较大，删表风险更高）。 */
 		if (TryPathReserve(consist, false, first_tile_okay)) {
 			/* Do a look-ahead now in case our current tile was already a safe tile. */
 			CheckNextTrainTile(moving_front);
@@ -15154,9 +15142,15 @@ void FreeTrainTrackReservation(Train *consist, TileIndex origin, Trackdir orig_t
 			 * 已把周期性孤儿审计连同它的时间戳表一起删除，引擎不再自己回收。站位
 			 * （整格位 KI-427）与隧道桥（UnreserveBridgeTunnelTile 另有信号语义）
 			 * 不介入，逐字走原路径。 */
-			/* R3R (第 573 轮, KI-801)：**总阀门 —— 普通订单一律按原生无条件释放。**
-			 * 原生 `ClearPathReservation()` 不查归属；KI-479 的归属守卫是 R3R 为修
-			 * "清掉邻车活位"而加的，按玩家铁律属于"改变原生行为"，默认关闭。 */
+			/* R3R (第 577 轮, KI-810): **第 576 轮那条「只对挂接订单加归属守卫」已回退。**
+			 * 它不但没修好现象 2，本身还是有害的：判据是
+			 * `r3r_owned = (owner == nullptr || owner == consist->First())`，
+			 * 而 `GetTrainForReservation()` 沿链走到尽头才回答 —— 本车自己的位若与别的车
+			 * 首尾相接，会被答成"别人的"，于是守卫跳过释放，**本车自己的位永久残留**
+			 * （日志里 `actor=0 owner=57 stand=0` 那一族正是这种形态）。
+			 *
+			 * 真正的病因见函数末尾回滚循环处的说明（dry_run 也在释放）。
+			 * 这里恢复成原生的无条件释放：普通订单与挂接订单都走 0.73.5 语义。 */
 			bool r3r_owned = true;
 			if (!R3R_PATHFINDING_NATIVE) {
 			/* R3R (第 571 轮, KI-787): **整格位（站台/路点/桥隧/道口）不许清别人的。**
@@ -16342,9 +16336,16 @@ static PBSTileInfo ExtendTrainReservationImpl(const Train *v, const PBSTileInfo 
 			break;
 		}
 		/* R3R (第 571 轮, KI-787): 这一格只是"air"通过，不写地图 ⇒ 回滚时不许清；
-		 * 反之它是本次真的写下的位 ⇒ 记进白名单，回滚只认它。 */
-		if (r3r_was_booked) r3r_air_bits.emplace_back(tile, cur_td);
-		else r3r_written_bits.emplace_back(tile, cur_td);
+		 * 反之它是本次真的写下的位 ⇒ 记进白名单，回滚只认它。
+		 *
+		 * R3R (第 577 轮, KI-810): **dry_run 时一格都没写**，不能记成 written。
+		 * 之前这里少了 `!dry_run`，于是挂接寻路的试算把"走过但没写"的格全标成
+		 * `wrote=1`，回滚照着一个不留 —— 这就是日志里 veh0 每 20 tick 清掉 4 格、
+		 * 其中两格属于 84/85 的来源，也是"795/795 wrote=1 所以清白"这个错判的根源。 */
+		if (!dry_run) {
+			if (r3r_was_booked) r3r_air_bits.emplace_back(tile, cur_td);
+			else r3r_written_bits.emplace_back(tile, cur_td);
+		}
 		/* R3R (第 559 轮, M5): 记录"已订下的最后一格/倒数第二格"。
 		 * 这里**不再**用 `if (r3r_mb_mode)` 守卫 —— 挂接订单的入口拦截（D10）也要用到
 		 * 这两个值来"保留已订部分、停在入口前"，而它不在移动闭塞模式里。
@@ -16404,8 +16405,23 @@ static PBSTileInfo ExtendTrainReservationImpl(const Train *v, const PBSTileInfo 
 	/* R3R (第 572 轮, KI-790 回退): 回到上游的**几何路径**回滚，只保留第 571 轮的
 	 * "跳过 air 格"。第 572 轮曾改成"只释放本次写下的位"的白名单，但那一次同时
 	 * 收紧了 air 豁免的闸门，导致正常挂接全部失败；按玩家 2026-12-09 的要求
-	 * 先把行为全部回退，只留探针取证。 */
-	while (tile != stopped || cur_td != stopped_td) {
+	 * 先把行为全部回退，只留探针取证。
+	 *
+	 * R3R (第 577 轮, KI-810): **dry_run 时一格都没订，回滚必须整段跳过。**
+	 *
+	 * 原生没有 dry_run（它总是真订），所以"沿几何路径逐格释放"在原生里永远安全：
+	 * 路上每一格都是自己刚写的。R3R 的挂接寻路（KI-711）用 `dry_run = true` 只探路、
+	 * 不写地图，**回滚却照样沿几何路径释放** —— 释放的全是别人的位。
+	 *
+	 * 现场（2026-12-09 21:43 日志）：veh0（ord=16 前往挂接）每 20 tick 一轮，
+	 * `BACKOUT-CLEAR ... wrote=0 wrote_n=0`（探针已正确报告"本次一格没写"）
+	 * 之后仍出现 `FOREIGN-CLEAR phase=extend-backout owner=84 stand=85`，
+	 * 把 84/85 的两格清掉。
+	 *
+	 * 注：第 577 轮首版把这道保护误加到了 `ExtendTrainReservationNative()` 里
+	 * （那是普通订单走的原生副本，`dry_run` 恒 false），所以对挂接毫无作用，
+	 * 玩家实测"修复没生效"即此。本处才是挂接真正执行的回滚。 */
+	if (!dry_run) while (tile != stopped || cur_td != stopped_td) {
 		if (!ft.Follow(tile, cur_td)) break;
 
 		if (ft.tiles_skipped == 0 && Rail90DegTurnDisallowedTilesFromTrackdir(ft.old_tile, ft.new_tile, ft.old_td, _settings_game.pf.forbid_90_deg)) {
@@ -18911,44 +18927,18 @@ static TryPathReserveResultFlags R3RTryPathReserveCore(Train *consist, bool mark
 
 	ClearLookAheadIfInvalid(consist);
 
-	/* R3R (KI-351, 第 340 轮): a direction change released the reservation, so the
-	 * "the tile I stand on is a safe position" early exit must not swallow this
-	 * attempt. The flag is consumed here so exactly one attempt benefits from it. */
-	const bool r3r_pending_replan = R3RConsumeForceReplan(consist);
-
-	/* R3R (KI-353, 第 341 轮): 玩家拍板——「给这种路点掉头的车一次铺预留的能力，这样就干净了」。
+	/* R3R (第 574 轮, KI-807): **KI-351/KI-353 的「掉头后强制重算」整套已删除，
+	 * 接回原生。** 玩家 2026-12-09 原话：「不必要的分支是直接删除代码，然后这方面的
+	 * 动作接回原生」。
 	 *
-	 * 掉头是本模组里唯一「前路确定被自己清空」的时刻：ReverseTrainDirection() 先释放整条
-	 * 路径预留，再带着 first_tile_okay 调 TryPathReserve()，而 first_tile_okay 只证明
-	 * 「脚下这格是安全位」。KI-351 的 _r3r_force_replan 已经把 core 的早退短路绕开了
-	 * （日志 TPR-ZERO-REACH ... turn=1、state 由 ok 变 choose），所以车现在肯规划了；
-	 * 但它仍然只是一列「手上没有任何预留、刚刚原地掉头」的车，一旦出站信号是红的，
-	 * ChooseTrainTrack() 依旧订不出第一个位，于是它继续按脚下几格逐格爬。
+	 * 删掉的是：`R3RMarkForceReplan()`（ReverseTrainDirection 里的唯一 mark 点）
+	 * 与这里的 `R3RConsumeForceReplan()` + `SetForceReserveOnce()` 触发块。
+	 * 它原本让"掉头后的第一次预留尝试"绕开早退、并把 force_proceed 临时顶成
+	 * TFP_SIGNAL 去强铺一格 —— 原生没有这套机制。
 	 *
-	 * 这里借用 KI-179 的一次性能力（VehicleRailFlag::ForceReserveOnce，由
-	 * R3ROneShotReserveGuard 在本次调用里把 force_proceed 顶到 TFP_SIGNAL）：
-	 * 只让**这一次**预留无视红灯，成功即 ClearForceReserveOnce()，失败只还原
-	 * force_proceed、flag 留到下一次重试（KI-179 的既定语义，不能改，否则拥挤线路上的
-	 * 掉头车永远出不去）。
-	 *
-	 * 七条条件（缺一不授予），每条都是「这列车根本不需要/不该拿到这个越权窗口」：
-	 *  ① r3r_pending_replan —— 只有 ReverseTrainDirection() 会置位，天然把「掉头」
-	 *     当触发源，不必给 ReverseTrainDirection 加参数区分订单/路点/手动；
-	 *  ② 未持有 —— 幂等，避免重复授予与探针刷屏；
-	 *  ③ force_proceed == TFP_NONE —— 已是 TFP_SIGNAL（别处的一次性能力还没花掉）不必叠加，
-	 *     TFP_STUCK（玩家手动强制）绝不覆盖；
-	 *  ④ 纯车底不订路（KI-208/KI-339 的「停稳等待者不许订路」门禁），给了也用不上，
-	 *     而且 flag 会跨 tick 残留到挂接之后 —— 那正是 KI-219「一次能力跑进未预留区间」；
-	 *  ⑤ OT_WAIT_COUPLE 同上：等待者不订路；
-	 *  ⑥ OT_LOADING 同上，且与 :18707 的 r3r_force_replan 口径保持一致；
-	 *  ⑦ 库内调向不做「跨信号预留」（KI-189：库内授予会在 DepotEnd 分支既不消耗也
-	 *     不免掉，能力被带出库才生效，等于给了一列普通出库车一次白送的越权窗口）。 */
-	if (r3r_pending_replan && !consist->HasForceReserveOnce() && consist->force_proceed == TFP_NONE &&
-			!R3RIsCarOnlyFormation(consist) && !consist->current_order.IsType(OT_WAIT_COUPLE) &&
-			consist->current_order.GetType() != OT_LOADING &&
-			!IsRailDepotTile(consist->tile) && !(consist->track & TRACK_BIT_DEPOT)) {
-		consist->SetForceReserveOnce();
-	}
+	 * `_r3r_force_replan` 表本身仍保留（恒为空）：它的存档 kind 11 与校验和牵动面
+	 * 较大，删表风险高于收益。挂接 commit point 的 SetForceReserveOnce() 不受影响
+	 * （那是挂接分支自己的路径）。 */
 
 	/* R3R (第 347 轮, C-8 / KI-517): 玩家 2026-10-28 拍板「选C8」——**彻底不动，直到
 	 * 路径放出来**。
@@ -19262,21 +19252,16 @@ static TryPathReserveResultFlags R3RTryPathReserveCore(Train *consist, bool mark
 		}
 	}
 	/* If we have a reserved path and the path ends at a safe tile, we are finished already. */
-	/* R3R (第 336 轮): 早退只在"手上确有可用前路"时才成立。origin 是沿预留回溯到的位置,
-	 * 若它原地未动(== 车头脚下), 则可用前路长度为 0; 此时的 origin.okay 只说明"脚下这格
-	 * 本身是安全位", 不能当作"已有路线"的证据。车还在行驶时放它早退, 就会退化成
-	 * "走一格补一格"(玩家报告的边走边铺): 行程单被清 -> 回溯从脚下开始 -> 脚下是安全位
-	 * -> 早退 -> 预留依旧只有脚下几格, 这个自锁环永远不给 ChooseTrainTrack() 一次机会。
-	 * 故这一次落到下面的规划路径。停稳(cur_speed == 0)或装卸中的车不进此分支,
-	 * 停站/等待行为逐字不变。 */
-	const bool r3r_zero_reach = (origin.tile == moving_front->tile);
-	/* R3R (KI-351, 第 340 轮): a reversal must always re-plan, even when the chain
-	 * is standing still (which it usually is: the turn is taken at zero speed) and
-	 * even while loading, because the reservation it needs was released by the turn
-	 * itself. r3r_pending_replan is the one-shot flag armed by ReverseTrainDirection. */
-	const bool r3r_force_replan = r3r_zero_reach && !consist->current_order.IsType(OT_LOADING) &&
-			(consist->cur_speed != 0 || r3r_pending_replan);
-	if (!r3r_force_replan && origin.okay && (moving_front->tile != origin.tile || first_tile_okay)) {
+	/* R3R (第 574 轮, KI-807): **KI-336 的 `r3r_zero_reach` / KI-351 的 `r3r_force_replan`
+	 * 已删除，早退条件恢复成原生的那一条。** 玩家 2026-12-09 原话：
+	 * 「不必要的分支是直接删除代码，然后这方面的动作接回原生」。
+	 *
+	 * 被删掉的是"预留不能止于车头脚下"这条额外要求。它本来是为修"边走边铺"
+	 * （行程单被清 → 回溯从脚下开始 → 脚下是安全位 → 早退 → 预留只有脚下几格）而加的，
+	 * 属于对原生行为的改变。原生在 `origin.okay && (车头已离开 origin || 脚下即安全位)`
+	 * 时就直接认定"已经有路"了。若"边走边铺"在原生形态下确实构成缺陷，需要玩家
+	 * 单独授权后再修，不能默认保留。 */
+	if (origin.okay && (moving_front->tile != origin.tile || first_tile_okay)) {
 		/* Can't be stuck then. */
 		if (consist->flags.Test(VehicleRailFlag::Stuck)) SetWindowWidgetDirty(WindowClass::VehicleView, consist->index, WID_VV_START_STOP);
 		consist->flags.Reset(VehicleRailFlag::Stuck);

@@ -253,28 +253,11 @@ bool IsRailStationPlatformFree(const Train *v, TileIndex start, DiagDirection di
  */
 bool TryReserveRailTrackdir(const Train *v, TileIndex tile, Trackdir td, bool trigger_stations)
 {
-	const Track track = TrackdirToTrack(td);
-	bool success = TryReserveRailTrack(tile, track, trigger_stations);
-
-	/* R3R (KI-361, memo round243 §26): the couple pathfinder books a few tiles
-	 * Track-level only (its rp() lambda has no signal-setting capability and the
-	 * tiles are "not part of any node segment"), so a later Trackdir-level
-	 * reservation of the very same bit returns false here even though the bit is
-	 * still *ours*. Two consequences, both observed in the 1112,129 red-signal
-	 * scene: (a) the caller drops the tile from its path (never released again ->
-	 * orphan reservation), and (b) the PBS signal is never set green, so the train
-	 * is held forever behind a tile it reserved itself. Treat "already booked by
-	 * our own chain" as a successful reservation: the bit is ours either way, and
-	 * the green is what the signal is for. Only plain rail is special-cased; every
-	 * other tile type keeps its original semantics.
-	 *
-	 * R3R (KI-370, 2026-10-16): the tile-type test MUST be IsPlainRailTile() --
-	 * IsPlainRail() has "@pre IsTileType(t, TileType::Railway)" and asserts that
-	 * very precondition inside GetRailTileType() (rail_map.h:40). Since the
-	 * trackdir-level call sites (yapf_rail.cpp rp() since 修法甲) hand us station
-	 * waypoints, level crossings, tunnel/bridge tiles and depots as well, an
-	 * unguarded IsPlainRail(tile) tripped the assert the moment such a tile was
-	 * already reserved by our own chain. */
+	/* R3R (第 575 轮, KI-808): 恢复成 0.73.5 原文。
+	 * 之前这里只是把 `TrackdirToTrack(td)` 抽成局部变量并附了一段 KI-361 的注释，
+	 * 但那段注释描述的行为（"自己的位算成功"）早已不存在于代码里，只剩误导。
+	 * 现在逐字用回原文。 */
+	bool success = TryReserveRailTrack(tile, TrackdirToTrack(td), trigger_stations);
 	if (success && HasPbsSignalOnTrackdir(tile, td)) {
 		SetSignalStateByTrackdir(tile, td, SignalState::Green);
 		MarkSingleSignalDirty(tile, td);
@@ -2048,8 +2031,21 @@ static Train *R3RFollowReservationToNearbyTrain(TileIndex tile, Trackdir trackdi
  */
 Train *GetTrainForReservation(TileIndex tile, Track track)
 {
+	/* R3R (第 575 轮, KI-808): **恢复成 JGRPP 0.73.5 的原文实现。**
+	 *
+	 * 玩家 2026-12-09 原话：「关于那些挂接寻路与原生寻路等价的分支，我建议还是试试接回原生
+	 * （并删除分支代码），因为等价毕竟听起来不太令人安心，可能打破了某些假设」。
+	 *
+	 * 这条函数是**共用路径**：`rail_cmd.cpp` / `station_cmd.cpp` / `infrastructure.cpp` /
+	 * `train_cmd.cpp` / `yapf_rail.cpp` 共 20 余处原生调用点都问它"这一位归谁"。
+	 * 之前它被改写成"循环里调 `R3RFollowReservationToOwner()`"，虽然当时判定与原文等价，
+	 * 但那只是"等价"，不是"同一份代码"—— 任何一方以后改动都会悄悄分叉。
+	 * 现在逐字用回原文，等价性不再依赖判断。
+	 *
+	 * `R3RFollowReservationToOwner()` 仍然保留：它带 `end_tile` 出参，只被挂接专用代码
+	 * （`R3RReservationHeldBySelf()` 的 KI-561 库口判据、`GetTrainForReservationArbitrated()`）使用。
+	 */
 	assert_msg_tile(HasReservedTracks(tile, TrackToTrackBits(track)), tile, "track: {:X}", track);
-
 	Trackdir  trackdir = TrackToTrackdir(track);
 
 	RailTypes rts = GetRailTypeInfo(GetTileRailTypeByTrack(tile, track))->indirect_compatible_railtypes;
@@ -2058,7 +2054,37 @@ Train *GetTrainForReservation(TileIndex tile, Track track)
 	 * have a train on it. We need FollowReservation to ignore one-way signals
 	 * here, as one of the two search directions will be the "wrong" way. */
 	for (int i = 0; i < 2; ++i, trackdir = ReverseTrackdir(trackdir)) {
-		if (Train *t = R3RFollowReservationToOwner(tile, trackdir, rts)) return t;
+		/* If the tile has a one-way block signal in the current trackdir, skip the
+		 * search in this direction as the reservation can't come from this side.*/
+		if (HasOnewaySignalBlockingTrackdir(tile, ReverseTrackdir(trackdir)) && !HasPbsSignalOnTrackdir(tile, trackdir)) continue;
+
+		FindTrainOnTrackInfo ftoti;
+		ftoti.res = FollowReservation(GetTileOwner(tile), rts, tile, trackdir, FRF_IGNORE_ONEWAY, nullptr, nullptr);
+
+		CheckTrainsOnTrack(ftoti, ftoti.res.tile);
+		if (ftoti.best != nullptr) return ftoti.best;
+
+		/* Special case for stations: check the whole platform for a vehicle. */
+		if (IsRailStationTile(ftoti.res.tile)) {
+			TileIndexDiff diff = TileOffsByDiagDir(TrackdirToExitdir(ReverseTrackdir(ftoti.res.trackdir)));
+			for (TileIndex st_tile = ftoti.res.tile + diff; IsCompatibleTrainStationTile(st_tile, ftoti.res.tile); st_tile += diff) {
+				CheckTrainsOnTrack(ftoti, st_tile);
+				if (ftoti.best != nullptr) return ftoti.best;
+			}
+		}
+
+		if (IsTileType(ftoti.res.tile, TileType::TunnelBridge) && IsTrackAcrossTunnelBridge(ftoti.res.tile, TrackdirToTrack(ftoti.res.trackdir))) {
+			if (IsTunnelBridgeWithSignalSimulation(ftoti.res.tile)) {
+				/* Special case for signalled bridges/tunnels: find best train on bridge/tunnel if exit reserved. */
+				if (IsTunnelBridgeSignalSimulationExit(ftoti.res.tile) && !(IsTunnelBridgeEffectivelyPBS(ftoti.res.tile) && GetTunnelBridgeExitSignalState(ftoti.res.tile) == SignalState::Red)) {
+					ftoti.best = GetTrainClosestToTunnelBridgeEnd(ftoti.res.tile, GetOtherTunnelBridgeEnd(ftoti.res.tile));
+				}
+			} else {
+				/* Special case for bridges/tunnels: check the other end as well. */
+				CheckTrainsOnTrack(ftoti, GetOtherTunnelBridgeEnd(ftoti.res.tile));
+			}
+			if (ftoti.best != nullptr) return ftoti.best;
+		}
 	}
 
 	return nullptr;
@@ -2363,6 +2389,26 @@ static bool R3RReservationHeldBySelf(TileIndex tile, Track track)
 		default:
 			return false;
 	}
+}
+
+/**
+ * R3R (第 575 轮, KI-808, 挂接专用): 站台整格位是不是"本链可以当空气通过"的？
+ *
+ * 存在的唯一理由：`ReserveRailStationPlatform()`（yapf_rail.cpp）要恢复成原生实现，
+ * 而原生在遇到"整格位已被预订"时无条件失败。挂接寻路的会合点按定义就贴在等待车底
+ * 压着的站台上（KI-345/503/571），所以那一段必须放行 —— 这是挂接特有的判据，
+ * 不属于原生语义。
+ *
+ * 判据复用两条既有豁免（都要求链头订单是 `OT_GOTO_COUPLE` 且有活的双向配对锁）：
+ *  - `R3RReservationHeldByCouplePartner()`：整格位归配对伙伴；
+ *  - `R3RReservationHeldBySelf()`：整格位归本链（挂着的那一节自己的行驶预留）。
+ *
+ * 非挂接订单恒为 false ⇒ 普通列车走原生分支，行为与 0.73.5 一致。
+ */
+bool R3RStationPlatformReservationIsAir(TileIndex tile)
+{
+	if (!HasStationRail(tile) || !HasStationReservation(tile)) return false;
+	return R3RReservationHeldByCouplePartner(tile) || R3RReservationHeldBySelf(tile, INVALID_TRACK);
 }
 
 /**
