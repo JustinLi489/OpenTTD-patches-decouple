@@ -31633,3 +31633,107 @@ D3/D4 不想让信号灯检测几何，倾向给车库车站打补丁；D5 仅�
   这些都是既有数据、追加不影响架构）；英简之外的语言（本树惯例）。
 - **详见** `R3R_moving_block_details_round567_memo.md`（§2 实现、§3 改 lang 的实测结论、
   §3.1 构建自证、§4 复测判据）。
+
+### 第 568 轮 · **KI-786（高，待定性）：普通寻路预留越过安全位、并把别人的活预留清掉 —— 原生无此路径，R3R 独有三处嫌疑**
+
+- **玩家报告（原文，2026-12-09）**：「openTTD R3R 补丁包有列车解挂和连挂功能。最近，我注意到列车普通寻路的
+  铺设预留竟然也偏离了'安全位'准则，冲进了别人的预留里面，把别人的预留清了。这造成了不好的后果，
+  影响了游玩体验。这是否是 R3R 引入的回归？或是原生的问题？」
+- **拆成两条**：P-1 普通列车预留终点越过 `IsSafeWaitingPosition` 的安全等待位；
+  P-2 铺路时把另一列车的活预留位清掉（对方预留消失）。
+- **已确定的对比证据**：上游 JGRPP `git grep -i orphan upstream/master -- src` 只命中
+  `ini_load.cpp` 一条注释；上游 `CYapfReserveTrack::ReserveSingleTrack()` 订不上时只记
+  `res_fail_tile` 并返回 false，不清任何已有位；上游 `TryReserveTrack()` 对已订/交叉位一律 false
+  ⇒ 原生预留**不可能铺进另一列车已占的位**。（原生释放 `FreeTrainTrackReservation` 是沿预留
+  往前走，理论上可能在本车预订断开且与邻车预订首尾相接时顺带清到邻车位，但不会出现"新预留占据
+  别人位"的结果，与本次现象不符；R3R 反而在 `train_cmd.cpp:15126-15131` 加了归属检查。）
+  ⇒ **"清掉别人预留后立刻占据"只能来自 R3R 新增代码。**
+- **嫌疑 R-1（首要）孤儿位回收**：`yapf_rail.cpp:673-681` 在 `TryReserveRailTrackdir()` 失败后调用
+  `R3RReapOrphanReservationBits(tile)`（`pbs.cpp:638-689`），若返回 >0 立刻重订同一格 ——
+  这是普通寻路与挂接寻路共用的入口，**没有订单类型闸门**。回收器四条判据（plain rail /
+  `GetTrainForReservation()==nullptr` / 所有链头 `TrainReservationPassesThroughTile()` 全 false /
+  该轨无车压着）+ KI-692 的"跨 tick 陈旧"。判据错一位就是"清别人活位 → 同 tick 订进来"，
+  与 P-1+P-2 的现场形态逐字吻合。该函数**已有误清活位实绩**（KI-692 自陈一次清掉机车刚铺的 9 格）。
+  另发现具体薄弱点：`r3r_orphan_seen` 的时间戳只在回收时 erase（`pbs.cpp:684`），位变有主时
+  **不删除**（`:661` 直接 continue）⇒ 一旦曾被观测为孤儿，以后每次判孤儿都**立即**满足 `>=2`，
+  "跨 tick 确认"对该位永久失效。
+- **嫌疑 R-2 移动闭塞**：v1.1.0 新增，按设计铺"制动距离 + 安全余量"而非安全位
+  （`train_cmd.cpp:15508-15985`，闸门 `:15530-15531` 真实制动 + 非挂接 + 前瞻存在；进入靠
+  trace-restrict `TRPRF_MOVING_BLOCK`）。它只退自己的 `r3r_mb_last_tile`，**没有清别人位的设计**，
+  故只能解释 P-1，不能解释 P-2。
+- **嫌疑 R-3 挂接豁免**：`pbs.cpp:459-474/511-535/549-565` 的"伙伴位/自己的位当空气"，
+  闸门要求链头订单是 `OT_GOTO_COUPLE` 且有活配对锁 ⇒ 纯普通订单不命中；若现场列车带挂接订单则重新纳入。
+- **排除项**：安全位循环本体（`train_cmd.cpp:17810`）与原生"try any position"兜底（`:17894`）
+  都逐字保留；原生兜底**允许**预留合法终止在岔道（KI-354 V-2 的 safe=0 形态）⇒ P-1 若没有移动闭塞，
+  可能只是原生兜底，不算回归。
+- **取证限制（重要）**：2026-11-27 release 准备提交已把 R3R 调试探针从源码全部删除
+  （`grep R3RDbgWrite/R3R_PROBES` 在 src 下 0 命中），现仅剩 `Debug(desync,2,"MB-STATE ...")`。
+  复测必须新增只读探针重编（建议 `REAP-HIT tile/track/owner/age/seen`、`REAP-SKIP why=`、
+  `MB-SET/MB-UNSET`）。
+- **玩家补充（2026-12-09，逐字要点）**：「版本号为 v1.1.0 发行版，现场不存在移动闭塞，但真实制动模型开启。
+  我观察到的'普通寻路'的列车，一例订单里存在'前往挂接'但绝对不在执行，另一例不存在'前往挂接'。
+  两个例子执行的就是普通正常的寻路。两个例子里面，其实有一例并不是预留被清除，而是一列车的预留
+  尝试铺设进入已经被预留独占的路径。但两个例子都是尝试进入别人独占的路径然后自己跟别人的预留都紊乱了。」
+- **据此排除**：①移动闭塞（现场无区间 ⇒ `train_cmd.cpp:15530` 闸门恒假）；②挂接豁免
+  （`pbs.cpp:336`/`:2193` 的闸门要求 `current_order` 是 `OT_GOTO_COUPLE`，两例都不是在执行挂接）。
+- **定性结论（第 568 轮末）：R3R 回归，非原生。** 唯一能在普通寻路里主动清别人位的入口是
+  `ReserveSingleTrack()` 的孤儿回收（`yapf_rail.cpp:673-681` → `pbs.cpp:638`），
+  与订单类型无关；清位与重订在**同一 tick 同一函数内**完成，正好对应玩家看到的两种表象
+  （"别人的预留被清" / "B 铺进 A 独占的路径"），随后是双方预留互相清→回滚→Stuck 的纠缠。
+  P-1（偏离安全位）是它的**下游症状**：别人位被清后该格对 `IsSafeWaitingPosition` /
+  `IsWaitingPositionFree` 就是空轨，本车"正常地"订了进去。原生 `TryReserveTrack()` 对已占位
+  一律 false，**不可能**出现这一形态。
+- **三条静态可证的推断漏洞**（真实制动把长预留的终点推到列车前方很远、终点无车，正好踩中）：
+  1. **链头过滤**：回收器判据 ③ 只问 `tr->First() == tr` 的链首，而预留持有者是
+     `IsFrontEngine()` 节（`FreeTrainTrackReservation` 的断言即此，未必是 `First()`）
+     ⇒ 耦合/双机头链的活预留对回收器不可见；
+  2. **判据②用单格轨型兼容表**：`R3RFollowReservationToOwner()`（`pbs.cpp:1887`）以
+     查询格的 `indirect_compatible_railtypes` 走链，跨轨型长链可能半途失败 ⇒ 答 nullptr；
+  3. **`r3r_orphan_seen` 只增不失效**（`pbs.cpp:676-684`：只有成功回收才 erase，
+     位变有主时 `:661` 直接 continue）⇒ KI-692 的"连续 2 tick 确认"对该位永久失效，
+     曾误判过一次的位以后可被瞬时清掉。
+- **修法选项（待拍板，勿先改码）**：F1 把孤儿回收**只留给挂接寻路**（普通行驶回到原生
+  "订不上就失败、绝不清位"，真孤儿仍用 `r3r_resv_purge` 手工清）；F2 保留功能但加固三条判据
+  （双向"最近车体"判据、全集轨型重算、seen 遇有主即失效）；F3 上真正的归属账本（代价最大）。
+  推荐 F1 止血。
+- **引入时间线**：2026-11-27 02:10 提交 `519dc83366`（第 523–525 轮，KI-690）新增
+  `R3RReapOrphanReservationBits()` 并接到共用订路函数 `ReserveSingleTrack()`；同日 KI-692 加
+  "跨 tick 确认"护栏（当天就误清过一次活位）。此前**第 304 轮曾把周期性孤儿审计整个删除**
+  （源码注释至今写"引擎不再自己回收"）⇒ 属"删过一次又加回共用入口"的回潮。
+  受影响版本：**v1.0.7（2026-11-27 夜间打包，已含当日提交）、v1.0.8、v1.0.9delta、v1.1.0**；
+  v1.0.6（2026-11-13）不含。第 523–525 轮同时上线真实制动保持，长预留变常态，正好放大该判据缺陷。
+- **状态**：**已修（第 569 轮）**。玩家拍板原话「我们把'回收无主位'整体删除怎么样，原生遇到无主位
+  就是靠玩家手动拆除轨道再重建来清除的」⇒ 采 F1 的彻底版（整删，不保留自动回收）。
+  详见 `R3R_normal_resv_unsafe_reap_round568_memo.md` §0/§8/§11 与
+  `R3R_orphan_reap_removal_round569_memo.md`。
+
+### 第 569 轮 · **KI-786（高，已修并编译）：整体删除"回收无主位"，普通寻路回到原生语义**
+
+- **玩家拍板**：「我们把'回收无主位'整体删除怎么样，原生遇到无主位就是靠玩家手动拆除轨道再重建来清除的。」
+- **删除清单（三个 .cpp，未碰任何 `src/*.h`）**：
+  1. `yapf_rail.cpp` `ReserveSingleTrack()`：删掉"订不上 → `R3RReapOrphanReservationBits()`
+     → 重试"那一段，恢复成 `if (!TryReserveRailTrackdir(...)) { 记 res_fail、return false; }`
+     （与上游同形）；同文件顶部的手写前向声明也删掉。
+  2. `pbs.cpp`：`r3r_orphan_seen` 观察表、`R3ROrphanSeenClear/Count/Get/Put`、
+     `R3RReapOrphanReservationBits()` 整块删除，原位留"已整体删除"的墓碑注释（含删因）。
+  3. `train_cmd.cpp`：两处 `extern` 声明、`R3RSessionStateReset()` 的 `R3ROrphanSeenClear()`、
+     `Save_R3DS()` 的 kind 15 写出块、`Load_R3DS()` 的 `case R3RDSK_ORPHAN_SEEN`、
+     `_r3r_saved_kinds` 里的 kind 15 位、`R3RUpdateStateChecksum()` 的整段、
+     desync 摘要的 `orphan_seen=` 字段与逐行 dump —— 全部移除。
+- **存档/联机兼容**：枚举值保留为 **`R3RDSK_RETIRED_ORPHAN_SEEN = 15`**（不重排编号，
+  否则 v1.0.7~v1.1.0 的存档行会被读成别的种类）；读侧走既有 `default:` 忽略，
+  写侧不再产生 ⇒ 也不进校验和/摘要。与第 304 轮保留 `R3RDSK_RETIRED_ORPHAN_STAMP = 1` 同法。
+- **有意接受的行为代价**：真无主位不会自己消失，挡路时列车像原生一样停住，直到玩家
+  拆轨重建或手动执行 `r3r_resv_purge`（第 238 轮命令仍在，exe 内字面量命中 1）。
+  KI-690 当初要解决的"无主位挡路致挂接永久失败"回到"等待 + 玩家清一次位"。
+- **构建自证**：`R3R_fullbuild.cmd inc`（未新建脚本），护栏 `incremental is safe`；
+  第一次因沙箱内 `vcvars64` 丢失 Windows SDK（`crtdbg.h` 找不到）失败，
+  改用手工补全 `INCLUDE`/`LIB` 后直接跑同一份 `ninja -C build -j 2 openttd`：
+  `[4/7] pbs.cpp` `[5/7] yapf_rail.cpp` `[6/7] train_cmd.cpp` `[7/7] Linking`，exit=0；
+  obj 08:37:16/17/35，`build\openttd.exe` **2026-12-09 08:41:18（53 411 840 B）**；
+  版本串 `R3R-v1.1.0-2-gfde1d35f6-m`；`build\R3R_incbuild.done` = `EXIT_CODE=0` + `NOTE=`
+  说明手工补环境；exe 内 `orphan_seen` 命中 0；`read_lints` 0 诊断。发布树未编。
+- **复测判据**：①两车路径中段相交时后车停在安全位/信号前，不出现"预留伸进对方独占路径"、
+  对方预留不消失；②真实制动长预留完整、无洞；③挂接仍能挂上（卡无主位时 `r3r_resv_purge`
+  后继续）；④旧档可进、kind 15 被忽略、不升 SLV、联机两端摘要逐字相同；⑤校验和无假失步。
+
