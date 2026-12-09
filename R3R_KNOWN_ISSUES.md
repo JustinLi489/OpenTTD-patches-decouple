@@ -32440,3 +32440,299 @@ D3/D4 不想让信号灯检测几何，倾向给车库车站打补丁；D5 仅�
   ② GNU tar 的 `-a` 对 `.zip` 无效，写出未压缩 tar（46.9 MB）⇒ 弃用；
   ③ 正解 `7z a -tzip -mx=9`。
 - **详见** `R3R_release_v1.1.1_memo.md`。
+
+---
+
+## 第 578 轮：v1.1.1 联机测试崩溃日志（2026-12-10）
+
+**输入**：8 份日志（Documents\OpenTTD 2 份、Downloads 1 份、Downloads\报错.rar 5 份），分三类。
+**详见** `R3R_mp_crash_round578_memo.md`。
+
+### 第 578 轮 · **KI-812：车库 ID 失效导致订单状态串空指针崩溃（C0000005，3 份）**
+
+- **现场**：`crash-20261209T164319Z / 164401Z / 164436Z.log`（v1.1.1，同一 RIP `0x7FF7945283F0`，
+  故障地址 `0x10`，`RCX=0x10`）。
+- **符号化栈**（build-release.pdb，基址 `0x7FF793FC0000`）：
+  `TinyString::empty`（`tinystring_type.hpp:105`） ← `FormatString`（`strings.cpp:2159`）
+  ← `GetStringWithArgs` ← `AppendStringWithArgsInPlace` ←
+  `VehicleViewWindow::GetVehicleStatusString`（`vehicle_gui.cpp:4825`） ← `DrawWidget` ← 窗口重绘。
+- **根因**：`strings.cpp:2158-2159`
+  `const Depot *d = Depot::Get(...); if (!d->name.empty())` 没有判空；
+  `Depot::name` 的偏移正好是 **0x10** ⇒ `d == nullptr` 时 `TinyString::empty()` 的 `this == 0x10`，读 0x10 崩溃。
+  触发条件是**车辆当前订单的 DepotID 指向已不存在的车库**；C1 尾部新闻正是
+  `列车 5 由于超速无法停在 深圳客整所`（车库订单状态串）。
+- **修法（已编）**：`strings.cpp` 的 `SCC_DEPOT_NAME` 在 `Depot::Get()` 后加 `if (d == nullptr) break;`，
+  不再解引用 `d->name`；调用方模板保留，车库名位置为空。
+- **根因（推断，未实证）**：`RemoveOrderFromAllVehicles()`（`order_cmd.cpp:4233`）只遍历
+  `Vehicle::IterateFrontOnly()` 且只处理 `v->FirstShared() == v` 的表；R3R 的停放排程
+  `orders_backup`、调度池排程、段行不在扫描范围，拆库后这些表仍留失效 DepotID。
+- **未做**：把清理扩展到停放/池排程（需按 OrderList 清理，改动面大）；先判空挡崩溃。
+- **状态**：已修 + 已编（内测树），游戏内复测待做。
+
+### 第 578 轮 · **KI-813：`OrderList::DebugCheckSanity` 的 `v->orders == this` 复发（4 份，含正常游戏内崩溃）**
+
+- **现场**：`crash-20261209T154413Z / 155227Z / 162130Z / 171221Z.log`（v1.1.1），
+  断言参数四份**全部**是 `0x0, 0x<表指针>` ⇒ 某辆车仍在共享环 `first_shared` 上，但 `orders == nullptr`。
+- **两条调用链**：
+  ① 正常游戏内（B2 155227）：`OrderList::DebugCheckSanity` ← `CheckOrders`（`order_cmd.cpp:4163`，行号 4166）
+  ← `Train::OnPeriodic`（`train_cmd.cpp:24872`）← `CallVehicleTicks`。**不是只有 desync 日志路径**，
+  `WITH_ASSERT` 构建下会直接杀掉进程。
+  ② desync 日志（B3/B4）：`CheckCaches`（`cachecheck.cpp:621`）→ 同一断言。
+- **已排查**：`train_cmd.cpp:8099` 有 `RemoveFromShared()`；`:8177`（`else if (orphan)`）
+  直接 `orders = nullptr` **未离环**；`:5138`（卖头车 `new_head->orders = first->orders`）
+  直接覆盖**未把 `new_head` 从旧环摘掉**；`:2366` 前置 `DeleteVehicleOrders(u)` 已处理。
+  `order_cmd.cpp:4676-4685` 先离环；`:4859/:4873/:4881` 分支需逐个复核。
+- **状态**：已修 + 已编（内测树），实际触发序列仍未实证，游戏内复测待做。
+
+### 第 578 轮 · **KI-816：探针剥离误删分组白名单的 `continue` —— 跨组错误挂接 + 再配对无路线（已修）**
+
+- **根因（已实证）**：`R3REnsureCouplePair()` 的候选扫描里，分组/目的地闸门
+  原本是"被 `R3RCoupleAllowedIgnoringPair()` 拒绝就无条件 `continue`"。
+  `git show 6df9322001:src/train_cmd.cpp` 该处有 `r3r_near_note(...); continue;`；
+  探针剥离提交 **`f41dd84fa2`（2026-11-27）** 删探针行时把 `continue;` 一并删掉，变成
+
+  ```cpp
+  if (!R3RCoupleAllowedIgnoringPair(coupler, t)) {
+      const bool r3r_dest_ok = R3RCoupleTargetAtOrderStation(coupler, t);
+      if (!r3r_dest_ok) continue;
+  }
+  ```
+
+  ⇒ 自 v1.0.8 前后起，**分组白名单拒绝的候选仍会被选中并被配对锁住**；v1.1.1 沿用。
+- **症状 2「不同挂接分组配对」**：锁成立后，`CheckTrainCollision` 的"贴着即挂"捷径
+  （`train_cmd.cpp:21654` 库内 / `:21739` 区间）只查 `R3RCouplePairMatches()`、不查分组，
+  一旦贴上就 `Couple()` ⇒ 两列不同分组的车被焊在一起。
+- **症状 1「再次配对成功却找不到路线」**：挂接寻路的目的地测试用 `R3RCoupleAllowed()`
+  （含分组）对被拒候选恒 `found=0`；而 steady-state 判据（`:13249`）又要求分组通过
+  ⇒ 每 tick 拆锁重扫（锁抖动），界面看着"配上了"，实际没有一条走得通的路线。
+- **修法**（`src/train_cmd.cpp`，未碰 `.h`）：
+  ① 恢复 `if (!R3RCoupleAllowedIgnoringPair(coupler, t)) continue;`（探针剥离回归）；
+  ② 两处"贴着即挂"由 `R3RCouplePairMatches()` 改为 `R3RCoupleAllowed()`
+  （与到点闸门 `R3RCanCoupleNow()` 同源：配对锁 + 分组 + 目的地）。
+- **同类回归审计**：`f41dd84fa2` / `f264b614b0` / `03fd851b04` / `c3302ec5bc` 四次剥离
+  逐个查"删除行含 `continue/break/return`"的 hunk，仅本轮这一处是真回归；
+  其余都在被整体移除的探针块内。另扫 8 个关键文件无空 `if {}` 块。
+- **构建**：`[2/3] train_cmd.cpp.obj` → `[3/3] Linking`，exit 0；
+  `build\openttd.exe` 2026-12-10 02:16（53 425 664 B）；`read_lints` 0。
+- **复测判据**：①不同分组贴合不再挂上 ②配对锁不再抖动 ③跳命令/掉头后重配对能正常订路、
+  不再报"无法找到路线" ④正常同组与开放组跨公司挂接不受影响。
+- **详见** `R3R_mp_crash_round578_memo.md` §12。
+
+### 第 578 轮 · **KI-817：挂接终点快照的生命周期 ≠ 配对锁，且其截断效应会污染全局段缓存**
+
+- **玩家提问（原话）**：「挂接寻路的目的地快照是否生命周期完全等于配对锁的生命周期，
+  即配对锁建立时存在，销毁时一同销毁」
+- **答：不相等。**
+  - 配对锁：`Train::r3r_couple_target` / `r3r_couple_requester`（链头成员，随车存档，
+    `R3RPairCoupleTargets()` 建立、`R3RUnpairCoupleTargets()`/`R3RReleaseCouplePair()` 销毁，
+    跨 tick 存活）。
+  - 快照：`CYapfDestinationTrainRailT::snap_*`，而该寻路对象是**每次调用的局部变量**
+    （`yapf_rail.cpp:2327` `Tpf pf1;`），`SetDestination()` 首行取、函数返回即随对象析构
+    （或下次 `SetDestination()` 首行重置）。**只活一次寻路调用**。
+  - 双向依赖只有一半：取快照时要求 `R3RCouplePairMatches()` 成立（快照 ⇒ 锁），
+    但锁成立**不**保证有快照。已知四种反例：车库型挂接、库内等待车底
+    （`current_order` 恒 OT_NOTHING，KI-699 已指出要用 `R3RIsWaitingForCouple`，但快照
+    `yapf_destrail.hpp:397` 仍用裸 `current_order`）、车底不在站台格、`current_order` 副本过期。
+- **副作用更长命（本次新发现，隐患）**：会合点命中会把该格钉成段末并标
+  `EndSegmentReason::Station`（`yapf_costrail.hpp:888-890`），随后**无条件写回全局段缓存**
+  （`:912-918`；`ESRF_CACHED_MASK` 含 `Station`，`yapf_type.hpp:50-62`）。该缓存是函数级
+  `static` 的跨车辆/跨 tick 全局缓存（`yapf_costcache.hpp:146-157`），只在轨道布局/信号变化时
+  flush（`yapf_cache.h:26-29`）。`R3RMeetActive()` 只关掉了**读**（`yapf_costrail.hpp:653`），
+  写回照旧 ⇒ **挂接寻路会把"截断在会合点、原因=车站"的段留给所有后续寻路**，
+  配对锁销毁后残留仍在，表现为该方向"找不到路线"或预留只铺到会合点之前。
+- **附带缺陷**：`yapf_rail.cpp:2401` 的 `Yapf().R3RMeetTile() == INVALID_TILE` 在
+  `SetDestination()`（:2409）之前读，新建对象 `snap_valid` 恒 false ⇒ 判据恒真、与注释相反；
+  目前仅靠 `R3RAnswerReplay()` 内部的 `OT_GOTO_COUPLE` 早退（:1319）与联机早退（:1310）兜住。
+- **状态**：已定位，未改码（待玩家认可修法方向）。
+  候选：U-A 快照第 4 条改用 `R3RIsWaitingForCouple`；U-B 会合点激活时连写回一起禁
+  （或从写回里剥掉 `Station`）；U-C 给 :2401 补显式订单判据。
+- **详见** `R3R_mp_crash_round578_memo.md` §13。
+
+### 第 579 轮 · **KI-818：把挂接终点快照的生命周期绑到配对锁上（按玩家口径实现）**
+
+- **玩家口径（2026-12-10 原话要点）**：快照单位是一个 tile；**配对锁创建时一同创建**，
+  值为「等挂列车所在站台到发线上任意一格」；**配对锁销毁时同步销毁**；
+  必须与普通寻路答案本、移动闭塞虚预留**完全无关**；并且要**进存档**防联机不同步。
+  另指出：若快照在"创建它的挂接寻路被撤销"后残留，会出现"配对成功后手动拆散、
+  再重新配对，挂接寻路依旧有问题"。
+- **实现**：
+  1. `Vehicle::r3r_couple_snap_tile`（`vehicle_base.h`，与配对锁字段相邻）。
+  2. `R3RPairCoupleTargets()` 建锁时两端同写锚点；`R3RCoupleSnapTileOf()` 沿车底逐节取
+     第一格站台格（无站台格则 `INVALID_TILE`）。
+  3. `R3RUnpairCoupleTargets()`（唯一清锁出口，`R3RReleaseCouplePair()` 也走它）
+     清锁时两端同清锚点 ⇒ **不可能残留**。
+  4. 寻路侧（`yapf_destrail.hpp`）改为**只读锁上的锚点**，不再现算；去掉不可靠的
+     `current_order` 判据（KI-699）；有效性改为"同一条到发线"（同车站+同轴+同排号）。
+  5. `yapf_costcache.hpp`：挂接寻路（`R3RMeetActive()`）既不读也不写**全局段缓存**，
+     修掉 §13.3 的污染 —— 这是"与答案本/虚预留无关"的补全。
+  6. 存档：`R3VP` 增 `couple_snap_tile`，`R3RHasParkState()` 纳入，
+     `Load_R3VP()` 显式归零后再读；校验和标记 `0x30`。
+- **状态**：已实现 + 已全量重编（`[698/698] Linking`，exit 0，`build\openttd.exe`
+  2026-12-10 03:31，53 428 224 B，0 错误，`read_lints` 0；exe 内 `couple_snap_tile` 命中 1 次
+  ⇒ 存档字段已编入）。加载旧存档冒烟 150 s 无崩溃。**游戏内挂接复测待做**。
+- **详见** `R3R_mp_crash_round578_memo.md` §14。
+
+---
+
+## 第 580 轮：配对成功却停在出发站、速度 0、无 Stuck（2026-12-10）
+
+**玩家报告（原话要点）**：「有列车在 A 站，前去 B 站挂接，并且成功配对，但在 A 站却被速度置为 0，
+却没有 stuck（没有显示等待空余轨道），且轨道几何完全支持挂接寻路走通。」
+**详见** `R3R_couple_paired_no_move_round580_memo.md`。
+
+### 第 580 轮 · **KI-819：配对锁进入稳态后不再重试订路 ⇒ 车永久停在出发站（疑似）**
+
+- **已排除**（读码确认，备忘 §1）：
+  ① `R3RShouldWaitForCouplePair()` 虽会清零速度且不置 Stuck，但它与**界面配对显示**用的是
+  同一个判据 `R3RGetCouplePairPartner()`（`vehicle_gui.cpp:3541`）⇒ 界面显示配对成功时它不是元凶；
+  ② `R3RStationOrderHoldsForCouple()` 首行 `cur_speed == 0 → return false`，不会永久按住；
+  ③ `R3RShouldHoldForCouple()` 要求前一条是路点且已改成原生制动；
+  ④ `parked-no-pair` 门要求 `partner == nullptr`，已配对不进入；
+  ⑤ 库内已配对不许订路只管库格，现场是站台。
+- **最强候选（未验证）**：`R3REnsureCouplePair()` 的**稳态分支直接 return**（`train_cmd.cpp:13243-13256`），
+  而"踢一脚订路"只在**新建锁**那一支（`:13366`）。于是：锁建立 → 踢一次 → 那次订路失败
+  （被挡/信号/只铺半截）→ 车停住 → `j < adv_spd` 永不进移动分支 ⇒ `TrainController` 不再跑
+  → 稳态也不再踢 ⇒ **永久停在 A 站、速度 0、且从未走到 `MarkTrainAsStuck()` 所以无 Stuck**。
+  与玩家四条现象逐条吻合，也解释"几何能走通"（几何没问题，只是再没人订路）。
+- **待验证**：需要玩家提供**停在 A 站那一刻的存档**。判据四条同时成立即证实：
+  ①`cur_speed == 0`、`current_order` = `OT_GOTO_COUPLE`、目的地 = B 站；
+  ②双向配对锁成立；③车头格上**没有**自己的预留；④无 `Stuck`、`force_proceed == TFP_NONE`。
+  若③相反（有预留），则转查"订了路为什么不走"（`lookahead` 为空 + `TrainCheckIfLineEnds` 判段尽头 = 正常刹车）。
+- **候选修法（待认可，未改码）**：
+  S-1 稳态分支补"停车重试订路"（节流 8 tick，与新建锁那一脚同源）；
+  S-2 保守版：给 `_r3r_pair_verdict` 加"已配对但订路失败"状态，超时后 `MarkTrainAsStuck()`，
+  让界面至少能说"它卡住了"而不是静默停住。
+- **第二候选（同属"速度 0 + 无 Stuck"形态）**：`train_cmd.cpp:24276`
+  `if (R3RIsCarOnlyFormation(consist) && !R3RChainHasRealTraction(consist)) { cur_speed = 0; return true; }`
+  —— 若这列车被 R3R 判成"纯车底编组"，会被永久按住且永不置 Stuck。
+- **清零点全景**（备忘 §6 表）：`23973/23983`（库内已到达目标车库）、`24185`（掉头）、
+  `24238`（解挂互锁）、`24281`（纯车底编组）、`24419`（装货结束刹停，不会永久）、
+  `24446`（无锁按住，已配对不命中）、`24523/24531`（realistic braking）、`24686`（挂接成功瞬间）。
+- **状态**：已定位形态与两个候选根因，**未改码**，等玩家存档确认。
+
+### 第 580 轮 · **KI-820：`CheckNumberOfWagons()` 读到解挂残留位 ⇒ 目的地被永久拒绝（已修）**
+
+- **现场**（`Tredean Transport, 1953-02-26.sav`，veh 218/164）：配对锁成立、几何畅通，
+  A\* 已走到 `best=4367,6647`（同一条到发线上）仍 `found=0`；`snap_rej=3`，
+  读数 **`want=68 / have=4`**。
+- **根因**：`Order::GetNumCouple()` = `GB(flags, 1, 7)`，而 **`SetNumCouple()` 全代码库零调用点**，
+  订单窗口也无"挂接节数"控件；同一段位被 `SetNumDecouple()`（第 1..6 位）与
+  `SetDecoupleFromHeadBoundary()`（第 7 位）写入 ⇒ 曾为「解挂 N 节」的订单槽改成
+  「前往挂接」（不经过 `MakeGoToCouple()` 的 `flags = 0`）后残留解挂数据。
+  `68` 对应 `flags = 0x88`，其第 0..2 位为 0，与观测 `load=1 / depot=0` 吻合。
+- **修法**：`yapf_destrail.hpp` 的 `CheckNumberOfWagons()` 恒真（合法值只可能是 0）。
+- **实测**：`found=0 → found=1`（136/136），玩家确认"列车不再迷路"。
+
+### 第 580 轮 · **KI-819：会合点快照为空 ⇒ 目的地永远不可达（已修）**
+
+- **现场**：存档里 `snap=-1`，双向锁却成立。
+- **根因**：第 528 轮把 `PfDetectDestination()` 的动态回退链整块删除，语义变成
+  "快照不成立 ⇒ 任何目的地都不接受"；而快照只在 `R3RPairCoupleTargets()` 建锁时写一次。
+  两条路径留下"有锁、无快照"死态：①旧存档无 `couple_snap_tile` 键（锁却从存档恢复）；
+  ②建锁时车底还没进站台格。
+- **修法**：新增 `R3RRefreshCoupleSnapTile()`（`couple_group.cpp`），由
+  `R3REnsureCouplePair()` 稳态分支每轮调用——仅在快照为空时重算，取到站台格即写回两端，
+  之后零开销。
+
+### 第 580 轮 · **KI-821：碰撞耦合路径误用完整业务闸门 ⇒ 贴合不合并（已回退，回归）**
+
+- **玩家实测**：「两车已经物理贴合（像素级贴上），但没有合并成一列车」，就是 218/164。
+- **根因**：第 578 轮 KI-816 把 `CheckTrainCollision()` 两处判定从 `R3RCouplePairMatches()`
+  换成 `R3RCoupleAllowed()`（含分组 + 目的地 + 公司边界）。该闸门的正确位置是**建锁扫描**
+  （KI-816 已恢复"被拒候选一律 continue"），能建立的锁已是全闸门通过的凭证；
+  在物理贴合那一刻再判一次，任何瞬态差异（订单副本、临时分组位、段分组归属）都会判否。
+- **修法**：两处恢复 `R3RCouplePairMatches()`（只认锁）。锁的失效由
+  `R3RValidateCouplePairOrderState()` / `R3RReleaseCouplePair()` 负责。
+- **未确证**：本轮没取 218/164 的 `couple_groups`，故"闸门在分组还是目的地分支拒绝"
+  无直接证据；回退依据是设计正确性。若仍不耦合，需取这两个值。
+- **构建**：`[3/3] Linking`，exit 0，`build\openttd.exe` 2026-12-10 06:13（53 448 704 B）。
+
+### 第 580 轮 · 诊断基建（默认关闭，保留）
+
+> **第 580 轮末已全部移除**：`R3R_PAIRDBG` / `R3R_UNPAUSE` 及四个 dump 日志的代码
+> 已从 `train_cmd.cpp` / `yapf_rail.cpp` / `yapf_destrail.hpp` / `sl/afterload.cpp` 全部删除，
+> `git diff` 中 `sl/afterload.cpp` 已恢复为空（无改动）。原因：玩家明确表示探针难以使用，
+> 且当前已不需要靠探针继续推进。
+
+- ~~`R3R_PAIRDBG=1`：`R3R_pairdbg.log` / `R3R_steady_dbg.log` / `R3R_cpl_dbg.log` / `R3R_snap_dbg.log`。~~
+- ~~`R3R_UNPAUSE=1`：读档后清暂停位 + `min_active_clients = 0`。~~
+
+**经验（留档）**：专用服务器（`-D`）读档后因 `min_active_clients` 永久暂停，
+tick 探针不会触发；要么用 `R3R_UNPAUSE` 这类开关，要么让玩家用窗口版正常游玩
+（工作目录是 `build\`，日志写在 exe 旁边）。
+
+### 第 580 轮 · **KI-822：过期 lookahead 把 Clear 格喂给 `IsSafeWaitingPosition` ⇒ 崩溃（已修）**
+
+- **现场**：`crash-20261209T231104Z.log`（`R3R-v1.1.1-1-ged9a89df2-m`）：
+  `Assertion failed at line 143 of follow_track.hpp`，栈
+  `CFollowTrackT::Follow` ← `IsSafeWaitingPosition`（`pbs.cpp:2625`）←
+  `FollowTrainReservation`（`pbs.cpp:1362`）← `GetCouplePosition`（`train_cmd.cpp:13852`）；
+  断言格 = `4391,6645`，**`type: 04 (Clear)`**（格内无轨道）。
+- **根因**：`FollowTrainReservation()` 优先用 `lookahead->reservation_end_tile` 当跟随起点，
+  而 lookahead 可能已过期。全文件只有 `ClearLookAheadIfInvalid()`（`train_cmd.cpp:190`）
+  会清它，且只在 `ChooseTrainTrack` / `TryPathReserve` 调用 ——
+  **`GetCouplePosition()` 这条挂接几何命中路径不经过它们**。
+- **修法**：用 lookahead 前先 `ValidateLookAhead(v)`（`pbs.cpp:1308`，判据即
+  "这一格还有没有这个 trackdir"），不过就回落到车头实际所在格（等价于"没有 lookahead"）。
+- **推翻 KI-814**：该断言不是"只存在于旧测试版探针"。KI-814 判定错误，已在原条目加注更正。
+
+### 第 580 轮 · **KI-823：合链失败后清错对象 ⇒ 两车穿模（已修）**
+
+- **玩家实测**：「两车已经物理贴合（像素级贴上），但没有合并成一列车」，且**直接穿模**。
+- **取证**：`build\R3R_coll_dbg.log` 显示闸门全过
+  （`isGoto=1 isWait=1 pairMatch=1 dist=0 min=49`）；
+  `build\R3R_couple_dbg.log` 显示 `Couple()` 调了 2 次、**`sameFirst=0`**（没合并）。
+- **根因**：`Couple()` 内部 `TryTrainCouple()` 返回 false（`:12298`）后直接 return；
+  随后的 `moving_front->cur_speed = 0` 清的是**运动前端**（现场 219，链中第二节），
+  而速度存在**链头** 218 上 ⇒ 等于没清 ⇒ 每 tick 顶进 1px，7→…→0 穿模，无限重试。
+- **修法**：`Couple()` 后用 `loco->First() == v->First()->First()` 判断合链是否发生；
+  未发生则刹**链头**（`cur_speed/subspeed/progress = 0`）并 `MarkTrainAsStuck()`。
+- **重要前提**：`git diff -U0 R3R-v1.0.9 HEAD -- src/train_cmd.cpp` 的 hunk **无一落在
+  11300~12500**（`TryTrainCouple` 11363 + `Couple` 12254）⇒ **合链逻辑从 v1.0.9 起零改动**。
+  该缺陷一直存在，只是 KI-820 修好之前车根本开不过来，所以从未暴露。
+- **未确证**：`TryTrainCouple` 具体被哪一条拒绝（真 artic 硬否决 `:11393` / 折叠三候选全败
+  `:11771`、`:11791` / `SpliceFolded` / `WrongSpliceEnd`）。本轮未取 `vDir/uDir/vLen/uLen/vArtic`。
+  止血后即使仍拒绝，车也只是停在贴合位并显示"等待空余轨道"。
+- **修法（已编，`src/train_cmd.cpp`）**：
+  ① `R3RReturnBorrowedOrders()` 的 `else if (orphan)` 支在 `orders = nullptr` 之前补
+  `PreviousShared()/NextShared()/FirstShared()==chain` 守卫并 `RemoveFromShared()`（与 `:2404`/`:8099` 同口径）；
+  ② `R3ROrderListOwnedInChain()` 旧机制分支去掉 `shared &&` 前置，只要车在环上
+  （`PreviousShared() != nullptr || FirstShared() == s`）就算"表归本链"，不再把单成员表误判成无主。
+- **复现尝试**：B2/B4 紧急存档用临时扫描加载，环全部干净（仅 2 条 `UNREG`）⇒
+  坏环是联机过程中现场产生，不是存档带出；临时扫描已撤销。
+- **注**：与 KI-734（`crash-20261203T172153Z.log`，同一断言、同为 `0x0, <表>`）同族，说明当时的修法未覆盖全部赋值点。
+
+### 第 578 轮 · **KI-814：`follow_track.hpp:143` 断言只存在于旧测试版探针（已消失）**
+
+> **第 580 轮更正：本条结论错误。** 该断言在当前树（v1.1.1）上经由
+> `GetCouplePosition` → `FollowTrainReservation` 也能触发，是真实缺陷，
+> 见第 580 轮 **KI-822**。以下原文保留供追溯。
+
+- **现场**：`crash-20261209T110232Z.log`，版本 **R3R-v1.1.0-4-g8c9985d45-m**。
+- **栈**：`CFollowTrackT::Follow`（`follow_track.hpp:138`） ← `IsSafeWaitingPosition`（`pbs.cpp:2735`）
+  ← `R3RProbeExtExit`（`train_cmd.cpp:15457`） ← `ExtendTrainReservation` ← `ChooseTrainTrack`。
+- **判定**：探针给 `IsSafeWaitingPosition()` 传了与该格不匹配的 trackdir，触发 `assert_tile`。
+  `grep R3RProbeExtExit src/` = **0 命中**（`c3302ec5bc` 已删），v1.1.1 不含此路径 ⇒ 关闭，无需改码。
+
+### 第 578 轮 · **KI-815：联机挂接 bug —— 手动操作后再配对「找不到路线」+ 跨组错误配对**
+
+- **玩家报告（2026-12-10 原话要点）**：
+  ①「本来列车都完成挂接配对了，但是在玩家的一系列手动行为（如手动跳过命令，手动掉头）之后，
+  就算列车再次重新配对成功，也可能找不到路线」；
+  ②「我观察到了游戏中的一次错误配对的现象。不同挂接分组的列车配对了」。
+- **症状 1 对应标志**：`STR_NEWS_VEHICLE_IS_LOST`（`{VEHICLE} 无法找到路线.`）←
+  `Vehicle::SetPathfindingLost()`（`src/vehicle.cpp:1140` / `:1149`）← `VehicleFlag::PathfinderLost`。
+  **配对成功之后**的下一段寻路才失败，不是配对本身失败。
+- **线索**：`crash-20261209T154413Z.log` 尾部新闻有 `列车 2 无法找到路线.`（Type 11, Ref1 2, Ref2 321）。
+- **猜测根因（待验证）**：
+  G-1 手动「跳过命令」把活索引推进到配对订单之后，R3R 侧（`r3r_follow_orders` /
+  `orders_backup_*` / 段行 `real_index`）仍停在旧表旧位置 ⇒ 目的地与实际线路对不上 ⇒ 寻路无解。
+  G-2 手动掉头换链头/翻链序后，`r3r_priority` 与段归属未重算，`R3RGetPriorityHead()` 仍指向旧头
+  ⇒ 配对对象与真实分组不一致 ⇒ 跨组错误配对。
+- **状态**：已登记，未取证、未改码。需要玩家提供两条症状各自的存档（配对成功后 / 手动操作前一刻最佳）。
+- **详见** `R3R_mp_crash_round578_memo.md` §10~§11。
+
+### 第 578 轮 · 版本口径更正
+
+玩家原话「我口误了，把 1.1.1 说成了 1.0.1」⇒ 本次联机测试用的是 **R3R-v1.1.1**。
+日志里 5 份 `R3R-v1.1.1 (0)`；另 3 份为 `R3R-v1.1.0-4-g8c9985d45-m`（旧测试版，含已删探针）。
