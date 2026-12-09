@@ -354,3 +354,110 @@ Clear 格交给 `IsSafeWaitingPosition()`，断言当场炸。
 构建：`[3/3] Linking`，exit 0，`build\openttd.exe` 2026-12-10 07:2x（约 53.4 MB）；
 `src/sl/afterload.cpp` 已完全还原（探针全部移除）。
 
+
+---
+
+## 12. 双头链合链失败（玩家对照试验定位，2026-12-10）
+
+### 12.1 玩家对照试验（决定性）
+
+> 「耦合的两条链都是双头列车！而我之前测试说"没问题""撞上必然挂上"的列车都是单头和铰接式！
+> 我做了一次对照试验，用铰接式，两条铰接式的链成功合链了」
+
+⇒ 合链失败只出现在**双头（multiheaded）**链上。单头、铰接式均正常。
+
+### 12.2 三条追查结论
+
+#### ① `IsEngine()` 与 `IsDualHeadRear()` 的关系（`train.h:191-205`）
+
+```cpp
+inline bool IsDualHeadRear() const
+{
+    return this->IsMultiheaded() && (!this->IsEngine() ||
+            this->flags.Test(VehicleRailFlag::FakeDualHead));
+}
+```
+
+| 形态 | `IsEngine()` | `IsDualHeadRear()` | 说明 |
+|------|-------------|-------------------|------|
+| 双头前半台 | true | false | 正常链头 |
+| 双头后半台（原生） | **false** | true | 链尾，**不能当链头** |
+| 双头后半台（KI-343 假双头） | true | true | 被刻意授予 engine 位 |
+
+#### ② 翻转后链头身份落在哪一半
+
+- `CmdReverseTrainDirection()` 的 C-2 库内反序路径，在调用
+  `R3RRelocateFrontIdentity()` **之前**先补引擎位（`train_cmd.cpp:6179-6184`）：
+
+  ```cpp
+  if (!new_head->IsEngine()) {
+      new_head->SetEngine();
+      new_head->ClearWagon();
+      new_head->ClearFreeWagon();
+      new_head->SetFrontEngine();
+  }
+  ```
+
+  注释写明原因：`R3RRelocateFrontIdentity()` 内部的 `NormaliseSubtypes()` 有
+  `assert(chain->IsEngine())`（`:3856`），所以**调用方必须先补**。
+
+- **`R3RFlipChainBySegments()`（`TryTrainCouple` 用的那个，`:10972`）没有这一步。**
+  它只搬段头身份（`R3RMoveSegmentOwner`）、段边界标记、artic 角色位。
+
+#### ③ 候选 1 失败后，候选 2/3 必然全灭
+
+- **候选 1（只翻 u=164）**：链头仍是 `v`(218) ⇒ 不触发 `v_flip_head != v` 守卫。
+  它的失败只可能来自 `ChainFolded` 或 `SpliceFolded`。
+- **候选 2（只翻 v=218）**：翻后新链头 = 218 链尾 **219**。219 是双头后半台，
+  `IsEngine() == false` ⇒ `:11714` 守卫 `if (v_flip_head != v && !v_flip_head->IsEngine())`
+  判"结构不可行"，回滚后转候选 3。
+- **候选 3（双翻）**：同样让新链头落到非引擎的 219 ⇒ `:11757` 同一守卫
+  ⇒ **`return false`**。
+- ⇒ **候选 1 一旦失败，2/3 从结构上就不可能成功，每 tick 全灭。**
+
+### 12.3 为什么"设为段"能解决（玩家记忆正确）
+
+`CmdMakeSegment()`（`vehicle_cmd.cpp:663`）在设 ★ 之后调用
+`SetSegmentTailFakeEngine(t)`（`:706`）：
+
+```cpp
+if (last->IsMultiheaded()) last->SetFakeDualHead();
+last->SetEngine();
+last->ClearWagon();
+last->ClearFreeWagon();
+```
+
+（`vehicle_cmd.cpp:615-618`）
+
+注释（KI-343）写的现场正是本次现象：
+
+> 「A later logical flip (R3RFlipChainBySegments) then promoted exactly this rear
+> half to the chain head, where NormaliseSubtypes() asserts IsEngine() and every
+> flip guard rejects it (**KI-342: v_head_not_engine, retried each tick**).」
+
+**必须同时设 `FakeDualHead`**：只 `SetEngine()` 而不设它，`IsDualHeadRear()` 会变成
+`IsMultiheaded() && (false || false) == false`，双头后半台的识别就丢了（卖车、配对、
+engine 计数等都会错）。
+
+### 12.4 为什么 218/164 没有假双头
+
+存档实测 `segid=0`（`R3R_SEGMENT_NONE`，`couple_group_type.h:78`）：
+**这两条链从未被手动"设为段"**，所以尾巴上没有 `FakeDualHead`。
+
+`SetSegmentTailFakeEngine()` 的**唯一**调用点就是 `CmdMakeSegment()` —— 普通购买、
+克隆、铰接生成的链都拿不到。
+
+⇒ 这是"修复依赖玩家手动操作"的结构性缺口：同一种双头链，设过段就能合链，
+没设段就永远合不上，而界面上没有任何提示说"你得先设为段"。
+
+### 12.5 候选修法（**尚未改码，等玩家拍板**）
+
+- **方案 A（推荐）**：在 `TryTrainCouple()` 的翻转候选里，翻 v/u **之前**对链尾做与
+  `SetSegmentTailFakeEngine()` 等效的授予，但**不设 `SegmentBack`**（那是段右边界，
+  会改变段语义）；回滚路径（`R3RUndoLogicalFlip`）必须一并撤销。
+- **方案 B**：把 `:11714` / `:11757` 两个守卫放宽成 `IsEngine() || IsDualHeadRear()`，
+  并在翻转成功后立即给新链头补 engine 位 + `FakeDualHead`（仿 `:6179`）。
+  **注意**：只补 `SetEngine()` 不补 `FakeDualHead` 会让 `IsDualHeadRear()` 失效，
+  所以 B 实质上退化成 A 的时机差异。
+- 两者都改动 `TryTrainCouple`，而该函数自 v1.0.9 起未变，改动需要单独验证
+  单头/铰接式不受影响。
