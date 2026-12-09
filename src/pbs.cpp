@@ -1337,7 +1337,29 @@ PBSTileInfo FollowTrainReservation(const Train *v, Vehicle **train_on_res, Follo
 	TileIndex tile;
 	Trackdir  trackdir;
 
-	if (!flags.Test(FollowTrainReservationFlag::IgnoreLookahead) && _settings_game.vehicle.train_braking_model == TBM_REALISTIC && v->lookahead != nullptr) {
+	/* R3R (第 580 轮, KI-822): lookahead 必须先校验，否则会把一个**没有轨道**的格
+	 * 传进 IsSafeWaitingPosition()。
+	 *
+	 * 崩溃现场（`crash-20261209T231104Z.log`，本文件第 1362 行）：
+	 *   CFollowTrackT::Follow（follow_track.hpp:138 的 assert_tile）
+	 *   ← IsSafeWaitingPosition（pbs.cpp:2625）
+	 *   ← FollowTrainReservation（pbs.cpp:1362）
+	 *   ← GetCouplePosition（train_cmd.cpp:13852）
+	 *   断言里那一格是 4391,6645，`type: 04 (Clear)` —— 连轨道都没有。
+	 *
+	 * 成因：这里优先用 `lookahead->reservation_end_tile` 当跟随起点。lookahead 可能
+	 * 已经**过期**（它描述的预留被释放/改铺，或车已被挪动），而全文件只有
+	 * `ClearLookAheadIfInvalid()`（train_cmd.cpp:190）会清它，且只在
+	 * `ChooseTrainTrack` / `TryPathReserve` 里调用 —— `GetCouplePosition()` 这条
+	 * 挂接几何命中路径**不经过**它们，于是拿着过期 lookahead 直接跟随。
+	 *
+	 * `ValidateLookAhead()`（本文件 :1308）做的正是"这一格还有没有这个 trackdir"，
+	 * 与本处需要的前提完全一致，直接复用；校验不过就回落到车头实际所在格，
+	 * 与"没有 lookahead"的原生口径逐字相同。 */
+	const bool r3r_use_lookahead = !flags.Test(FollowTrainReservationFlag::IgnoreLookahead) &&
+			_settings_game.vehicle.train_braking_model == TBM_REALISTIC &&
+			v->lookahead != nullptr && ValidateLookAhead(v);
+	if (r3r_use_lookahead) {
 		tile = v->lookahead->reservation_end_tile;
 		trackdir = v->lookahead->reservation_end_trackdir;
 		if (v->lookahead->flags.Test(TrainReservationLookAheadFlag::DepotEnd)) return PBSTileInfo(tile, trackdir, false);

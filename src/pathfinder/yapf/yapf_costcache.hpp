@@ -164,6 +164,23 @@ public:
 	 */
 	inline bool PfNodeCacheFetch(Node &n)
 	{
+		/* R3R（第 579 轮, KI-818）：挂接寻路**完全不碰**全局段成本缓存。
+		 *
+		 * 玩家口径（2026-12-10）：快照必须与"普通寻路答案本""移动闭塞虚预留"完全
+		 * 无关。全局段缓存是同一条：它是**所有车辆、所有 tick 共享**的
+		 * `stGetGlobalCache()`，只在轨道布局/信号变化时整体 flush。
+		 *
+		 * 旧写法只在读侧关掉它（`yapf_costrail.hpp` 的 `is_cached_segment`），写侧照旧
+		 * 落进全局缓存：挂接寻路把会合点（站台外的接近轨）钉成段末并标
+		 * `EndSegmentReason::Station`，而该原因在 `ESRF_CACHED_MASK` 里 ⇒ 之后**任何**
+		 * 车辆的寻路经过同一段轨道都会读到"在会合点就结束"的假段，
+		 * 配对锁早已销毁、残留却还在，表现为该方向"找不到路线"或预留只铺到会合点前。
+		 *
+		 * 这里在**取缓存**这一步就回落到局部缓存，于是挂接寻路的段既不读也不写全局
+		 * 缓存，截断效应随寻路对象一起消失 —— 生命周期重新等于配对锁。
+		 * 代价仅为挂接寻路失去段复用，普通寻路逐字不变。 */
+		if (Yapf().R3RMeetActive()) return Tlocal::PfNodeCacheFetch(n);
+
 		if (!Yapf().CanUseGlobalCache(n)) {
 			return Tlocal::PfNodeCacheFetch(n);
 		}

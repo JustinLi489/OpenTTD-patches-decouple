@@ -394,17 +394,44 @@ public:
 		if (!Train::IsValidID(ch->r3r_couple_target)) return;
 		Train *t = Train::Get(ch->r3r_couple_target);
 		if (t == nullptr || !t->IsPrimaryVehicle()) return;
-		if (!t->current_order.IsType(OT_WAIT_COUPLE)) return;
-		/* 车底不在站台格（库内/连接轨上）：快照没有"排"可锚，交回动态扫描。 */
-		if (!IsRailStationTile(t->tile)) return;
 		/* 配对锁必须双向成立 —— 与扫描层、回溯安全位、到点闸门同一条判据。 */
 		if (!R3RCouplePairMatches(act, t)) return;
+		/* R3R（第 579 轮, KI-818）：**不再要求 `t->current_order` 是 WAIT_COUPLE**。
+		 *
+		 * 那条判据有两个已知毛病（玩家 2026-12-10 现场正是"配对了却没有锚点"）：
+		 *  ① KI-699 已确认库内停放态下 `current_order` 恒为 `OT_NOTHING`，等待命令在有效表里；
+		 *  ② 停驶列车不跑 ProcessOrders，这份副本可能长期过期。
+		 * 而"车底还在等"的权威判据本来就是配对锁本身：`R3RValidateCouplePairOrderState()`
+		 * 每 tick 按**订单表**（不是副本）校验，车底一旦离开 WAIT_COUPLE 就调
+		 * `R3RReleaseCouplePair()`，那会把两端的锚点格一起清零。
+		 * ⇒ 只要锁还在、且车底仍停在锚点那条到发线上，锚点就成立。 */
+
+		/* R3R（第 579 轮, KI-818）：锚点格不再在这里现算，而是**读配对锁的字段**。
+		 *
+		 * 玩家口径（2026-12-10）：快照在配对锁建立时一同创建、锁销毁时同步销毁，
+		 * 值 = 等挂列车所在站台到发线上任意一格；与答案本、移动闭塞虚预留无关。
+		 *
+		 * 旧写法在这里拿 `t->tile` 现算，于是快照只活这一次寻路调用：
+		 *  - 库内等待车底 / 车库型挂接 / 车底不在站台格时永远没有锚点；
+		 *  - 更糟的是"锁还在，但这一 tick 的寻路被撤销"，下一 tick 又得从头猜，
+		 *    现场表现就是"配对成功却找不到路线"。
+		 * 现在锚点由锁持有，寻路只读，残留不可能出现（能读到快照就说明锁还在）。 */
+		const TileIndex snap = ch->r3r_couple_snap_tile;
+		if (snap == INVALID_TILE) return;
+		/* 站台被拆掉时同一格会变成别的类型；此时锚点失效，交回动态扫描。 */
+		if (!IsRailStationTile(snap)) return;
+		/* 车底必须仍停在这条到发线上（同一车站 + 同一轴 + 同一排号）。 */
+		if (!IsRailStationTile(t->tile)) return;
+		if (GetStationIndex(t->tile) != GetStationIndex(snap)) return;
+		if (GetRailStationAxis(t->tile) != GetRailStationAxis(snap)) return;
+		if (((GetRailStationAxis(snap) == Axis::X) ? TileY(t->tile) : TileX(t->tile)) !=
+				((GetRailStationAxis(snap) == Axis::X) ? TileY(snap) : TileX(snap))) return;
 
 		snap_veh = t->index;
-		snap_tile = t->tile;
-		snap_stn = GetStationIndex(t->tile);
-		snap_axis = GetRailStationAxis(t->tile);
-		snap_row = (snap_axis == Axis::X) ? TileY(t->tile) : TileX(t->tile);
+		snap_tile = snap;
+		snap_stn = GetStationIndex(snap);
+		snap_axis = GetRailStationAxis(snap);
+		snap_row = (snap_axis == Axis::X) ? TileY(snap) : TileX(snap);
 		snap_car_only = R3RIsCarOnlyFormation(t);
 		/* R3R（第 503 轮, S5, KI-676）：会合点 = 近端（离机车那一端）预留边界格再往外一格。
 		 * 近端由曼哈顿距离判定，与回溯阶段的口径一致；两端同格或近端不在站台时
@@ -467,10 +494,16 @@ public:
 		if (!Train::IsValidID(snap_veh)) return false;
 		const Train *t = Train::Get(snap_veh);
 		if (t == nullptr || !t->IsPrimaryVehicle()) return false;
-		if (!t->current_order.IsType(OT_WAIT_COUPLE)) return false;
-		/* 车底被移走（另一个 tick/另一条命令）⇒ 快照的"排"不再可信。 */
-		if (t->tile != snap_tile) return false;
-		return true;
+		/* R3R（第 579 轮, KI-818）：不再看 `current_order`（理由见
+		 * R3RTakeStaticTargetSnapshot 里那段）。锚点的权威是配对锁：锁一销毁，
+		 * R3RUnpairCoupleTargets() 就把两端的 `r3r_couple_snap_tile` 清零，
+		 * 本函数读到的快照副本也随之失效。锚点是到发线上的**任意一格**，
+		 * 车底在同一条线内被轻微推动（站台内挪车）不算失效。 */
+		if (!IsRailStationTile(snap_tile)) return false;
+		if (!IsRailStationTile(t->tile)) return false;
+		if (GetStationIndex(t->tile) != snap_stn) return false;
+		if (GetRailStationAxis(t->tile) != snap_axis) return false;
+		return ((snap_axis == Axis::X) ? TileY(t->tile) : TileX(t->tile)) == snap_row;
 	}
 
 	/** R3R（第 502 轮, S2b）：tile 是否落在快照锚定的那一排上（同站 + 同轴 + 同排号）。 */
@@ -558,11 +591,33 @@ public:
 		return false;
 	}
 
-	/** Check the wagon-count requirement from the GOTO_COUPLE order. */
-	bool CheckNumberOfWagons(const Train *t) const
+	/** Check the wagon-count requirement from the GOTO_COUPLE order.
+	 *
+	 * R3R (第 580 轮, KI-820): **这道判据已停用，恒为真。**
+	 *
+	 * 现场（玩家存档 `Tredean Transport, 1953-02-26.sav`，veh 218 主动方 / 164 被动方）：
+	 * 双向配对锁成立、几何完全畅通，A\* 甚至已经走到 `best=4367,6647`（就在同一条
+	 * 到发线上），却仍然 `found=0`；`snap_rej=3` 只可能来自本函数。实测它的读数是
+	 * `want=68 / have=4` —— 订单要求车底恰好 68 节，而车底只有 4 节，于是目的地被
+	 * 永久拒绝，机车原地不动、且**没有任何提示**。
+	 *
+	 * 68 是垃圾值，来自位域重叠：
+	 *   - `Order::GetNumCouple()` = `GB(flags, 1, 7)`（`order_base.h:843`，第 1..7 位）；
+	 *   - **`Order::SetNumCouple()` 在整个代码库里没有任何调用点**（`grep` 只有定义本身），
+	 *     订单窗口也没有"挂接节数"控件（`lang/english.txt` 无对应串）；
+	 *   - 同一段位被**解挂**的 setter 写入：`SetNumDecouple()` 占第 1..6 位、
+	 *     `SetDecoupleFromHeadBoundary()` 占第 7 位。
+	 * ⇒ 一个曾经是「解挂 N 节」的订单槽被改成「前往挂接」（不经过 `MakeGoToCouple()`
+	 * 的 `flags = 0`）之后，`GetNumCouple()` 读到的是残留的解挂数据。
+	 * 本例读成 68 对应 `flags = 0x88`，其第 0..2 位为 0（装货=任意、非车库），
+	 * 与观测到的 `load=1 / depot=0` 完全吻合。
+	 *
+	 * 也就是说：**本判据永远只可能读到垃圾，合法值只可能是 0（=无约束）**。
+	 * 保留它只会把"过期位"变成"永久死锁"。真要支持"挂接指定节数"，必须先给
+	 * GOTO_COUPLE 自己的位（现有一位域都被占用）并接上 UI，那是独立的功能改动。 */
+	bool CheckNumberOfWagons(const Train *) const
 	{
-		if (dest_order.GetNumCouple() == 0) return true;
-		return dest_order.GetNumCouple() == CountVehiclesInChain(t);
+		return true;
 	}
 
 	/** R3R（第 501 轮, S2, KI-676）：接受格与车底实际停靠格是否在同一条到发线上。

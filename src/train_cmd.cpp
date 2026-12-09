@@ -13157,6 +13157,12 @@ static const uint R3R_PLAN_DUMP_MAX = 40;
  *
  * @param v Any vehicle of the chain which runs the order.
  */
+/**
+ * R3R (第 580 轮, KI-819): 配对锁有效但会合点快照为空时就地补齐。
+ * 定义在 src\couple_group.cpp；这里只做前置声明，避免改 `src\*.h` 触发全量重编。
+ */
+extern void R3RRefreshCoupleSnapTile(Train *coupler, Train *target);
+
 static void R3REnsureCouplePair(Train *v)
 {
 	if (v == nullptr) return;
@@ -13196,6 +13202,8 @@ static void R3REnsureCouplePair(Train *v)
 			 * as taken for ever. */
 			
 			coupler->r3r_couple_requester = VehicleID::Invalid();
+			/* R3R (第 579 轮, KI-818)：半锁作废时快照同步作废，见 vehicle_base.h 字段说明。 */
+			coupler->r3r_couple_snap_tile = INVALID_TILE;
 		}
 		_r3r_pair_scan_tick.erase(coupler->index.base());
 		_r3r_couple_enter_tick.erase(coupler->index.base());
@@ -13235,6 +13243,16 @@ static void R3REnsureCouplePair(Train *v)
 	if (partner != nullptr && partner->First() != coupler->First() && R3RIsCoupleTarget(partner) &&
 			!partner->vehstatus.Test(VehState::Stopped) &&
 			R3RCoupleAllowedIgnoringPair(coupler, partner)) {
+		/* R3R (第 580 轮, KI-819): 稳态里只做一件额外的事 —— 补齐缺失的会合点快照。
+		 *
+		 * 现场（`Tredean Transport, 1953-02-26.sav`，veh=218/164）：双向锁成立、几何
+		 * 畅通，机车却每 tick `found=0` 原地不动，`snap=-1`。因为第 528 轮删掉了
+		 * `PfDetectDestination()` 的动态回退链 —— **快照不成立即任何目的地都不接受**。
+		 * 而快照只在建锁那一刻写一次：旧存档没有该字段、或建锁时车底还没进站台格，
+		 * 就再也补不回来，形成"有锁、无快照"的永久死态。
+		 *
+		 * 本调用只在快照为空时才算（O(链长)），取到站台格即写回两端，之后零开销。 */
+		R3RRefreshCoupleSnapTile(coupler, partner);
 		_r3r_pair_scan_tick.erase(coupler->index.base());
 		/* 第 318 轮: 结论缓存与扫描状态同步——持有效锁 ⇒ "有候选"。 */
 		_r3r_pair_verdict[coupler->index.base()] = R3RPairVerdict{ true, 1, (uint64_t)_tick_counter };
@@ -13304,8 +13322,26 @@ R3RUnpairCoupleTargets(coupler);
 			if (!R3RCouplePairOutranks(coupler, locker)) { continue; }
 		}
 		if (!R3RCoupleAllowedIgnoringPair(coupler, t)) {
-			const bool r3r_dest_ok = R3RCoupleTargetAtOrderStation(coupler, t);
-			if (!r3r_dest_ok) continue;
+			/* R3R (第 578 轮, KI-816): 这里必须**无条件**排除，不能只在"目的地也不对"
+			 * 时才排除。
+			 *
+			 * 现状来自 2026-11-27 的探针剥离提交 f41dd84fa2：原来是
+			 *   if (!R3RCoupleAllowedIgnoringPair(coupler, t)) {
+			 *       ++r3r_s_ign; ... 探针三行 ...
+			 *       continue;
+			 *   }
+			 * 剥离时把探针行连同那句 `continue;` 一起删了，只剩下面这个"只在目的地不匹配时
+			 * 才排除"的半截判据。于是**分组白名单被拒的候选仍能被选成 best 并被配对锁住**。
+			 *
+			 * 后果与现场完全一致（玩家 2026-12-09 联机）：
+			 *  - 锁建立后 steady-state 判据（:13249 的 R3RCoupleAllowedIgnoringPair）
+			 *    立刻为假 ⇒ 每 tick 拆锁+重扫 ⇒ 锁抖动；
+			 *  - 而 CheckTrainCollision 的"贴着即挂"捷径只看配对锁、不看分组
+			 *    （见 :21654 / :21739）⇒ 两列**不同挂接分组**的车真的被挂在一起；
+			 *  - 挂接寻路自己的目的地测试用 R3RCoupleAllowed（含分组），对被拒候选
+			 *    恒 found=0 ⇒ 已经"配对成功"的机车找不到去会合点的路线。
+			 */
+			continue;
 		}
 
 		const uint dist = DistanceManhattan(coupler->tile, t->tile);
@@ -14243,6 +14279,7 @@ static bool TrainCoupleHandler(Train *v)
 	 * (1 km/h zero-power locomotive) a score of -20, which is always below the
 	 * minimum of 0, so coupling was always rejected. Re-enable once the scoring
 	 * rules are reworked (e.g. exempt consists from speed matching). */
+
 	Couple(v, u);
 	/* R3R (KI-193 fallback, round 114): a rendezvous which cannot be committed.
 	 * Reaching this point means a qualifying waiting consist was found right here
@@ -20569,6 +20606,12 @@ void R3RUpdateStateChecksum()
 		 * 标记 0x2F 与已用的 0x11..0x2E 不冲突。 */
 		UpdateStateChecksum((idx << 40) ^ ((uint64_t)v->r3r_couple_target.base()) ^
 				((uint64_t)v->r3r_couple_requester.base() << 20) ^ 0x2F);
+		/* R3R (第 579 轮, KI-818): 挂接锚点格与配对锁是同一组数据，一起进校验和。
+		 *
+		 * 它由锁 + 车底所在站台格唯一确定，两端在同一个 tick 建立锁时必然相同，
+		 * 所以**只可能抓到真问题**（锁被重建而锚点残留、读档后锚点丢失），
+		 * 不会像"每端自算的缓存"那样产生假失步。标记 0x30 与已用的 0x11..0x2F 不冲突。 */
+		UpdateStateChecksum((idx << 40) ^ ((uint64_t)v->r3r_couple_snap_tile.base()) ^ 0x30);
 		/* R3R (第 538 轮, KI-738): R3R 的结构位必须进校验和。
 		 *
 		 * 这些位存在 `Train::flags`（`VehicleRailFlags`，`src\train.h:27-58`）里，
@@ -21636,7 +21679,24 @@ static uint CheckTrainCollision(Train *v, Train *moving_front)
 				loco != v->First() &&
 				/* R3R (KI-182): the touch-as-couple shortcut obeys the same pair
 				 * flag as every other path -- without a matching lock the
-				 * travelling locomotive is simply not headed for this consist. */
+				 * travelling locomotive is simply not headed for this consist.
+				 *
+				 * R3R (第 580 轮, KI-821 回退): 这里**只认配对锁**，不再追加
+				 * `R3RCoupleAllowed()`（第 578 轮 KI-816 曾这么改）。
+				 *
+				 * 回退依据：分组/目的地闸门的正确位置是**建锁扫描**
+				 * （`R3REnsureCouplePair()`，KI-816 已恢复"被拒候选一律 continue"）。
+				 * 能建立的锁因此本身就已经是一次"分组 + 目的地 + 公司边界"全通过的
+				 * 凭证，四份联机日志里的跨组错配正是"扫描层把非法候选锁进来"造成的，
+				 * 已在上游根治。
+				 *
+				 * 在物理贴合这一刻**重新**跑一遍完整闸门是有害的：它把已经尘埃落定的
+				 * 业务规则放到一个瞬态时刻再判一次（订单副本、临时分组位、段分组归属
+				 * 都可能与建锁那一 tick 不同），一旦判否就出现玩家实测到的回归 ——
+				 * 「两车已经像素级贴合，却没有合并成一列车」（veh 218/164）。
+				 * 配对锁的失效由 `R3RValidateCouplePairOrderState()` /
+				 * `R3RReleaseCouplePair()` 在订单变化、玩家停止、车辆销毁时负责清理，
+				 * 不需要在碰撞路径上重复校验。 */
 				R3RCouplePairMatches(loco, v->First())) {
 			/* R3R (KI-341, 第 233 轮): the "touch while touching the depot" shortcut
 			 * used to fire as soon as the loco's *nose* reached a wagon standing
@@ -21721,11 +21781,35 @@ static uint CheckTrainCollision(Train *v, Train *moving_front)
 			v->First()->current_order.IsType(OT_WAIT_COUPLE) &&
 			loco != v->First() &&
 			/* R3R (KI-182): same pair flag as the depot branch and as the whole
-			 * pathfinder: touching "the wrong" waiting consist must not couple. */
+			 * pathfinder: touching "the wrong" waiting consist must not couple.
+			 * R3R (第 580 轮, KI-821 回退): 与库内分支同口径，只认配对锁 ——
+			 * 理由见上面对 `R3RCoupleAllowed()` 那段回退说明。 */
 			R3RCouplePairMatches(loco, v->First())) {
+		/* R3R (第 580 轮, KI-823): 合链失败时必须真的把机车刹住。
+		 *
+		 * 现场（`Tredean Transport, 1953-02-26.sav`，veh 218 主动 / 164 被动）：
+		 * 闸门全过（isGoto=1 isWait=1 pairMatch=1），`Couple()` 也调了，但内部
+		 * `TryTrainCouple()` 返回 false（折叠修正三候选全败 / 真 artic 硬否决），
+		 * 于是两条链根本没合并。紧跟着的 `moving_front->cur_speed = 0` 清的是
+		 * **运动前端**（现场是 219，链中第二节），而速度存在链头 218 上 ⇒ 等于没清。
+		 * 结果机车每 tick 继续顶进 1 像素：距离 7→6→…→0，**两车互相穿模**，
+		 * 而且永远重试、永远失败。
+		 *
+		 * 修法：先按原样清运动前端（保留既有语义），再看合链是否真的发生；
+		 * 没发生就把**链头**刹死并标 Stuck —— 刹在贴合位而不是穿进对方身体里，
+		 * 界面上也能看到"等待空余轨道"，而不是静默挤压。
+		 * 判据用 `First()` 相等：合并成功后两条链是同一个链头。 */
 		Couple(loco, v->First());
-		moving_front->cur_speed = 0;
-		moving_front->progress = 0;
+		if (loco->First() == v->First()->First()) {
+			moving_front->cur_speed = 0;
+			moving_front->progress = 0;
+		} else {
+			Train *const r3r_stalled = loco->First();
+			r3r_stalled->cur_speed = 0;
+			r3r_stalled->subspeed = 0;
+			r3r_stalled->progress = 0;
+			MarkTrainAsStuck(r3r_stalled);
+		}
 		return 0;
 	}
 

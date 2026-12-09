@@ -498,6 +498,26 @@ bool R3RCouplePairMatches(const Train *coupler, const Train *target)
 	return c->r3r_couple_target == t->index && t->r3r_couple_requester == c->index;
 }
 
+/**
+ * R3R (第 579 轮, KI-818): the rendezvous snapshot value -- one tile of the
+ * platform line ("到发线") the waiting consist stands on.
+ *
+ * 玩家口径：快照就是「等挂列车所在站台到发线上任意一格」。链头最常用，但车底
+ * 可能整条停在站台上而链头恰好在连接轨上，所以逐节找第一格站台格。
+ * 车底不在任何站台格上（库内停放 / 连接轨 / 普通区间）时返回 INVALID_TILE，
+ * 表示本次挂接没有"排"可锚，终点判定回落动态扫描。
+ *
+ * 只读地图；不查预留、不看订单目的地 —— 与"谁占着这一格"无关。
+ */
+static TileIndex R3RCoupleSnapTileOf(const Train *t)
+{
+	if (t == nullptr) return INVALID_TILE;
+	for (const Train *w = t; w != nullptr; w = w->Next()) {
+		if (IsRailStationTile(w->tile)) return w->tile;
+	}
+	return INVALID_TILE;
+}
+
 Train *R3RGetCouplePairPartner(const Train *v)
 {
 	if (v == nullptr) return nullptr;
@@ -538,6 +558,16 @@ bool R3RPairCoupleTargets(Train *coupler, Train *target)
 
 	c->r3r_couple_target = t->index;
 	t->r3r_couple_requester = c->index;
+	/* R3R (第 579 轮, KI-818)：终点快照与配对锁**同生**。
+	 *
+	 * 玩家口径：锁一建立快照就该存在，值 = 等挂列车所在站台到发线上任意一格。
+	 * 此前快照是寻路对象里的局部成员（每次寻路现算、返回即销毁），于是
+	 * "锁在、快照不在"是常态：库内等待车底、车库型挂接、以及任何一次寻路被撤销
+	 * 的场合都取不到锚点，挂接寻路只能退回逐格动态扫描 —— 现场表现就是
+	 * "配对成功却找不到路线"。现在锚点由锁本身持有，寻路只读。 */
+	const TileIndex snap = R3RCoupleSnapTileOf(t);
+	c->r3r_couple_snap_tile = snap;
+	t->r3r_couple_snap_tile = snap;
 	return true;
 }
 
@@ -553,9 +583,49 @@ void R3RUnpairCoupleTargets(Train *v)
 	if (partner != nullptr) {
 		if (partner->r3r_couple_target == head->index) partner->r3r_couple_target = VehicleID::Invalid();
 		if (partner->r3r_couple_requester == head->index) partner->r3r_couple_requester = VehicleID::Invalid();
+		/* R3R (第 579 轮, KI-818)：快照与锁**同灭**。这是"快照残留"的唯一防线：
+		 * 锁一销毁，两端（主动方与被动方）的锚点格都必须立刻归零，否则
+		 * "拆掉配对锁再重新配对"时，新的寻路会读到上一轮留下的旧到发线。 */
+		partner->r3r_couple_snap_tile = INVALID_TILE;
 	}
 	head->r3r_couple_target = VehicleID::Invalid();
 	head->r3r_couple_requester = VehicleID::Invalid();
+	head->r3r_couple_snap_tile = INVALID_TILE;
+}
+
+/**
+ * R3R (第 580 轮, KI-819): 配对锁有效、但会合点快照为空时，就地补齐它。
+ *
+ * 玩家现场（`Tredean Transport, 1953-02-26.sav`，veh 218 主动方 / veh 164 被动方）：
+ * 双向配对锁成立、几何完全畅通，机车却每 tick `found=0` 原地不动，`CPLDBG` 显示
+ * `snap=-1`。原因是第 528 轮把 `PfDetectDestination()` 的动态回退链整块删掉了：
+ * **快照不成立 ⇒ 任何目的地都不接受 ⇒ found=0**。而快照只在
+ * `R3RPairCoupleTargets()` 里写一次，下面两条路径都会留下"有锁、无快照"的死态：
+ *   ① 旧存档（没有 `couple_snap_tile` 键）读回来是 INVALID_TILE，而锁是从存档
+ *      恢复的 ⇒ `R3REnsureCouplePair()` 走稳态分支直接 return，永不重建；
+ *   ② 配对当时车底还没停进站台格（`R3RCoupleSnapTileOf()` 返回 INVALID_TILE），
+ *      之后车底才进站台 —— 同样没有第二次机会。
+ *
+ * 所以每轮配对扫描在稳态里调用本函数：只在快照为空时重算（O(链长)），一旦取到
+ * 站台格就写回**两端**，之后不再有任何开销。车底还没进站台就什么都不做，下一轮再试。
+ *
+ * 只写这两个字段，不碰锁本身：锁的生命周期仍是唯一权威。
+ *
+ * @param coupler 主动方（任一节）。
+ * @param target  被动方（任一节）。
+ */
+void R3RRefreshCoupleSnapTile(Train *coupler, Train *target)
+{
+	if (coupler == nullptr || target == nullptr) return;
+	Train *const c = Train::From(coupler->First());
+	Train *const t = Train::From(target->First());
+	if (c == nullptr || t == nullptr || c == t) return;
+	if (c->r3r_couple_snap_tile != INVALID_TILE && t->r3r_couple_snap_tile != INVALID_TILE) return;
+
+	const TileIndex snap = R3RCoupleSnapTileOf(t);
+	if (snap == INVALID_TILE) return;   /* 车底还没进站台：下一轮再试 */
+	c->r3r_couple_snap_tile = snap;
+	t->r3r_couple_snap_tile = snap;
 }
 
 bool R3RCoupleAllowed(const Train *coupler, const Train *target)

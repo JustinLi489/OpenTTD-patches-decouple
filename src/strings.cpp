@@ -2156,6 +2156,13 @@ static void FormatString(StringBuilder builder, std::string_view str_arg, String
 					}
 
 					const Depot *d = Depot::Get(args.GetNextParameter<DepotID>());
+					/* R3R (第 578 轮, KI-812): 订单里的车库可能已经被拆掉。R3R 的停放排程
+					 * （orders_backup）、调度池排程和段行都不在 RemoveOrderFromAllVehicles()
+					 * 的扫描范围内，拆库后仍会留下指向失效 DepotID 的 OT_GOTO_DEPOT。
+					 * 车辆状态串格式化 {DEPOT} 时，原生直接解引用 d->name，而 Depot::name
+					 * 的偏移正好是 0x10 ⇒ 对 nullptr 取成员变成读地址 0x10 的 C0000005
+					 * （2026-12-09 三份联机日志）。没有车库就没有名字可显示。 */
+					if (d == nullptr) break;
 					if (!d->name.empty()) {
 						FormatRawString(builder, d->name);
 					} else {

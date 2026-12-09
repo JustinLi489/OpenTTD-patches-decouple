@@ -170,6 +170,17 @@ static const NamedSaveLoad _r3r_park_desc[] = {
 	 * 与修复前的行为逐字相同，不需要版本号。 */
 	NSL("couple_target",        SLE_VAR(Vehicle, r3r_couple_target, SLE_UINT32)),
 	NSL("couple_requester",     SLE_VAR(Vehicle, r3r_couple_requester, SLE_UINT32)),
+	/* R3R (第 579 轮, KI-818): 挂接会合点的到发线锚点。
+	 *
+	 * 玩家口径（2026-12-10）：「快照（单位是一个 tile）在配对锁创建时就一同被创建，
+	 * 保证快照的值为在等挂列车所在站台到发线上任意一格；配对锁被销毁时快照同步销毁。
+	 * 此外，快照可能需要进入存档以防止联机不同步问题。」
+	 *
+	 * 它与 `couple_target` / `couple_requester` 是同一个生命周期的一组数据：锁在
+	 * 存档里，锚点就必须一起在存档里，否则客户端读档后"锁在、锚点丢"，挂接寻路
+	 * 只能退回逐格动态扫描 ⇒ 两端从载入那一刻起就走不同的路径。
+	 * 旧存档没有这个键，读回构造默认的 INVALID_TILE，与修复前逐字等价。 */
+	NSL("couple_snap_tile",     SLE_VAR(Vehicle, r3r_couple_snap_tile, SLE_UINT32)),
 	/* R3R (第 152 轮): which segment this car belongs to. The identity data lives
 	 * in the R3SG chunk below, so this is only the address; a car whose chain
 	 * holds a single segment keeps R3R_SEGMENT_NONE and writes nothing. */
@@ -194,6 +205,9 @@ static bool R3RHasParkState(const Vehicle *v)
 			/* R3R (KI-752): 挂接配对必须跟着一起写入，否则"谁在等谁"过不了存档往返。 */
 			v->r3r_couple_target != VehicleID::Invalid() ||
 			v->r3r_couple_requester != VehicleID::Invalid() ||
+			/* R3R (第 579 轮, KI-818): 锚点格同理 —— 锁在就必须写，锁不在就必然已是
+			 * INVALID_TILE（两者同一出口清零），所以这一条不会让空闲车多写一节。 */
+			v->r3r_couple_snap_tile != INVALID_TILE ||
 			v->r3r_priority != 1 ||
 			v->r3r_segment_id != R3R_SEGMENT_NONE;
 }
@@ -216,6 +230,9 @@ static void Load_R3VP()
 		if (v->type != VehicleType::Train) continue;
 		v->r3r_couple_target = VehicleID::Invalid();
 		v->r3r_couple_requester = VehicleID::Invalid();
+		/* R3R (第 579 轮, KI-818): 锚点与锁同源，旧档没有这个键 ⇒ 显式归零，
+		 * 绝不沿用对象里可能残留的上一次值。 */
+		v->r3r_couple_snap_tile = INVALID_TILE;
 	}
 
 	int index;

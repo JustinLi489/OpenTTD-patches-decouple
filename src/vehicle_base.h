@@ -467,6 +467,27 @@ public:
 	VehicleID r3r_couple_target = VehicleID::Invalid();    ///< R3R (KI-182): chain head this chain locked onto as its coupling target (active side).
 	VehicleID r3r_couple_requester = VehicleID::Invalid(); ///< R3R (KI-182): chain head of the locomotive which locked onto this chain (passive side).
 
+	/**
+	 * R3R (第 579 轮, KI-818): the couple rendezvous snapshot -- one tile of the
+	 * platform line ("到发线") the waiting consist stood on when the lock was taken.
+	 *
+	 * 玩家口径（2026-12-10，原话要点）：快照单位是一个 tile；**配对锁创建时一同创建**，
+	 * 保证其值是「等挂列车所在站台到发线上任意一格」；**配对锁销毁时同步销毁**；
+	 * 快照必须与普通寻路的答案本、移动闭塞的"虚预留"完全无关；并且要进存档，
+	 * 否则联机两端会不同步。
+	 *
+	 * 生命周期**严格等于** #r3r_couple_target / #r3r_couple_requester：
+	 * 只在 R3RPairCoupleTargets() 里写入，且只在 R3RUnpairCoupleTargets() 这一个
+	 * 出口里清零（R3RReleaseCouplePair() 走的也是它）。寻路只**读**它，不再自己
+	 * 现算，所以"配对之后寻路被撤销"不可能留下任何残留 —— 还能读到快照，就说明锁还在。
+	 *
+	 * INVALID_TILE = 本次挂接没有站台到发线可锚（车库型挂接、车底不在站台格、
+	 * 车底是库内停放态），此时终点判定回落动态扫描，与改动前逐字相同。
+	 *
+	 * SAVED by the R3VP chunk（联机两端必须逐字一致）。
+	 */
+	TileIndex r3r_couple_snap_tile = INVALID_TILE;
+
 	NO_UNIQUE_ADDRESS NewGRFCache grf_cache{};   ///< Cache of often used calculated NewGRF values
 	Direction cur_image_valid_dir = Direction::Invalid; ///< NOSAVE: direction for which cur_image does not need to be regenerated on the next tick
 
