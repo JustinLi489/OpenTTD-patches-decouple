@@ -61,32 +61,6 @@ bool R3RCouplePathBlockedByThirdParty()
  * `R3RReapOrphanReservationBits()` 已随"回收无主位"整体删除（见 ReserveSingleTrack()
  * 里的说明）。pbs.cpp 里的同名实现与观察表也一并移除。 */
 
-/* R3R (第 572 轮续四, KI-795, 只读探针): YAPF 回滚清位的行写出端。
- * 与 pbs.cpp / train_cmd.cpp 同一约定：追加写工作目录下的 R3R_debug.log。 */
-void R3RProbeYapfClear(const Train *v, TileIndex tile, Trackdir td, bool wrote)
-{
-	static FILE *r3r_probe_file = nullptr;
-	static bool r3r_probe_tried = false;
-	if (!r3r_probe_tried) {
-		r3r_probe_tried = true;
-		r3r_probe_file = fopen("R3R_debug.log", "a");
-	}
-	if (r3r_probe_file == nullptr) return;
-	const bool was_reserved = HasReservedTracks(tile, TrackToTrackBits(TrackdirToTrack(td)));
-	const Train *const owner = was_reserved && IsTileType(tile, TileType::Railway) && IsPlainRailTile(tile)
-			? GetTrainForReservation(tile, TrackdirToTrack(td)) : nullptr;
-	const std::string line = fmt::format(
-			"R3RRESV-YAPF-CLEAR veh={} ord={} tile={},{} track={} wrote={} owner={} tick={}",
-			(v != nullptr) ? (int)v->index.base() : -1,
-			(v != nullptr) ? (int)v->current_order.GetType() : -1,
-			(int)TileX(tile), (int)TileY(tile), (int)TrackdirToTrack(td),
-			wrote ? 1 : 0,
-			(owner != nullptr) ? (int)owner->index.base() : -1,
-			(uint32_t)_tick_counter);
-	fputs(line.c_str(), r3r_probe_file);
-	fputc('\n', r3r_probe_file);
-	fflush(r3r_probe_file);
-}
 
 /**
  * R3R (第 573 轮, KI-804): **普通寻路是否允许复用答案本缓存**（已获玩家授权）。
@@ -106,7 +80,6 @@ extern bool R3RStationPlatformReservationIsAir(TileIndex tile);
 
 /* R3R (第 572 轮, KI-790): 挂接寻路的订路开关，实现与说明在 pbs.cpp。
  * 手写前向声明，不改 .h（本树 ninja 不跟踪头文件依赖，改 .h 会触发全量重编）。 */
-extern void R3RSetCouplePfReserving(bool on);
 
 /* R3R (第 342 轮, 方案 ε-A): 把"自锁交叉"这个失败原因交回调用方。
  *
@@ -663,19 +636,6 @@ private:
 	 * 精确且不依赖任何归属推断。`UnreserveSingleTrack()` 遇到它们直接跳过。
 	 */
 	std::vector<std::pair<TileIndex, Trackdir>> r3r_air_path;
-	/* R3R (第 572 轮续四, KI-795, **只读**): 本次订路真正写进地图的位。
-	 * 只为回答"回滚清掉的那一位，是本次写的还是别人的"，不参与任何判定。 */
-	std::vector<std::pair<TileIndex, Trackdir>> r3r_written_path;
-
-	/** R3R (第 572 轮续四, KI-795): 这一格是不是本次真正写进地图的。 */
-	bool R3RIsWrittenTile(TileIndex tile, Trackdir td) const
-	{
-		for (const auto &wb : this->r3r_written_path) {
-			if (wb.first == tile && wb.second == td) return true;
-		}
-		return false;
-	}
-
 	/** R3R (第 571 轮, KI-787): 这一格是不是只 air 通过、没被本次订路过。 */
 	bool R3RIsAirTile(TileIndex tile, Trackdir td) const
 	{
@@ -786,7 +746,6 @@ private:
 				return false;
 			}
 			if (r3r_was_booked) this->r3r_air_path.emplace_back(tile, td);
-			else this->r3r_written_path.emplace_back(tile, td);
 
 			if (IsRailWaypointTile(tile)) {
 				auto *st = BaseStation::GetByTile(tile);
@@ -820,10 +779,6 @@ private:
 				tile = TileAdd(tile, diff);
 			}
 		} else if ((tile != this->res_fail_tile || td != this->res_fail_td) && !this->R3RIsAirTile(tile, td)) {
-			/* R3R (第 572 轮续四, KI-795, 只读): wrote=0 表示**回滚在清自己没写过的位**
-			 * （现象 2 的确证）。这是唯一绕开"沿链推断归属"的判据。 */
-			extern void R3RProbeYapfClear(const Train *v, TileIndex tile, Trackdir td, bool wrote);
-			R3RProbeYapfClear(this->Yapf().GetVehicle(), tile, td, this->R3RIsWrittenTile(tile, td));
 			UnreserveRailTrackdir(tile, td);
 		}
 		return (tile != this->res_dest_tile || td != this->res_dest_td) && (tile != this->res_fail_tile || td != this->res_fail_td);
@@ -859,8 +814,6 @@ public:
 	{
 		booked = 0;
 		this->r3r_air_path.clear();
-		this->r3r_written_path.clear();
-		this->r3r_written_path.clear();
 		this->res_fail_tile = INVALID_TILE;
 		/* R3R (REG-359-L 探针, 只读): 以前失败只把格写进 res_fail_tile，不打日志，
 		 * 于是 CPL-RESERVE 只报 booked=0，"哪一格 / 第几个 / 被谁挡"全靠猜。
@@ -1205,7 +1158,6 @@ public:
 		 * No behaviour change, only a new log tag. */
 		R3RResvPhaseGuard r3r_phase("yapf-resv", R3RResvActorID(Yapf().GetVehicle()));
 		this->r3r_air_path.clear();
-		this->r3r_written_path.clear();
 		this->res_fail_tile = INVALID_TILE;
 		this->origin_tile = origin;
 		/* R3R (答案本): 本次铺预留的逐格序列，成功收尾时由 R3RAnswerCommit() 取走。 */
@@ -1711,13 +1663,6 @@ public:
 		/* R3R (KI-207): this is the GOTO_COUPLE pathfinder -- it books the route the
 		 * loco drives to the waiting consist. Name it for the reservation trace. */
 		R3RResvPhaseGuard r3r_phase("yapf-couple", R3RResvActorID(v));
-		/* R3R (第 571 轮续, KI-789): 只有挂接寻路器可以享"伙伴的位是空气"。
-		 * 普通行驶预留（phase=yapf-resv / controller）得到它时，会把自家预留一路铺进
-		 * 等待着的那列车独占的整段站台然后整批回滚 —— 第 570 轮日志里 249 次/轮。 */
-		struct R3RCouplePfScope {
-			R3RCouplePfScope() { R3RSetCouplePfReserving(true); }
-			~R3RCouplePfScope() { R3RSetCouplePfReserving(false); }
-		} r3r_couple_pf_scope;
 		PBSTileInfo origin = PBSTileInfo(v->tile, v->GetVehicleTrackdir(), false);
 		/* Set origin and destination. */
 		Yapf().SetOrigin(origin.tile, origin.trackdir);
@@ -2973,14 +2918,6 @@ Track YapfTrainCoupleChooseTrack(const Train *v, TileIndex tile, DiagDirection e
 	_r3r_couple_skipped_tick.erase((int)v->index.base());
 
 	path_found = false;
-	/* R3R (第 572 轮, KI-790): **这里才是挂接寻路的真实入口。**
-	 * `FindNearestCoupleTrain()` 只剩回退路径在用；主入口是本函数。
-	 * 不开这个开关，挂接寻路器就失去"伙伴的位是空气"豁免（KI-345/KI-503/KI-566），
-	 * 会退化成挂不上。闸门只覆盖本次调用，普通行驶预留一律不受影响。 */
-	struct R3RCouplePfScope {
-		R3RCouplePfScope() { R3RSetCouplePfReserving(true); }
-		~R3RCouplePfScope() { R3RSetCouplePfReserving(false); }
-	} r3r_couple_pf_scope;
 	Trackdir td_ret = _settings_game.pf.forbid_90_deg
 		? CYapfCoupleRailNo90::stChooseRailTrack(v, tile, enterdir, tracks, path_found, reserve_track, target, dest)
 		: CYapfCoupleRail::stChooseRailTrack(v, tile, enterdir, tracks, path_found, reserve_track, target, dest);

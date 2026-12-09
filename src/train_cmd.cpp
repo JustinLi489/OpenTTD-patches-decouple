@@ -15488,122 +15488,6 @@ static bool R3RMovingBlockBlockedByOther(const Train *v, TileIndex tile, Trackdi
 }
 
 
-/* R3R (第 572 轮, KI-790, 只读探针): 探针的行写出端。
- * 与 pbs.cpp 同一约定：追加写工作目录下的 R3R_debug.log，不需要任何 -d 参数。 */
-static void R3RProbeLogLine(const char *line)
-{
-	static FILE *r3r_probe_file = nullptr;
-	static bool r3r_probe_tried = false;
-	if (!r3r_probe_tried) {
-		r3r_probe_tried = true;
-		r3r_probe_file = fopen("R3R_debug.log", "a");
-	}
-	if (r3r_probe_file == nullptr) return;
-	fputs(line, r3r_probe_file);
-	fputc('\n', r3r_probe_file);
-	fflush(r3r_probe_file);
-}
-
-/**
- * R3R (第 572 轮, KI-790, 只读探针): 记录**行驶预留这一次延伸的出口**。
- *
- * 玩家 2026-12-09 现象 1：veh87 在 (1083,1447) 解挂后往 (1082,1438) 脱离，
- * 预留曾在 **(1084,1443) 这个不安全位**截止（通往下一个安全位的路被占），
- * 结果这台单机车被卡住。原生在 2008-08-02 就允许"停在非安全位"
- * （r13952 `TryReserveSafeTrack()` + r13954 安全位延伸循环），所以成因是原生的，
- * 但"停住之后永久卡住"是本树的口径放大后的后果。
- *
- * 这条探针只回答一个问题：**它从哪一个出口停在非安全位上**。
- *  - why=     出口名字（见函数内 r3r_set() 的标签）
- *  - ret=     返回的终点格；ok= 上报的 okay 标志
- *  - safe=    对终点重算 IsSafeWaitingPosition（独立见证，不参与判定）
- *  - free=    对终点重算 IsWaitingPositionFree（同上）
- * 作用域：只记非 dry_run（挂接的试算不产生噪音）。
- */
-struct R3RProbeExtTrace {
-	const char *why = "?";
-	TileIndex fail_tile = INVALID_TILE;
-	Trackdir  fail_td = INVALID_TRACKDIR;
-};
-
-static void R3RProbeExtExit(const Train *v, const PBSTileInfo &origin, const PBSTileInfo &ret, const R3RProbeExtTrace &trace)
-{
-	/* R3R (第 572 轮续二, KI-793): **先判 (格, 轨向) 是不是一对合法组合再重算。**
-	 *
-	 * 撞过的崩溃：`follow_track.hpp:143` 的 `dbg_assert_tile` 校验
-	 * "old_td 在 old_tile 上确实存在"。`ExtendTrainReservation()` 有两个出口
-	 * 故意返回 `PBSTileInfo(ft.new_tile, ft.old_td, false)` —— **新格配旧格的轨向**，
-	 * 那是给上层"从这一格重新算路"用的约定，本来就不是合法的 (格, 轨向) 组合。
-	 * 第一版探针拿它去跑 `IsSafeWaitingPosition()`（内部 `ft.Follow()`）⇒ 断言。
-	 * 现在遇到这种组合就只记 `pair=0`，不算 safe/free。 */
-	const bool valid = IsValidTile(ret.tile);
-	const bool td_ok = valid && ret.trackdir != INVALID_TRACKDIR &&
-			(GetTileTrackdirBits(ret.tile, TransportType::Rail, 0) & TrackdirToTrackdirBits(ret.trackdir)) != TRACKDIR_BIT_NONE;
-	const bool safe = td_ok && IsSafeWaitingPosition(v, ret.tile, ret.trackdir, true, _settings_game.pf.forbid_90_deg);
-	/* R3R (第 572 轮续六, KI-797): `free` **不能**被 `safe` 短路。
-	 * 上一版写成 `safe && IsWaitingPositionFree(...)`，于是 safe=0 的行 free 恒为 0，
-	 * 读数完全失去意义（187/187 都是 free=0）。这两个量是独立的两个问题：
-	 * "这里能不能停车" vs "这里有没有被别人占"。 */
-	const bool free = td_ok && IsWaitingPositionFree(v, ret.tile, ret.trackdir, _settings_game.pf.forbid_90_deg);
-	/* R3R (第 572 轮续三, KI-794, 只读): **是谁占住了终点**。
-	 * 现象 1 的形态是"通往下一个安全位的路被占用 ⇒ 预留在非安全位截止 ⇒ 车卡住"，
-	 * 所以必须记下"挡住它的那一位属于谁"，才能判断是不是两列车互相等（死锁）。
-	 * 只查 plain rail（整格位另有语义），且只在那一轨确实被预留着时才问。 */
-	/* R3R (第 572 轮续四, KI-795): 扫该格**所有**被预留的轨，找第一个不属于本链的主人。
-	 * 不能用 `ret.trackdir` 去查：两个约定出口返回的是"新格 + 旧格轨向"，
-	 * 那个轨向在 `ret.tile` 上可能根本不存在（第一版就是这样全报 blk=-1）。 */
-	const char *const why = trace.why;
-	/* R3R (第 572 轮续六, KI-797): **被拒绝的那一格**的预留位与主人。
-	 * `fail=-1,-1` 表示本次不是"某格订不上"这一类退出。 */
-	uint fail_res = 0;
-	int  fail_own = -1;
-	int  fail_none = 0;
-	if (IsValidTile(trace.fail_tile)) {
-		const TrackBits fb = GetReservedTrackbits(trace.fail_tile);
-		fail_res = (uint)fb;
-		for (Track ft = TRACK_BEGIN; ft < TRACK_END; ft++) {
-			if (!HasBit(fb, ft)) continue;
-			const Train *const fo = (IsTileType(trace.fail_tile, TileType::Railway) && IsPlainRailTile(trace.fail_tile))
-					? GetTrainForReservation(trace.fail_tile, ft) : nullptr;
-			if (fo == nullptr) { fail_none = 1; continue; }
-			if (fo->First() == v->First()) continue;
-			fail_own = (int)fo->index.base();
-			break;
-		}
-	}
-	/* R3R (第 572 轮续五, KI-796): 区分"终点格有没有预留"与"预留归谁"。
-	 * `blk=-1` 同时代表"没预留"和"有预留但查不到主人"（无主位），
-	 * 而后者恰恰是把车永久挡住的形态（幽灵预留）。`res=` 直接读预留位，
-	 * `none=` 标记"有预留但沿链查不到主人"。 */
-	int blk = -1;
-	uint res_bits = 0;
-	int res_none = 0;
-	if (valid) {
-		const TrackBits blk_bits = GetReservedTrackbits(ret.tile);
-		res_bits = (uint)blk_bits;
-		for (Track blk_t = TRACK_BEGIN; blk_t < TRACK_END; blk_t++) {
-			if (!HasBit(blk_bits, blk_t)) continue;
-			const Train *const blk_owner = (IsTileType(ret.tile, TileType::Railway) && IsPlainRailTile(ret.tile))
-					? GetTrainForReservation(ret.tile, blk_t) : nullptr;
-			if (blk_owner == nullptr) { res_none = 1; continue; }
-			if (blk_owner->First() == v->First()) continue;
-			blk = (int)blk_owner->index.base();
-			break;
-		}
-	}
-	R3RProbeLogLine(fmt::format(
-			"R3RRESV-EXT-EXIT veh={} ord={} why={} origin={},{} ret={},{} ok={} pair={} safe={} free={} res={} none={} blk={} fail={},{} failres={} failown={} failnone={} spd={} stuck={} tick={}",
-			(int)v->index.base(), (int)v->current_order.GetType(), why,
-			IsValidTile(origin.tile) ? (int)TileX(origin.tile) : -1, IsValidTile(origin.tile) ? (int)TileY(origin.tile) : -1,
-			valid ? (int)TileX(ret.tile) : -1, valid ? (int)TileY(ret.tile) : -1,
-			ret.okay ? 1 : 0, td_ok ? 1 : 0, safe ? 1 : 0, free ? 1 : 0, res_bits, res_none, blk,
-			IsValidTile(trace.fail_tile) ? (int)TileX(trace.fail_tile) : -1,
-			IsValidTile(trace.fail_tile) ? (int)TileY(trace.fail_tile) : -1,
-			fail_res, fail_own, fail_none,
-			(int)v->cur_speed, v->flags.Test(VehicleRailFlag::Stuck) ? 1 : 0,
-			(uint32_t)_tick_counter).c_str());
-}
-
 /**
  * R3R (第 573 轮, KI-801): **JGRPP 0.73.5 原生实现，逐字保留**。
  *
@@ -15733,16 +15617,8 @@ static PBSTileInfo ExtendTrainReservationNative(const Train *v, const PBSTileInf
 }
 
 static PBSTileInfo ExtendTrainReservationImpl(const Train *v, const PBSTileInfo &origin, TrackBits *new_tracks, DiagDirection *enterdir, TraceRestrictSlotTemporaryState &temporary_slot_state,
-		bool dry_run, R3RProbeExtTrace *r3r_trace)
+		bool dry_run)
 {
-	/* R3R (第 572 轮续六, KI-797): **被拒绝的那一格**。
-	 * 现象 1 的链条是"延伸走到某格订不上 ⇒ 回滚 ⇒ 车停在非安全位"，
-	 * 但 `ret=` 报的是走到的最后一格，不是"被谁挡住"。这里把 `TryReserveRailTrackdir()`
-	 * 失败的那一格单独记下来（`fail=`），探针再问它的预留位与主人（`failres=` / `failown=`）。
-	 * 只读，不参与判定。 */
-	TileIndex r3r_fail_tile = INVALID_TILE;
-	Trackdir  r3r_fail_td = INVALID_TRACKDIR;
-	auto r3r_set = [r3r_trace](const char *w) { if (r3r_trace != nullptr) r3r_trace->why = w; };
 	CFollowTrackRail ft(v);
 
 	/* R3R（第 522 轮, KI-684 B 修法）：挂接机车在站台上做前瞻时，只准在
@@ -15780,37 +15656,14 @@ static PBSTileInfo ExtendTrainReservationImpl(const Train *v, const PBSTileInfo 
 			if (static_cast<uint32_t>(_tick_counter - it->second.tick) < R3R_LOOP_MEMO_TICKS) {
 				if (new_tracks != nullptr) *new_tracks = it->second.new_tracks;
 				if (enterdir != nullptr) *enterdir = it->second.enterdir;
-				r3r_set("loop-memo");
 				return PBSTileInfo(it->second.tile, it->second.td, false);
 			}
 			_r3r_loop_memo.erase(it);
 		}
 	}
 
-	/* R3R (第 243 轮, REG-243-O): name the first failure exit this trial extension
-	 * takes, so the back-out below can report *why* it could not extend. Log only:
-	 * no branch condition, no side effect. */
-	const char *r3r_backout_reason = "follow-fail";
-	/* R3R (第 243 轮, REG-243-S): who owns the reserved bit that stopped the trial
-	 * extension on a choice tile. Filled at the "choice-reserved" exit only, so the
-	 * EXTEND-BACKOUT line answers the open question "活车让路 / 有主但已死 / 孤儿位"
-	 * in one rerun. Read-only: no branch condition, no side effect. */
-	const Train *r3r_backout_owner = nullptr;
-	int r3r_backout_owner_track = -1;
-	bool r3r_backout_owner_whole = false;
-	/* R3R (第 243 轮续四十五, REG-243-S): the two masks the refused check actually
-	 * looked at (need= the tracks this step had to cross, resv= the tracks the tile
-	 * holds) plus the ledger's answer for the blamed track. The walk above names the
-	 * train standing at the far end of the reserved path, which is the coupling
-	 * target while a locomotive lays down a coupling path -- i.e. it can blame
-	 * somebody else for the locomotive's own bit (KI-359, pbs.cpp). The ledger
-	 * recorded who really wrote it, so `led=` is what separates "活车合法让路"
-	 * (led=<a live car that meant to hold it>) from "陈旧位/孤儿位" (led=-1: no row
-	 * at all -- came in with a savegame, from a whole-tile rebuild, or from a write
-	 * that ran with no R3R actor set). Read-only: no branch condition, no side
-	 * effect. */
-	uint r3r_backout_need_bits = 0;
-	uint r3r_backout_resv_bits = 0;
+	/* R3R (第 303 轮): 沿预留回溯问到的归属者，供下方 stale-own-bit 判据使用。
+	 * （这是**行为**变量，不是探针：16023 一带的 else-if 会读它。） */
 	int r3r_backout_ledger = -1;
 
 	TileIndex tile = origin.tile;
@@ -15827,10 +15680,6 @@ static PBSTileInfo ExtendTrainReservationImpl(const Train *v, const PBSTileInfo 
 	 * 记录判据是"订之前这一位就已经被订着"：TryReserveTrack() 对已订位返回 false，
 	 * 所以"订之前已订 + 调用成功"只可能是 air，精确、不依赖任何归属推断。 */
 	std::vector<std::pair<TileIndex, Trackdir>> r3r_air_bits;
-	/* R3R (第 572 轮续三, KI-794, **只读**): 本次调用真正写进地图的位。
-	 * 只为回答一个问题：回滚清掉的那一位，是本次写的，还是别人的？
-	 * 不参与任何判定（第 572 轮那版用它当白名单，误伤挂接，已回退）。 */
-	std::vector<std::pair<TileIndex, Trackdir>> r3r_written_bits;
 	/* R3R (第 249 轮, KI-371): the walk below used to be bounded by accident --
 	 * TryReserveTrack() returns false on an already-reserved bit, so a second lap
 	 * around a closed loop broke out with "reserve-fail". KI-361 (pbs.cpp,
@@ -15846,7 +15695,6 @@ static PBSTileInfo ExtendTrainReservationImpl(const Train *v, const PBSTileInfo 
 	 * Hitting it is "path valid but no safe waiting position": hand the tile to the
 	 * pathfinder (okay=false, like the choice branch) instead of failing, so the
 	 * train is not marked stuck on a loop it could still drive around. */
-	uint32_t r3r_walk_steps = 0;
 	/* R3R (第 252 轮, KI-384): the only bound is the loop test itself. Track (not
 	 * trackdir) is the key because both directions of one track share one
 	 * reservation bit, so a second visit of the same (tile, Track) means the walk
@@ -15966,7 +15814,6 @@ static PBSTileInfo ExtendTrainReservationImpl(const Train *v, const PBSTileInfo 
 	 * 这里刻意不铺任何格 —— 若允许"预算为 0 时也铺一格"，每 tick 一次的续订
 	 * 会把终点以 1 格/tick 的速度往前蹭，最终又变成长预留。 */
 	if (r3r_mb_mode && r3r_mb_budget <= 0 && origin.tile != INVALID_TILE) {
-		r3r_set("mb-budget-ok");
 		return PBSTileInfo(origin.tile, origin.trackdir, true);
 	}
 
@@ -16012,12 +15859,12 @@ static PBSTileInfo ExtendTrainReservationImpl(const Train *v, const PBSTileInfo 
 	while (ft.Follow(tile, cur_td)) {
 		if (KillFirstBit(ft.new_td_bits) == TRACKDIR_BIT_NONE) {
 			/* Possible signal tile. */
-			if (HasOnewaySignalBlockingTrackdir(ft.new_tile, FindFirstTrackdir(ft.new_td_bits))) { r3r_backout_reason = "oneway-signal"; break; }
+			if (HasOnewaySignalBlockingTrackdir(ft.new_tile, FindFirstTrackdir(ft.new_td_bits))) break;
 		}
 
 		if (ft.tiles_skipped == 0 && Rail90DegTurnDisallowedTilesFromTrackdir(ft.old_tile, ft.new_tile, ft.old_td, _settings_game.pf.forbid_90_deg)) {
 			ft.new_td_bits &= ~TrackdirCrossesTrackdirs(ft.old_td);
-			if (ft.new_td_bits == TRACKDIR_BIT_NONE) { r3r_backout_reason = "90deg-turn"; break; }
+			if (ft.new_td_bits == TRACKDIR_BIT_NONE) break;
 		}
 
 		/* R3R（第 522 轮, KI-684 B 修法）：站台边界闸门。
@@ -16036,7 +15883,6 @@ static PBSTileInfo ExtendTrainReservationImpl(const Train *v, const PBSTileInfo 
 				!(IsRailStationTile(ft.new_tile) && GetStationIndex(ft.new_tile) == r3r_stn_bound_id)) {
 			if (new_tracks != nullptr) *new_tracks = TrackdirBitsToTrackBits(ft.new_td_bits);
 			if (enterdir != nullptr) *enterdir = ft.exitdir;
-			r3r_set("stn-bounded");
 			return PBSTileInfo(ft.new_tile, ft.old_td, false);
 		}
 
@@ -16071,11 +15917,8 @@ static PBSTileInfo ExtendTrainReservationImpl(const Train *v, const PBSTileInfo 
 				/* R3R (第 243 轮, REG-243-S): record WHO holds the bit. Whole-tile walk first
 				 * (the engine's own ownership walk, also valid on station/waypoint tiles),
 				 * then per reserved track. Log only: the branch condition is unchanged. */
-				r3r_backout_reason = "choice-reserved";
 				const TrackBits r3r_need_bits = TrackdirBitsToTrackBits(TrackdirReachesTrackdirs(ft.old_td));
 				const TrackBits r3r_resv_bits = GetReservedTrackbits(ft.new_tile);
-				r3r_backout_need_bits = (uint)r3r_need_bits;
-				r3r_backout_resv_bits = (uint)r3r_resv_bits;
 				/* R3R (第 243 轮续四十五): blame the track this step actually had to
 				 * cross, not merely the first reserved track on the tile -- the old
 				 * report could name a track that had nothing to do with the refusal,
@@ -16085,18 +15928,7 @@ static PBSTileInfo ExtendTrainReservationImpl(const Train *v, const PBSTileInfo 
 					if (HasBit(r3r_resv_bits, r3r_t) && HasBit(r3r_need_bits, r3r_t)) { r3r_blame_track = r3r_t; break; }
 				}
 				Train *r3r_whole_owner = GetTrainForWholeTileReservation(ft.new_tile);
-				if (r3r_whole_owner != nullptr) {
-					r3r_backout_owner = r3r_whole_owner;
-					r3r_backout_owner_whole = true;
-				} else {
-					for (Track r3r_t = TRACK_BEGIN; r3r_t < TRACK_END; r3r_t++) {
-						if (!HasBit(r3r_resv_bits, r3r_t)) continue;
-						Train *r3r_t_owner = GetTrainForReservation(ft.new_tile, r3r_t);
-						if (r3r_t_owner != nullptr) { r3r_backout_owner = r3r_t_owner; r3r_backout_owner_track = (int)r3r_t; break; }
-					}
-				}
 				if (r3r_blame_track != INVALID_TRACK) {
-					r3r_backout_owner_track = (int)r3r_blame_track;
 					/* R3R (第 303 轮): 账本已删，`led=` 改报沿预留回溯问到的归属者。 */
 					const Train *r3r_blame_owner = GetTrainForReservation(ft.new_tile, r3r_blame_track);
 					r3r_backout_ledger = (r3r_blame_owner != nullptr) ? (int)r3r_blame_owner->index.base() : -1;
@@ -16157,7 +15989,6 @@ static PBSTileInfo ExtendTrainReservationImpl(const Train *v, const PBSTileInfo 
 			/* R3R (REG-505-32-A): the three *success* exits of this walk had no log at all, so
 			 * "the reservation stopped early" could not be told apart from "it backed out".
 			 * Read-only: nothing below this line changes any decision (no break, no booking). */
-			r3r_set("choice");
 			return PBSTileInfo(ft.new_tile, ft.old_td, false);
 		}
 
@@ -16165,7 +15996,6 @@ static PBSTileInfo ExtendTrainReservationImpl(const Train *v, const PBSTileInfo 
 		cur_td = FindFirstTrackdir(ft.new_td_bits);
 
 		/* R3R (第 252 轮, KI-384): closed-loop test, see the comment above the loop. */
-		++r3r_walk_steps;
 		if (!r3r_visited.insert((tile.base() << 3) | (uint32_t)TrackdirToTrack(cur_td)).second) {
 			if (new_tracks != nullptr) *new_tracks = TrackdirBitsToTrackBits(ft.new_td_bits);
 			if (enterdir != nullptr) *enterdir = ft.exitdir;
@@ -16178,7 +16008,6 @@ static PBSTileInfo ExtendTrainReservationImpl(const Train *v, const PBSTileInfo 
 					new_tracks != nullptr ? *new_tracks : TRACK_BIT_NONE,
 					enterdir != nullptr ? *enterdir : DiagDirection::Invalid, (uint32_t)_tick_counter};
 			/* Same (tile, trackdir) convention as the choice branch above. */
-			r3r_set("closed-loop");
 			return PBSTileInfo(tile, ft.old_td, false);
 		}
 
@@ -16203,10 +16032,8 @@ static PBSTileInfo ExtendTrainReservationImpl(const Train *v, const PBSTileInfo 
 		 */
 		if (v->current_order.IsType(OT_GOTO_COUPLE) && HasMovingBlockStartOnTrackdir(v, tile, cur_td)) {
 			if (r3r_mb_booked >= 1) {
-				r3r_set("mb-couple-kept");
 				return PBSTileInfo(r3r_mb_last_tile, r3r_mb_last_td, true);
 			}
-			r3r_backout_reason = "mb-couple-blocked";
 			break;
 		}
 
@@ -16237,19 +16064,16 @@ static PBSTileInfo ExtendTrainReservationImpl(const Train *v, const PBSTileInfo 
 						_settings_game.pf.forbid_90_deg, &r3r_mb_rs);
 				if (r3r_mb_free && TryReserveRailTrackdir(v, tile, cur_td)) {
 					r3r_mb_rs.TraceRestrictExecuteResEndSlot(v);
-					r3r_set("mb-end");
 					return PBSTileInfo(tile, cur_td, true);
 				}
 				/* R3R (第 559 轮, M5, D12): 这一格被别人占 ⇒ 退一格保间隔。 */
 				PBSTileInfo r3r_mb_gap;
 				if (r3r_mb_gap_decide(tile, cur_td, r3r_mb_gap)) {
-					if (r3r_mb_gap.tile != INVALID_TILE) { r3r_set("mb-gap"); return r3r_mb_gap; }
-					r3r_backout_reason = "mb-gap";
+					if (r3r_mb_gap.tile != INVALID_TILE) return r3r_mb_gap;
 					break;
 				}
 				/* 这一格订不上（非"被占"类原因）：退回"保留已订部分"，见下面失败分支。 */
-				if (r3r_mb_booked >= 1) { r3r_set("mb-partial"); return PBSTileInfo(r3r_mb_last_tile, r3r_mb_last_td, true); }
-				r3r_backout_reason = "mb-budget-blocked";
+				if (r3r_mb_booked >= 1) return PBSTileInfo(r3r_mb_last_tile, r3r_mb_last_td, true);
 				break;
 			}
 		}
@@ -16263,12 +16087,11 @@ static PBSTileInfo ExtendTrainReservationImpl(const Train *v, const PBSTileInfo 
 			PBSWaitingPositionRestrictedSignalState restricted_signal_state;
 			bool wp_free = IsWaitingPositionFree(v, tile, cur_td, _settings_game.pf.forbid_90_deg, &restricted_signal_state);
 			/* R3R（第 531 轮, KI-711）：dry_run = 只探路不订轨（挂接订单用，见函数注释）。 */
-			if (!(wp_free && (dry_run || TryReserveRailTrackdir(v, tile, cur_td)))) { r3r_backout_reason = wp_free ? "safe-reserve-fail" : "safe-not-free"; r3r_fail_tile = tile; r3r_fail_td = cur_td; break; }
+			if (!(wp_free && (dry_run || TryReserveRailTrackdir(v, tile, cur_td)))) break;
 			/* Safe position is all good, path valid and okay. */
 			/* R3R (REG-505-32-A): safe-waiting-position success exit, see the choice exit above. */
 			
 			restricted_signal_state.TraceRestrictExecuteResEndSlot(v);
-			r3r_set("safe");
 			return PBSTileInfo(tile, cur_td, true);
 		}
 
@@ -16297,7 +16120,6 @@ static PBSTileInfo ExtendTrainReservationImpl(const Train *v, const PBSTileInfo 
 				prog->Execute(v, input, out);
 				if (front_side && (out.flags & TRPRF_WAIT_AT_PBS)) {
 					/* Wait at PBS is set, take this as waiting at the start signal, handle as a reservation failure */
-					r3r_backout_reason = "wait-at-pbs";
 					break;
 				}
 			}
@@ -16324,15 +16146,11 @@ static PBSTileInfo ExtendTrainReservationImpl(const Train *v, const PBSTileInfo 
 				/* R3R (第 559 轮, M5, D12): 被前车占用时再退一格，保证 1 格间隔。 */
 				PBSTileInfo r3r_mb_gap;
 				if (r3r_mb_gap_decide(tile, cur_td, r3r_mb_gap)) {
-					if (r3r_mb_gap.tile != INVALID_TILE) { r3r_set("mb-gap"); return r3r_mb_gap; }
-					r3r_backout_reason = "mb-gap";
+					if (r3r_mb_gap.tile != INVALID_TILE) return r3r_mb_gap;
 					break;
 				}
-				if (r3r_mb_booked >= 1) { r3r_set("mb-partial"); return PBSTileInfo(r3r_mb_last_tile, r3r_mb_last_td, true); }
+				if (r3r_mb_booked >= 1) return PBSTileInfo(r3r_mb_last_tile, r3r_mb_last_td, true);
 			}
-			r3r_backout_reason = "reserve-fail";
-			r3r_fail_tile = tile;
-			r3r_fail_td = cur_td;
 			break;
 		}
 		/* R3R (第 571 轮, KI-787): 这一格只是"air"通过，不写地图 ⇒ 回滚时不许清；
@@ -16342,10 +16160,7 @@ static PBSTileInfo ExtendTrainReservationImpl(const Train *v, const PBSTileInfo 
 		 * 之前这里少了 `!dry_run`，于是挂接寻路的试算把"走过但没写"的格全标成
 		 * `wrote=1`，回滚照着一个不留 —— 这就是日志里 veh0 每 20 tick 清掉 4 格、
 		 * 其中两格属于 84/85 的来源，也是"795/795 wrote=1 所以清白"这个错判的根源。 */
-		if (!dry_run) {
-			if (r3r_was_booked) r3r_air_bits.emplace_back(tile, cur_td);
-			else r3r_written_bits.emplace_back(tile, cur_td);
-		}
+		if (!dry_run && r3r_was_booked) r3r_air_bits.emplace_back(tile, cur_td);
 		/* R3R (第 559 轮, M5): 记录"已订下的最后一格/倒数第二格"。
 		 * 这里**不再**用 `if (r3r_mb_mode)` 守卫 —— 挂接订单的入口拦截（D10）也要用到
 		 * 这两个值来"保留已订部分、停在入口前"，而它不在移动闭塞模式里。
@@ -16360,7 +16175,6 @@ static PBSTileInfo ExtendTrainReservationImpl(const Train *v, const PBSTileInfo 
 	if (ft.err == CFollowTrackRail::ErrorCode::Owner || ft.err == CFollowTrackRail::ErrorCode::NoWay) {
 		/* End of line, path valid and okay. */
 		/* R3R (REG-505-32-A): end-of-line success exit, see the choice exit above. */
-		r3r_set("end-of-line");
 		return PBSTileInfo(ft.old_tile, ft.old_td, true);
 	}
 
@@ -16438,65 +16252,30 @@ static PBSTileInfo ExtendTrainReservationImpl(const Train *v, const PBSTileInfo 
 		for (const auto &ab : r3r_air_bits) {
 			if (ab.first == tile && ab.second == cur_td) { r3r_air = true; break; }
 		}
-		if (!r3r_air) {
-			/* R3R (第 572 轮续三, KI-794, 只读): 这一位是本次写的吗？
-			 * wrote=0 表示**回滚在清别人的位**（现象 2 的确证）；wrote=1 属正常回滚。 */
-			bool r3r_wrote = false;
-			for (const auto &wb : r3r_written_bits) {
-				if (wb.first == tile && wb.second == cur_td) { r3r_wrote = true; break; }
-			}
-			R3RProbeLogLine(fmt::format(
-					"R3RRESV-BACKOUT-CLEAR veh={} ord={} tile={},{} track={} wrote={} walked={} wrote_n={} tick={}",
-					(int)v->index.base(), (int)v->current_order.GetType(),
-					(int)TileX(tile), (int)TileY(tile), (int)TrackdirToTrack(cur_td),
-					r3r_wrote ? 1 : 0, r3r_walk_steps, (int)r3r_written_bits.size(),
-					(uint32_t)_tick_counter).c_str());
-			UnreserveRailTrackdir(tile, cur_td);
-		}
+		if (!r3r_air) UnreserveRailTrackdir(tile, cur_td);
 	}
 
 	if (temporary_slot_state.IsActive()) temporary_slot_state.PopFromChangeStackRevertTemporaryChanges(v->index);
-
-	/* R3R (第 572 轮, KI-790, 只读探针): 记录**走到这里的原因**（回滚出口）。
-	 * `r3r_backout_reason` 是本次延伸放弃的第一个理由（follow-fail / choice-reserved /
-	 * oneway-signal / 90deg-turn / reserve-fail / safe-not-free / wait-at-pbs …），
-	 * 加上 `ft.err` 就能区分"开路算不出来"和"被别人占住"。 */
-	r3r_set(r3r_backout_reason);
-	if (r3r_trace != nullptr) {
-		r3r_trace->fail_tile = r3r_fail_tile;
-		r3r_trace->fail_td = r3r_fail_td;
-	}
 
 	/* Path invalid. */
 	return PBSTileInfo();
 }
 
 /**
- * R3R (第 572 轮, KI-790, 只读探针): 行驶预留延伸的外壳。
+ * R3R (第 573 轮, KI-801): 行驶预留延伸的分发点。
  *
- * 实现改名为 `ExtendTrainReservationImpl()` 并多带一个"出口原因"出参，
- * 这里负责调用它、记一行 `R3RRESV-EXT-EXIT`、原样返回结果。
- * 对调用方（`ChooseTrainTrack()`）逐字不变 —— 零判定改动。
+ * 普通订单（非挂接、且不在移动闭塞区间内）逐字走 0.73.5 原生实现
+ * `ExtendTrainReservationNative()`；只有挂接订单与已授权的移动闭塞走 R3R 版
+ * `ExtendTrainReservationImpl()`。玩家 2026-12-09 铁律：R3R 的更改除非明确授权，
+ * 不得更改原生既有行为。
  */
 static PBSTileInfo ExtendTrainReservation(const Train *v, const PBSTileInfo &origin, TrackBits *new_tracks, DiagDirection *enterdir, TraceRestrictSlotTemporaryState &temporary_slot_state,
 		bool dry_run = false)
 {
-	/* R3R (第 573 轮, KI-801)：**总阀门 —— 普通订单走原生实现，逐字不变。**
-	 *
-	 * 玩家 2026-12-09 铁律：R3R 的更改除非明确授权，不得更改原生既有行为。
-	 * 挂接订单在原生里不存在，故只有它走 R3R 版；其余一律原生。 */
 	if (R3RMustUseNativePathfinding(v) && !R3RMovingBlockActive(v)) {
-		R3RProbeExtTrace r3r_nat_trace;
-		r3r_nat_trace.why = "native";
-		const PBSTileInfo r3r_nat_ret = ExtendTrainReservationNative(v, origin, new_tracks, enterdir, temporary_slot_state, dry_run);
-		if (!dry_run) R3RProbeExtExit(v, origin, r3r_nat_ret, r3r_nat_trace);
-		return r3r_nat_ret;
+		return ExtendTrainReservationNative(v, origin, new_tracks, enterdir, temporary_slot_state, dry_run);
 	}
-
-	R3RProbeExtTrace r3r_trace;
-	const PBSTileInfo r3r_ret = ExtendTrainReservationImpl(v, origin, new_tracks, enterdir, temporary_slot_state, dry_run, &r3r_trace);
-	if (!dry_run) R3RProbeExtExit(v, origin, r3r_ret, r3r_trace);
-	return r3r_ret;
+	return ExtendTrainReservationImpl(v, origin, new_tracks, enterdir, temporary_slot_state, dry_run);
 }
 
 /**
