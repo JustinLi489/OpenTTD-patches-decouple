@@ -59,3 +59,10 @@ R3R_KNOWN_ISSUES.damaged_*.bak
 
 # Local snapshot/archive folders
 /R3R_archive_*/
+
+# R3R temporary analysis memos (work-in-progress notes). The consolidated
+# R3R_KNOWN_ISSUES.md stays tracked; the per-round memos are local scratch.
+/R3R_*_memo.md
+
+# Crash dump collections kept for triage only
+/crash_reports_*/
