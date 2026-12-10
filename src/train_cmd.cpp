@@ -10672,6 +10672,50 @@ static void R3RReverseChainDirections(Train *chain)
 }
 
 /** R3R: 一条链上的段边界快照:★ 段首车与段右边界标记车(段尾)。 */
+/**
+ * R3R (第 580 轮, KI-824): 「段尾也能当链头」这个身份必须跟着**链尾角色**走。
+ *
+ * 现场（`Tredean Transport, 1953-02-26.sav`，veh 218 主动方 / 164 被动方）：
+ * 两条链都是双头机车，链尾那一半是双头**后半台**。实测
+ *   `front=218 frontEngine=1 frontMulti=1` / `rear=219 rearEngine=0 rearMulti=1 rearFake=0`
+ * 即 219 **既没有 engine 位、也没有 FakeDualHead**。
+ * 于是 `TryTrainCouple()` 的候选 2（只翻 v）与候选 3（双翻）都会把链头翻到 219，
+ * 被 `!IsEngine()` 守卫拒绝（实测 73 次尝试，73 次 `cand3-head-not-engine`，零成功）。
+ *
+ * 为什么身份会丢：`SetSegmentTailFakeEngine()`（vehicle_cmd.cpp:589，只由
+ * `CmdMakeSegment()` 调用）在**设段那一刻**把身份给当时的链尾；而
+ * `R3RFlipChainBySegments()` 迁移段右边界标记时**只搬 SegmentBack、不搬这个身份**
+ * —— 整链倒置后链尾换成了另一半台，身份留在了旧车上。
+ *
+ * 本函数把身份与「谁带 SegmentBack」重新对齐：
+ *  - 带 SegmentBack 且是双头后半台（无 engine 位）⇒ 补 engine 位 + FakeDualHead；
+ *  - 带 FakeDualHead 却已不是 SegmentBack ⇒ 撤销（与 ClearSegmentTailFakeEngine
+ *    同口径：只清 FakeDualHead + engine 位，不 SetWagon —— 它的 railveh_type 是
+ *    Multihead 而不是 Wagon）。
+ *
+ * 必须与 `SetSegmentTailFakeEngine()` 同序：先补身份、后跑 ConsistChanged，
+ * 否则 cached_power/weight 会按"没有引擎"算一遍。调用点都在链形定型后、重算前。
+ *
+ * @param chain 链头（可为 nullptr）。
+ */
+static void R3RNormaliseSegmentTailEngineIdentity(Train *chain)
+{
+	if (chain == nullptr) return;
+	for (Train *w = chain; w != nullptr; w = w->Next()) {
+		if (!w->IsFakeDualHead() || w->IsSegmentBack()) continue;
+		w->ClearFakeDualHead();
+		w->ClearEngine();
+	}
+	for (Train *w = chain; w != nullptr; w = w->Next()) {
+		if (!w->IsSegmentBack()) continue;
+		if (!w->IsMultiheaded() || w->IsEngine()) continue;
+		w->SetFakeDualHead();
+		w->SetEngine();
+		w->ClearWagon();
+		w->ClearFreeWagon();
+	}
+}
+
 struct R3RSegBoundaries {
 	std::vector<Train *> fronts; ///< 段首(★)车辆,按链序。
 	std::vector<Train *> backs;  ///< 段右边界(SegmentBack)车辆,按链序。
@@ -10833,6 +10877,10 @@ static void R3RUndoLogicalFlip(Train *chain, const R3RSegBoundaries &old_bounds,
 	}
 	for (Train *w : old_bounds.fronts) w->SetSegmentFront();
 	for (Train *w : old_bounds.backs) w->SetSegmentBack();
+	/* R3R (第 580 轮, KI-824): 段右边界已按快照还原，「段尾可当链头」的身份
+	 * 也必须跟着 SegmentBack 回到它该在的那一节（对称于 R3RFlipChainBySegments
+	 * 末尾的同一次调用），否则一次被放弃的翻转候选会把这个身份留在别的车上。 */
+	R3RNormaliseSegmentTailEngineIdentity(chain);
 
 	/* 角色位先全清(去掉翻转期间迁移/新设的位),再按快照逐车原样还原。 */
 	for (Train *w = chain; w != nullptr; w = w->Next()) {
@@ -11142,6 +11190,13 @@ static Train *R3RFlipChainBySegments(Train *chain, R3RSegBoundaries *owner_moves
 	 * 与 0x4D 的取数基准随之改变),这里补一次 NewGRF 缓存失效,保证 GRF 侧按"新链序
 	 * + 镜像后的名次"重新取数,而不是沿用翻链前的缓存值。 */
 	new_head->InvalidateNewGRFCacheOfChain();
+
+	/* R3R (第 580 轮, KI-824): 段右边界已经随段首迁到新位置（第 4 步），
+	 * 「段尾可当链头」的身份必须跟着一起走 —— 否则整链倒置后链尾换成了双头的
+	 * 另一半台，身份却留在旧车上，`TryTrainCouple()` 的候选 2/3 会在
+	 * `!IsEngine()` 守卫处被拒（现场 73 次尝试零成功）。
+	 * 放在函数末尾统一处理：此处链序已完全重连，可以安全地按 SegmentBack 遍历。 */
+	R3RNormaliseSegmentTailEngineIdentity(new_head);
 
 	/* R3R (KI-253 probe): the flip only rewrites direction / chain order / ★ and
 	 * never touches positions, so dump where every car sits on the way out -- this
@@ -12863,6 +12918,12 @@ static void Couple(Train *v, Train *u)
 		Train *seg_tail = merged_first;
 		while (seg_tail->Next() != nullptr && !seg_tail->Next()->IsSegmentFront()) seg_tail = seg_tail->Next();
 		seg_tail->SetSegmentBack();
+		/* R3R (第 580 轮, KI-824): 挂接的提交点也是**自动**成为段的一条路径，
+		 * 与手动「设为段」(CmdMakeSegment → SetSegmentTailFakeEngine) 必须等价：
+		 * 段右边界那一节若是双头后半台，就补上 engine 位 + FakeDualHead，让它以后
+		 * 能当链头（折叠修正的候选 2/3 依赖这一点）。不做这一步，自动段的尾巴永远
+		 * 不可翻转，`TryTrainCouple()` 会在 `!IsEngine()` 守卫处每 tick 失败一次。 */
+		R3RNormaliseSegmentTailEngineIdentity(v);
 	}
 
 	/* R3R（2026-09-22 玩家口径）：合并完成后整链的「列车分组」与「挂接分组」收敛到
