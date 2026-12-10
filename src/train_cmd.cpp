@@ -817,6 +817,13 @@ int GetTileMarginInFrontOfTrain(const Train *v, int x_pos, int y_pos)
 	}
 }
 
+/* R3R (第 581 轮): 提前配对窗口的三支纯查询，定义在文件后段（见
+ * R3RCouplePrepWindowOrder 的注释），这里先声明，供"路点停车""订单状态校验"
+ * 等早于定义处使用的函数调用。 */
+static const Order *R3RCouplePrepWindowOrder(const Train *v, bool *at_anchor, const Order **anchor_order, uint *here_out = nullptr);
+static bool R3RCouplePrepAtWaypointAnchor(const Train *v);
+static bool R3RCouplePrepStationHold(const Train *v);
+
 /**
  * R3R: Does this train have to stop with its front at the waypoint it is
  * currently heading for?
@@ -836,6 +843,11 @@ bool R3RTrainStopsAtWaypoint(const Train *v)
 {
 	if (v == nullptr || !v->IsFrontEngine()) return false;
 	if (!v->current_order.IsType(OT_GOTO_WAYPOINT)) return false;
+
+	/* R3R (第 581 轮): 这条路点命令是某条挂接命令的"提前配对锚点"，且还没有
+	 * 配对锁 ⇒ 同样是"头停在路点上等"，与下面"下一条是挂接命令"的旧判据并列。
+	 * 旧判据逐字保留，n=1 的老行为（路点紧跟挂接）不受影响。 */
+	if (R3RCouplePrepAtWaypointAnchor(v)) return true;
 
 	const uint num = v->GetNumOrders();
 	if (num == 0) return false;
@@ -13054,9 +13066,12 @@ static void Couple(Train *v, Train *u)
  * @param target  The candidate consist (its chain head).
  * @return True when the order permits this candidate, or the rule does not apply.
  */
-static bool R3RCoupleTargetAtOrderStation(const Train *coupler, const Train *target)
+static bool R3RCoupleTargetAtOrderStation(const Train *coupler, const Train *target, const Order *couple_order = nullptr)
 {
-	const Order &order = coupler->current_order;
+	/* R3R (第 581 轮): during the "prepare the pairing early" window the train still
+	 * runs the anchor order, so the permit has to be judged against the *future*
+	 * coupling order instead of `coupler->current_order`. */
+	const Order &order = (couple_order != nullptr) ? *couple_order : coupler->current_order;
 	if (!order.IsType(OT_GOTO_COUPLE)) return true;
 	if (order.GetCoupleIsDepot()) {
 		/* R3R (KI-288, round 188): mirror of the depot branch of
@@ -13244,6 +13259,14 @@ static void R3REnsureCouplePair(Train *v)
 	Train *coupler = Train::From(v->First());
 	if (coupler == nullptr) return;
 
+	/* R3R (第 581 轮): the order which decides the pairing. Normally it is the
+	 * running coupling order; inside a "prepare the pairing early" window it is the
+	 * *future* coupling order, whose destination and temporary couple group then
+	 * drive the candidate filter (the train itself still runs the anchor order). */
+	const Order *const coupling_order = coupler->current_order.IsType(OT_GOTO_COUPLE)
+			? &coupler->current_order
+			: R3RCouplePrepWindowOrder(coupler, nullptr, nullptr);
+
 	/* R3R (2026-10-26): periodic whole-pool dump of every live pair lock. */
 	
 
@@ -13266,7 +13289,7 @@ static void R3REnsureCouplePair(Train *v)
 	 *
 	 * Only heal a dangling half (the requester is gone or no longer points
 	 * back). A live lock belongs to the requester and only it may drop it. */
-	if (!coupler->current_order.IsType(OT_GOTO_COUPLE)) {
+	if (coupling_order == nullptr) {
 		if (coupler->r3r_couple_target != VehicleID::Invalid()) {
 			R3RUnpairCoupleTargets(coupler);
 		} else if (coupler->r3r_couple_requester != VehicleID::Invalid() &&
@@ -13317,7 +13340,7 @@ static void R3REnsureCouplePair(Train *v)
 	 * chain (a merge which did not drop the flags) is no lock at all. */
 	if (partner != nullptr && partner->First() != coupler->First() && R3RIsCoupleTarget(partner) &&
 			!partner->vehstatus.Test(VehState::Stopped) &&
-			R3RCoupleAllowedIgnoringPair(coupler, partner)) {
+			R3RCoupleAllowedIgnoringPair(coupler, partner, coupling_order)) {
 		/* R3R (第 580 轮, KI-819): 稳态里只做一件额外的事 —— 补齐缺失的会合点快照。
 		 *
 		 * 现场（`Tredean Transport, 1953-02-26.sav`，veh=218/164）：双向锁成立、几何
@@ -13387,7 +13410,7 @@ R3RUnpairCoupleTargets(coupler);
 		 * Round 210 read exactly that as contention (CPL-PAIR-STEAL every 8 ticks,
 		 * §八.2) while the truth was "there is nothing here to couple onto". The
 		 * accepted set is unchanged: this only stops the lie. */
-		if (!R3RCoupleTargetAtOrderStation(coupler, t)) { continue; }
+		if (!R3RCoupleTargetAtOrderStation(coupler, t, coupling_order)) { continue; }
 		/* Somebody else already locked this consist: first come, first served.
 		 * "First" is the tick the order was entered, not the tick this scan ran,
 		 * so a locomotive which is already on its way to a consist is only
@@ -13396,7 +13419,7 @@ R3RUnpairCoupleTargets(coupler);
 		if (locker != nullptr) {
 			if (!R3RCouplePairOutranks(coupler, locker)) { continue; }
 		}
-		if (!R3RCoupleAllowedIgnoringPair(coupler, t)) {
+		if (!R3RCoupleAllowedIgnoringPair(coupler, t, coupling_order)) {
 			/* R3R (第 578 轮, KI-816): 这里必须**无条件**排除，不能只在"目的地也不对"
 			 * 时才排除。
 			 *
@@ -13548,7 +13571,11 @@ static void R3RValidateCouplePairOrderState(Train *v)
 	 * onto somebody else) kept advertising itself as a target. */
 	const bool goto_couple = order != nullptr && order->IsType(OT_GOTO_COUPLE);
 	const bool wait_couple = order != nullptr && order->IsType(OT_WAIT_COUPLE);
-	if ((head->r3r_couple_target != VehicleID::Invalid() && goto_couple) ||
+	/* R3R (第 581 轮, D8): 主动方还可能停在"提前配对窗口"里 —— 那时它跑的不是挂接
+	 * 命令，但锁是合法的，不能因为"当前订单不是挂接命令"就把它拆掉。 */
+	const bool prep_window = head->r3r_couple_target != VehicleID::Invalid() &&
+			R3RCouplePrepWindowOrder(head, nullptr, nullptr) != nullptr;
+	if ((head->r3r_couple_target != VehicleID::Invalid() && (goto_couple || prep_window)) ||
 			(head->r3r_couple_requester != VehicleID::Invalid() && wait_couple)) {
 		return;
 	}
@@ -13606,6 +13633,202 @@ static bool R3RShouldHoldForCouple(const Train *v)
 	return R3RGetCouplePairPartner(v) == nullptr;
 }
 
+/* ===================== R3R (第 581 轮): 提前配对窗口 =====================
+ *
+ * 玩家口径（2026-12-10）：一条 OT_GOTO_COUPLE 命令可以记一个锚点 X（同一张表的
+ * 某条"前往"类命令）。列车跑完 X（或在 X 上停稳）之后、到达这条挂接命令之前，
+ * 就进入「等待配对窗口」：
+ *   - 每 tick 照常跑配对扫描（R3REnsureCouplePair），但用**未来那条挂接命令**的
+ *     目的地/临时分组筛候选；
+ *   - 没有锁就停住（速度 0 + 拒绝订路），不推进排程；
+ *   - 锁一建立立刻放行，快照随锁一起建立（见 R3RPairCoupleTargets）。
+ *
+ * 三条口径要点：
+ *   - C5：根本没有进入窗口（没有配对锁、也没走到锚点）⇒ 一路开到挂接命令再等，
+ *     与改动前逐字相同；
+ *   - D8：窗口内锁丢了 ⇒ 只要还在 X 与挂接命令之间，"窗口内无锁"这个状态就
+ *     自动重新成立 ⇒ 就地停住 + 继续扫描（不改订单索引、不倒退行驶）；
+ *   - E4：没有显式锚点时窗口长度为 0 ⇒ 对既有排程零行为变化。
+ */
+
+/**
+ * R3R (第 581 轮): the coupling order whose preparation window this chain is inside.
+ *
+ * @param v            Chain head (non-front engines answer nullptr).
+ * @param[out] at_anchor     True when the train is still executing the anchor order
+ *                           itself (i.e. the window has not been entered yet, but the
+ *                           anchor belongs to a valid window).
+ * @param[out] anchor_order  The anchor order, when one is found.
+ * @return The coupling order, or nullptr when no window applies.
+ */
+static const Order *R3RCouplePrepWindowOrder(const Train *v, bool *at_anchor, const Order **anchor_order, uint *here_out)
+{
+	if (at_anchor != nullptr) *at_anchor = false;
+	if (anchor_order != nullptr) *anchor_order = nullptr;
+	if (here_out != nullptr) *here_out = 0;
+	if (v == nullptr || !v->IsFrontEngine()) return nullptr;
+
+	const OrderList *const ol = v->GetEffectiveOrders();
+	if (ol == nullptr) return nullptr;
+	const uint num = ol->GetNumOrders();
+	if (num < 2) return nullptr;
+	const uint cur = v->cur_real_order_index;
+	if (cur >= num) return nullptr;
+
+	for (uint step = 1; step < num; step++) {
+		const VehicleOrderID cidx = static_cast<VehicleOrderID>((cur + step) % num);
+		const Order *const couple = ol->GetOrderAt(cidx);
+		if (couple == nullptr || !couple->IsType(OT_GOTO_COUPLE)) continue;
+		if (!couple->HasCouplePrepAnchor()) continue;
+		if (!R3RCouplePrepAnchorValid(ol, cidx)) continue;
+
+		const uint anchor = couple->GetCouplePrepAnchor();
+		const uint span = (cidx + num - anchor) % num; /* anchor -> coupling order */
+		const uint here = (cur + num - anchor) % num;  /* anchor -> current order */
+		if (here == 0) {
+			if (at_anchor != nullptr) *at_anchor = true;
+			if (anchor_order != nullptr) *anchor_order = ol->GetOrderAt(static_cast<VehicleOrderID>(anchor));
+			if (here_out != nullptr) *here_out = here;
+			return couple;
+		}
+		if (here < span) {
+			if (anchor_order != nullptr) *anchor_order = ol->GetOrderAt(static_cast<VehicleOrderID>(anchor));
+			if (here_out != nullptr) *here_out = here;
+			return couple;
+		}
+	}
+	return nullptr;
+}
+
+/**
+ * R3R (第 581 轮, 玩家 2026-12-11): is the moving front still standing on the tile
+ * the anchor order points at?
+ *
+ * 「点 A」必须按**物理位置**判，不能按订单索引判：车在锚点停稳后，锚点订单就被判完成并
+ * 推进到 X+1（`cur_real_order_index` 变 anchor+1），若扣住判据绑在索引上，它当场失效、
+ * 车就起步了 —— 这正是玩家报告的"提前配对失败后直接跳过等待配对状态"。
+ */
+static bool R3RCouplePrepFrontAtAnchorTile(const Train *v, const Order *anchor)
+{
+	if (v == nullptr || anchor == nullptr) return false;
+	const Train *const mf = v->GetMovingFront();
+	if (mf == nullptr) return false;
+	const TileIndex tile = mf->tile;
+	switch (anchor->GetType()) {
+		case OT_GOTO_STATION:
+		case OT_GOTO_WAYPOINT:
+			return IsRailStationTile(tile) && GetStationIndex(tile) == anchor->GetDestination().ToStationID();
+		case OT_GOTO_DEPOT:
+			return IsRailDepotTile(tile) && GetDepotIndex(tile) == anchor->GetDestination().ToDepotID();
+		default:
+			return false;
+	}
+}
+
+/**
+ * R3R (第 581 轮, 玩家口径 2026-12-11): 「两个点」模型的停住判据。
+ *
+ * 玩家明确：提前配对是**两个点**，不是一个区间 ——
+ *   - 点 A：X 与 X+1 之间（X 完成的那一刻），显式锚点带来的提前量；
+ *   - 点 B：前往挂接命令与它前一条之间，兜底/回滚点（没有显式锚点时点 A 就是它）。
+ *
+ * 本函数只负责**点 A**。中间段（X+1 … C-1）一律放行：
+ * 锁在中途丢失时车不回退、不就地停，继续开到点 B（= 挂接命令之前）再等 ——
+ * 这正是玩家说的"回滚到前往挂接命令前面再尝试配对"。点 B 由既有的
+ * R3RShouldWaitForCouplePair()（执行挂接命令期间无锁不许动）负责，无需新代码。
+ *
+ * 点 A 按锚点类型落地：车站走 R3RCouplePrepStationHold()（不发车）、
+ * 路点走 R3RTrainStopsAtWaypoint()（停在格末）、车库在这里判（车已进库才扣住，
+ * 还没进库必须放行，否则永远到不了锚点）。
+ */
+static bool R3RCouplePrepBlocksMovement(const Train *v)
+{
+	if (v == nullptr || !v->IsFrontEngine()) return false;
+	if (R3RGetCouplePairPartner(v) != nullptr) return false;
+
+	bool at_anchor = false;
+	const Order *anchor = nullptr;
+	uint here = 0;
+	if (R3RCouplePrepWindowOrder(v, &at_anchor, &anchor, &here) == nullptr) return false;
+	if (anchor == nullptr) return false;
+
+	/* here == 0：正在执行锚点订单 X。
+	 *   - 已在锚点目的地格上（等锁）⇒ 扣住；
+	 *   - 还在开往锚点的路上 ⇒ 放行，否则永远到不了点 A。 */
+	if (here == 0) {
+		if (R3RCouplePrepFrontAtAnchorTile(v, anchor)) return true;
+		/* 车库：整车已进库时也扣住（库内没有"目的地格"可站，用库轴判）。 */
+		return anchor->IsType(OT_GOTO_DEPOT) && v->track == TRACK_BIT_DEPOT;
+	}
+
+	/* here == 1：X 刚判完成、订单已推进到 X+1。这正是玩家报的缺口 ——
+	 * 之前判据绑在索引上（`at_anchor`），此刻当场失效，车就"直接跳过等待配对状态"。
+	 * 只要车还停在锚点目的地格且没动，就继续扣住：这就是"点 A 等待"本身。
+	 * 一旦车开动（离开该格或已有速度）立即放行，保证 skip 后不会死锁在这里。 */
+	if (here == 1) {
+		return v->cur_speed == 0 && R3RCouplePrepFrontAtAnchorTile(v, anchor);
+	}
+
+	/* here >= 2：已在中间段，一路开到点 B。 */
+	return false;
+}
+
+/**
+ * R3R (第 581 轮, C3/C4): the station order which is a preparation anchor must not
+ * be left until the pair lock exists -- "进入等待配对状态一律扣住不给发车".
+ * The train therefore keeps its OT_LEAVESTATION order and stands at the platform.
+ */
+static bool R3RCouplePrepStationHold(const Train *v)
+{
+	if (v == nullptr || !v->IsFrontEngine()) return false;
+	if (R3RGetCouplePairPartner(v) != nullptr) return false;
+
+	bool at_anchor = false;
+	const Order *anchor = nullptr;
+	if (R3RCouplePrepWindowOrder(v, &at_anchor, &anchor) == nullptr || !at_anchor) return false;
+	return anchor != nullptr && anchor->IsType(OT_GOTO_STATION);
+}
+
+/**
+ * R3R (第 581 轮): the waypoint order the train executes right now is a preparation
+ * anchor without a lock, so the front must stop at that waypoint (same shape as the
+ * pre-existing "waypoint directly before a coupling order" rule).
+ */
+static bool R3RCouplePrepAtWaypointAnchor(const Train *v)
+{
+	if (v == nullptr || R3RGetCouplePairPartner(v) != nullptr) return false;
+	bool at_anchor = false;
+	const Order *anchor = nullptr;
+	if (R3RCouplePrepWindowOrder(v, &at_anchor, &anchor) == nullptr || !at_anchor) return false;
+	return anchor != nullptr && anchor->IsType(OT_GOTO_WAYPOINT);
+}
+
+/**
+ * R3R (第 581 轮, C3/C4): the station order the train executes right now is a
+ * preparation anchor without a lock ⇒ it must really stop at the platform.
+ *
+ * Needed for "non-stop" station orders: without this the order is advanced on the
+ * very tick the front enters the station tile, so point A would never exist and the
+ * train would roll straight on. Only applies while this order is the anchor of a
+ * valid window, so ordinary non-stop orders keep their behaviour.
+ *
+ * Defined non-static because Order::ShouldStopAtStation() (order_cmd.cpp) asks it.
+ */
+bool R3RCouplePrepAtStationAnchor(const Train *v)
+{
+	if (v == nullptr || !v->IsFrontEngine() || R3RGetCouplePairPartner(v) != nullptr) return false;
+	bool at_anchor = false;
+	const Order *anchor = nullptr;
+	if (R3RCouplePrepWindowOrder(v, &at_anchor, &anchor) == nullptr || !at_anchor) return false;
+	return anchor != nullptr && anchor->IsType(OT_GOTO_STATION);
+}
+
+bool R3RTrainInCouplePrepWindow(const Vehicle *v)
+{
+	if (v == nullptr || v->type != VehicleType::Train) return false;
+	return R3RCouplePrepWindowOrder(Train::From(v->First()), nullptr, nullptr) != nullptr;
+}
+
 /**
  * R3R (第 321 轮, KI-499): 「配对锁建立之前不许起步」的唯一判据。
  *
@@ -13628,9 +13851,11 @@ static bool R3RShouldHoldForCouple(const Train *v)
 static bool R3RShouldWaitForCouplePair(const Train *v)
 {
 	if (v == nullptr || !v->IsFrontEngine()) return false;
-	if (!v->current_order.IsType(OT_GOTO_COUPLE)) return false;
-	if (v->track == TRACK_BIT_DEPOT) return false;
-	return R3RGetCouplePairPartner(v) == nullptr;
+	if (R3RGetCouplePairPartner(v) != nullptr) return false;
+	if (v->current_order.IsType(OT_GOTO_COUPLE)) return v->track != TRACK_BIT_DEPOT;
+	/* R3R (第 581 轮, D8): 提前配对窗口内没有锁时同样不许起步 —— 这是"回滚到
+	 * 挂接命令之前的状态"的落地方式：不动订单索引，就地停住并继续扫描。 */
+	return R3RCouplePrepBlocksMovement(v);
 }
 
 /** R3R (第 277 轮, KI-437 / F-437-D): 等待区路点栅栏的进程内状态。
@@ -16550,6 +16775,8 @@ public:
 		 * waiting consist. */
 		Train *v = this->v;
 		if (v->current_order.IsType(OT_LEAVESTATION)) {
+			/* R3R (第 581 轮): 本站是提前配对锚点时不许推进（C3/C4「一律扣住」）。 */
+			if (R3RCouplePrepStationHold(v)) return;
 			this->SwitchToNextOrder(false);
 			return;
 		}
@@ -16559,7 +16786,7 @@ public:
 			 * 车站命令必须完全停稳才允许把排程跳到挂接命令。loading 分支原本
 			 * 无条件推进（车头一进站台格就把目标改成等待车底，列车还在滑行就
 			 * 被引去挂车），这里只保留停止点标记、不推进。 */
-			if (R3RStationOrderHoldsForCouple(v)) {
+			if (R3RStationOrderHoldsForCouple(v) || R3RCouplePrepStationHold(v)) {
 				
 				return;
 			}
@@ -16601,7 +16828,7 @@ public:
 			if (v->current_order.IsType(OT_WAITING)) SetBit(state.flags, CTTLASF_STOP_FOUND);
 			/* R3R (R307-2, 第 307 轮): 同 loading 分支。站台格判据在车头刚进格
 			 * 那一 tick 就成立，若下一条是 GOTO_COUPLE，此处也必须等停稳。 */
-			if (R3RStationOrderHoldsForCouple(v)) {
+			if (R3RStationOrderHoldsForCouple(v) || R3RCouplePrepStationHold(v)) {
 				
 				return;
 			}
@@ -18781,6 +19008,14 @@ TryPathReserveResultFlags TryPathReserveWithResultFlags(Train *consist, bool mar
 	 * 不动；配对锁一建立判据即失效，车立刻正常开过去粘贴。 */
 	if (R3RShouldActAsWaitingForCouple(consist)) {
 		
+		return TPRRF_NONE;
+	}
+	/* R3R (第 581 轮, D8): a chain inside a "prepare the pairing early" window must
+	 * not book a route while it has no pair lock. The scan runs every tick in
+	 * R3REnsureCouplePair(); the moment the lock exists this gate opens and the chain
+	 * drives on towards its coupling order. Only the route is refused -- the tiles
+	 * under the chain stay protected and the coupling scan is untouched. */
+	if (R3RCouplePrepBlocksMovement(consist)) {
 		return TPRRF_NONE;
 	}
 	/* R3R (C4-3, round 272): a chain held on a pass-through waiting waypoint must not
@@ -24524,7 +24759,7 @@ static bool TrainLocoHandler(Train *consist, bool mode)
 		 * 放行去挂车 —— 正是「没完全停稳就跳排程」。这里就地刹停并保留
 		 * OT_LEAVESTATION 一 tick，下一 tick 速度为 0 时再正常放行。
 		 * 必须先于 current_order.Free()：不能产出 OT_NOTHING 的中间态。 */
-		if (R3RStationOrderHoldsForCouple(consist)) {
+		if (R3RStationOrderHoldsForCouple(consist) || R3RCouplePrepStationHold(consist)) {
 			
 			consist->cur_speed = 0;
 			consist->subspeed = 0;

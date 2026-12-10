@@ -4186,6 +4186,20 @@ STR_R3R_SCHEDULE_PUBLIC                                         :公开
 STR_R3R_SCHEDULE_PUBLIC_TOOLTIP                                 :{BLACK}允许其它公司把列车指向这份排程
 STR_R3R_SCHEDULE_UNNAMED                                        :未命名排程
 STR_R3R_SCHEDULE_RENAME_TITLE                                   :{BLACK}重命名排程
+STR_R3R_SCHEDULE_DELETE_IN_USE                                  :{WHITE}这份排程正被列车使用，无法删除
+STR_R3R_SCHEDULE_EDITOR_CAPTION                                 :{WHITE}排程编辑器
+STR_R3R_SCHEDULE_EDITOR_LIST_TOOLTIP                            :{BLACK}这份排程的命令。点一条命令即可选中它
+STR_R3R_SCHEDULE_EDITOR_EMPTY                                   :{BLACK}这份排程还没有命令。用「添加」插入一条
+STR_R3R_SCHEDULE_EDITOR_ADD                                     :添加
+STR_R3R_SCHEDULE_EDITOR_ADD_TOOLTIP                             :{BLACK}在选中的命令后面添加一条命令
+STR_R3R_SCHEDULE_EDITOR_DELETE                                  :删除
+STR_R3R_SCHEDULE_EDITOR_DELETE_TOOLTIP                          :{BLACK}删除选中的命令
+STR_R3R_SCHEDULE_EDITOR_DUPLICATE                               :复制
+STR_R3R_SCHEDULE_EDITOR_DUPLICATE_TOOLTIP                       :{BLACK}复制选中的命令
+STR_R3R_SCHEDULE_EDITOR_MOVE_UP                                 :上移
+STR_R3R_SCHEDULE_EDITOR_MOVE_UP_TOOLTIP                         :{BLACK}把选中的命令向前移动一位
+STR_R3R_SCHEDULE_EDITOR_MOVE_DOWN                               :下移
+STR_R3R_SCHEDULE_EDITOR_MOVE_DOWN_TOOLTIP                       :{BLACK}把选中的命令向后移动一位
 STR_ERROR_R3R_SCHEDULE_NAME_TAKEN                               :{WHITE}本存档里已有另一份排程使用这个名字
 
 STR_STATION_VIEW_EDIT_STATION_SIGN                              :{WHITE}编辑车站标志
@@ -4800,6 +4814,9 @@ STR_VEHICLE_STATUS_TRAIN_STOPPING_VEL                           :{RED}正在停�
 STR_VEHICLE_STATUS_TRAIN_NO_POWER                               :{RED}没有电力
 STR_VEHICLE_STATUS_TRAIN_STUCK                                  :{ORANGE}等待空余轨道
 STR_VEHICLE_STATUS_AIRCRAFT_TOO_FAR                             :{ORANGE}距离下一目的地过远
+STR_VEHICLE_STATUS_R3R_WAIT_COUPLE_PAIRED                       :{YELLOW}等待挂接（已配对）
+STR_VEHICLE_STATUS_R3R_WAIT_COUPLE_UNPAIRED                     :{YELLOW}等待挂接（未配对）
+STR_VEHICLE_STATUS_R3R_WAIT_CONSIST                             :{YELLOW}等待配对车底
 
 STR_VEHICLE_STATUS_HEADING_FOR_STATION_VEL                      :{LTBLUE}{1:VELOCITY} - 正前往 {0:STATION}
 STR_VEHICLE_STATUS_NO_ORDERS_VEL                                :{LTBLUE}没有目标，{VELOCITY}
@@ -4845,6 +4862,7 @@ STR_VEHICLE_INFO_RELIABILITY_BREAKDOWNS                         :{BLACK}可靠�
 
 STR_VEHICLE_INFO_BUILT_VALUE                                    :{LTBLUE}{ENGINE} {BLACK}建造年份：{LTBLUE}{NUM}{BLACK} 价值：{LTBLUE}{CURRENCY_LONG}
 STR_VEHICLE_INFO_NO_CAPACITY                                    :{BLACK}运载能力： {LTBLUE}无{STRING}
+STR_VEHICLE_INFO_NO_ENGINES                                     :{BLACK}没有机车 — 需要挂上一台机车才能运行
 STR_VEHICLE_INFO_CAPACITY                                       :{BLACK}容量：{LTBLUE}{CARGO_LONG}{STRING}
 STR_VEHICLE_INFO_CAPACITY_MULT                                  :{BLACK}容量：{LTBLUE}{CARGO_LONG}{STRING}（×{NUM}）
 STR_VEHICLE_INFO_CAPACITY_CAPACITY                              :{BLACK}运载能力：{LTBLUE}{CARGO_LONG}, {CARGO_LONG}{STRING}
@@ -4965,6 +4983,11 @@ STR_ORDER_COUPLE_TEMP_GROUP_NONE                                :无
 STR_ORDER_COUPLE_TEMP_GROUP_NAMED                               :分组 {NUM}
 STR_ORDER_COUPLE_TEMP_GROUP_SUFFIX                              :（挂接分组：{RAW_STRING}）
 STR_ORDER_COUPLE_TEMP_GROUP_TOOLTIP                             :{BLACK}执行这条命令期间临时加入的挂接分组：除了本段本来就有的分组，再额外拥有该分组，因此可以挂上属于它的车底；挂接成功后这个临时身份立即消失
+STR_ORDER_COUPLE_PREP_PAIR_BUTTON                               :{BLACK}提前配对
+STR_ORDER_COUPLE_PREP_PAIR_TOOLTIP                              :{BLACK}按下本按钮，再点列表里一条更早的「前往」命令。列车完成那条命令后就会停在那里尝试寻找挂接对象，而不是等到挂接命令开始才找。再按一次本按钮可取消
+STR_ORDER_COUPLE_PREP_PAIR_SUFFIX                               :{SPACE}（在命令 {NUM} 完成后等待配对）
+STR_ORDER_R3R_PREP_FOR_COUPLE_SUFFIX                            :{SPACE}（为命令 {NUM} 提前准备配对）
+STR_NEWS_ORDER_COUPLE_FAILED                                    :{WHITE}{VEHICLE} 无法挂接 {VEHICLE}
 
 # Order bottom buttons
 STR_ORDER_NON_STOP                                              :{BLACK}不停车
@@ -5770,6 +5793,7 @@ STR_ERROR_CAN_T_MODIFY_THIS_ORDER                               :不能修改此
 STR_ERROR_CAN_T_MOVE_THIS_ORDER                                 :不能移动这条命令……
 STR_ERROR_CAN_T_SKIP_ORDER                                      :不能跳过当前命令……
 STR_ERROR_CAN_T_SKIP_TO_ORDER                                   :不能跳转到选定的命令……
+STR_ERROR_CAN_T_SET_AS_FRONT_WAGON                              :无法把车厢链变成独立编组……
 STR_ERROR_CAN_T_COPY_SHARE_ORDER                                :载具无法前往所有站点
 STR_ERROR_CAN_T_ADD_ORDER                                       :载具无法前往车站
 STR_ERROR_CAN_T_ADD_ORDER_SHARED                                :一部共享此调度计划的载具无法前往该站

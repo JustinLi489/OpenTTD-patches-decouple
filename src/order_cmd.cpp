@@ -927,6 +927,120 @@ CargoMaskedStationIDVector OrderList::GetNextStoppingStation(const Vehicle *v, C
 	return CargoMaskedStationIDVector(cargo_mask, { next->GetDestination().ToStationID() });
 }
 
+/* ===================== R3R (第 581 轮): 提前配对锚点 =====================
+ *
+ * 语义见 order_base.h 的 HasCouplePrepAnchor() 注释。这里只放"编辑期"的判定与
+ * 维护：合法性、编辑后的重映射与失效清理。运行期（配对扫描、停住判据）在
+ * train_cmd.cpp。
+ *
+ * 玩家口径（2026-12-10）：
+ *  - D4：锚点只允许"前往"类命令（车站 / 路点 / 车库）；
+ *  - E2：锚点到挂接命令之间的区间**不允许**条件跳转；
+ *  - D4/D5：区间内不允许解挂、等挂、另一条挂接命令；
+ *  - D6：车库型挂接命令不支持提前配对；
+ *  - D2：锚点被删除 ⇒ 属性直接清空（不顺延到原位）；
+ *  - D3：移动/交换订单时锚点跟随它指向的那条命令。
+ */
+
+/** R3R (第 581 轮): may @p o be an anchor (a "go to ..." command)? */
+static bool R3RCouplePrepAnchorTypeAllowed(const Order *o)
+{
+	if (o == nullptr) return false;
+	return o->IsType(OT_GOTO_STATION) || o->IsType(OT_GOTO_WAYPOINT) || o->IsType(OT_GOTO_DEPOT);
+}
+
+/** R3R (第 581 轮): is @p o one of the order types forbidden inside the window? */
+static bool R3RCouplePrepAnchorForbidden(const Order *o)
+{
+	if (o == nullptr) return true;
+	return o->IsType(OT_DECOUPLE) || o->IsType(OT_WAIT_COUPLE) ||
+			o->IsType(OT_GOTO_COUPLE) || o->IsType(OT_CONDITIONAL);
+}
+
+bool R3RCouplePrepAnchorValid(const OrderList *list, VehicleOrderID couple_index, VehicleOrderID anchor_index)
+{
+	if (list == nullptr) return false;
+	const uint num = list->GetNumOrders();
+	if (num < 2) return false;
+	if (couple_index >= num || anchor_index >= num) return false;
+	if (couple_index == anchor_index) return false;
+
+	const Order *const couple = list->GetOrderAt(couple_index);
+	if (couple == nullptr || !couple->IsType(OT_GOTO_COUPLE)) return false;
+	/* R3R (D6): a depot-targeted coupling order has no platform line to anchor on. */
+	if (couple->GetCoupleIsDepot()) return false;
+
+	if (!R3RCouplePrepAnchorTypeAllowed(list->GetOrderAt(anchor_index))) return false;
+
+	/* Walk the *ring* from the anchor to the coupling order. Comparing indices
+	 * numerically would reject the perfectly normal case where the anchor sits at
+	 * the end of the list and the coupling order at the beginning. */
+	for (uint step = 1; step < num; step++) {
+		const VehicleOrderID idx = static_cast<VehicleOrderID>((anchor_index + step) % num);
+		if (idx == couple_index) return true;
+		if (R3RCouplePrepAnchorForbidden(list->GetOrderAt(idx))) return false;
+	}
+	return false;
+}
+
+bool R3RCouplePrepAnchorValid(const OrderList *list, VehicleOrderID couple_index)
+{
+	if (list == nullptr || couple_index >= list->GetNumOrders()) return false;
+	const Order *const couple = list->GetOrderAt(couple_index);
+	if (couple == nullptr || !couple->HasCouplePrepAnchor()) return false;
+	return R3RCouplePrepAnchorValid(list, couple_index, couple->GetCouplePrepAnchor());
+}
+
+void R3RRecalcCouplePrepAnchors(OrderList *list)
+{
+	if (list == nullptr) return;
+	const uint num = list->GetNumOrders();
+	for (uint i = 0; i < num; i++) {
+		const VehicleOrderID idx = static_cast<VehicleOrderID>(i);
+		Order *const o = list->GetOrderAt(idx);
+		if (o == nullptr || !o->IsType(OT_GOTO_COUPLE) || !o->HasCouplePrepAnchor()) continue;
+		if (!R3RCouplePrepAnchorValid(list, idx)) o->SetCouplePrepAnchor(INVALID_VEH_ORDER_ID);
+	}
+}
+
+VehicleOrderID R3RCouplePrepAnchorUser(const OrderList *list, VehicleOrderID index)
+{
+	if (list == nullptr) return INVALID_VEH_ORDER_ID;
+	const uint num = list->GetNumOrders();
+	for (uint i = 0; i < num; i++) {
+		const VehicleOrderID ci = static_cast<VehicleOrderID>(i);
+		if (ci == index) continue;
+		const Order *const o = list->GetOrderAt(ci);
+		if (o == nullptr || !o->HasCouplePrepAnchor()) continue;
+		if (o->GetCouplePrepAnchor() != index) continue;
+		if (!R3RCouplePrepAnchorValid(list, ci)) continue;
+		return ci;
+	}
+	return INVALID_VEH_ORDER_ID;
+}
+
+/**
+ * R3R (第 581 轮, D3): remap every stored anchor with the same index mapping the
+ * vehicles' cursors get, so an anchor keeps pointing at the command it named.
+ */
+static void R3RRemapCouplePrepAnchors(OrderList *list, VehicleOrderID from, VehicleOrderID to, uint16_t count)
+{
+	if (list == nullptr) return;
+	const uint num = list->GetNumOrders();
+	auto adjust = [&](VehicleOrderID idx) -> VehicleOrderID {
+		if (idx >= num) return idx;
+		if (idx >= from && idx < from + count) return static_cast<VehicleOrderID>(to + (idx - from));
+		if (idx > from && idx <= to) return static_cast<VehicleOrderID>(idx - count);
+		if (idx < from && idx >= to) return static_cast<VehicleOrderID>(idx + count);
+		return idx;
+	};
+	for (uint i = 0; i < num; i++) {
+		Order *const o = list->GetOrderAt(static_cast<VehicleOrderID>(i));
+		if (o == nullptr || !o->IsType(OT_GOTO_COUPLE) || !o->HasCouplePrepAnchor()) continue;
+		o->SetCouplePrepAnchor(adjust(o->GetCouplePrepAnchor()));
+	}
+}
+
 /**
  * Insert a new order into the order chain.
  * @param ins_order is the order to insert into the chain.
@@ -936,6 +1050,14 @@ void OrderList::InsertOrderAt(Order &&ins_order, VehicleOrderID index)
 {
 	if (index >= this->orders.size()) {
 		index = (VehicleOrderID)this->orders.size();
+	}
+
+	/* R3R (第 581 轮): every anchor at or behind the insertion point shifts with
+	 * its order, so an anchor keeps naming the same command (D3). */
+	for (Order &o : this->orders) {
+		if (!o.IsType(OT_GOTO_COUPLE) || !o.HasCouplePrepAnchor()) continue;
+		const VehicleOrderID anchor = o.GetCouplePrepAnchor();
+		if (anchor >= index) o.SetCouplePrepAnchor(static_cast<VehicleOrderID>(anchor + 1));
 	}
 
 	Order *new_order = &*this->orders.emplace(this->orders.begin() + index, std::move(ins_order));
@@ -957,6 +1079,9 @@ void OrderList::InsertOrderAt(Order &&ins_order, VehicleOrderID index)
 		if (bs->owner == OWNER_NONE) InvalidateWindowClassesData(WindowClass::StationList);
 	}
 
+	/* R3R (第 581 轮, D4/E2/D6): the insertion may have put a forbidden command into
+	 * a window, or moved the coupling order in front of its anchor. */
+	R3RRecalcCouplePrepAnchors(this);
 }
 
 
@@ -967,6 +1092,19 @@ void OrderList::InsertOrderAt(Order &&ins_order, VehicleOrderID index)
 void OrderList::DeleteOrderAt(VehicleOrderID index)
 {
 	if (index >= this->GetNumOrders()) return;
+
+	/* R3R (第 581 轮): an anchor naming the deleted order is dropped outright (D2:
+	 * "干脆清空属性"), every later anchor shifts back with its order (D3). Done on
+	 * the pre-delete coordinates, before the element goes away. */
+	for (Order &o : this->orders) {
+		if (!o.IsType(OT_GOTO_COUPLE) || !o.HasCouplePrepAnchor()) continue;
+		const VehicleOrderID anchor = o.GetCouplePrepAnchor();
+		if (anchor == index) {
+			o.SetCouplePrepAnchor(INVALID_VEH_ORDER_ID);
+		} else if (anchor > index) {
+			o.SetCouplePrepAnchor(static_cast<VehicleOrderID>(anchor - 1));
+		}
+	}
 
 	Order *to_remove = &(this->orders[index]);
 
@@ -982,6 +1120,10 @@ void OrderList::DeleteOrderAt(VehicleOrderID index)
 	to_remove->InvalidateGuiOnRemove();
 
 	this->orders.erase(this->orders.begin() + index);
+
+	/* R3R (第 581 轮): the shift above can make an anchor illegal (e.g. a forbidden
+	 * command now sits inside the window); validate the whole list. */
+	R3RRecalcCouplePrepAnchors(this);
 }
 
 /**
@@ -1005,6 +1147,11 @@ void OrderList::MoveOrders(VehicleOrderID from, VehicleOrderID to, uint16_t coun
 		const auto it = this->orders.begin();
 		std::rotate(it + to, it + from, it + from + count);
 	}
+
+	/* R3R (第 581 轮, D3): anchors follow the commands they name through the move,
+	 * with exactly the mapping CmdMoveOrder() gives the vehicles' cursors. */
+	R3RRemapCouplePrepAnchors(this, from, to, count);
+	R3RRecalcCouplePrepAnchors(this);
 }
 
 /**
@@ -2246,6 +2393,14 @@ CommandCost CmdSkipToOrder(DoCommandFlags flags, VehicleID veh_id, VehicleOrderI
 		v->UpdateRealOrderIndex();
 		v->cur_timetable_order_index = INVALID_VEH_ORDER_ID;
 
+		/* R3R (第 581 轮, 玩家口径 2026-12-11): 手动跳过**不需要**任何特殊处理。
+		 *
+		 * 提前配对是"两个点"（X 之后 = 点 A、挂接命令之前 = 点 B），停住判据只看车是否
+		 * 正站在点 A 上。skip 把 cur_real_order_index 挪到点 A 之后，车自然就不再停在那里，
+		 * 会按点 B 的兜底规则一直开到挂接命令前再等 —— 订单上的属性一字不动，
+		 * 下一圈跑到 X 时照常生效（"只这次放弃、设置保留"由模型本身保证）。
+		 * 反过来，若玩家 skip 回锚点本身，车就仍在点 A 上，继续等锁，同样符合预期。 */
+
 		/* R3R: discard the stale current order (e.g. a skipped GOTO_COUPLE whose
 		 * ProcessOrders never advances) so the next ProcessOrders tick loads the
 		 * newly selected order and updates the destination + vehicle view window. */
@@ -2753,7 +2908,7 @@ static CommandCost R3RModifyOrderHost(DoCommandFlags flags, R3ROrderHost &host, 
 				break;
 
 			case OT_GOTO_COUPLE:
-				if (mof != MOF_COUPLE_SIDE && mof != MOF_COUPLE_TEMP_GROUP) return CMD_ERROR;
+				if (mof != MOF_COUPLE_SIDE && mof != MOF_COUPLE_TEMP_GROUP && mof != MOF_COUPLE_PREP_PAIR) return CMD_ERROR;
 				break;
 
 			case OT_WAIT_COUPLE:
@@ -3125,6 +3280,21 @@ static CommandCost R3RModifyOrderHost(DoCommandFlags flags, R3ROrderHost &host, 
 			break;
 		}
 
+		case MOF_COUPLE_PREP_PAIR: {
+			/* R3R (第 581 轮): "在命令 X 完成后等待并尝试配对" 属性。data = X + 1，
+			 * 0 = 清除。属性挂在挂接命令自己身上（玩家 C6），锚点命令行只显示提示文本。
+			 * 车库型挂接不支持（D6）；锚点类型与区间禁则由 R3RCouplePrepAnchorValid()
+			 * 一次判完（D4 + E2）。 */
+			if (host.vtype != VehicleType::Train) return CMD_ERROR;
+			if (!order->IsType(OT_GOTO_COUPLE)) return CMD_ERROR;
+			if (order->GetCoupleIsDepot()) return CMD_ERROR;
+			if (data != 0) {
+				if (host.list == nullptr) return CMD_ERROR;
+				if (!R3RCouplePrepAnchorValid(host.list, sel_ord, static_cast<VehicleOrderID>(data - 1))) return CMD_ERROR;
+			}
+			break;
+		}
+
 		case MOF_R3R_STATION_SEPARATION: {
 			/* R3R (KI-575): the marker on a GOTO_STATION order turns the
 			 * "auto separation" on for the whole order list that contains it.
@@ -3271,6 +3441,15 @@ static CommandCost R3RModifyOrderHost(DoCommandFlags flags, R3ROrderHost &host, 
 
 			case MOF_COUPLE_TEMP_GROUP:
 				order->SetCoupleTempGroup(data == 0 ? INVALID_COUPLE_GROUP : CoupleGroupID(static_cast<uint16_t>(data - 1)));
+				break;
+
+			case MOF_COUPLE_PREP_PAIR:
+				/* R3R (第 581 轮): set / clear the "prepare pairing after order X"
+				 * attribute. The validity was already enforced above; the whole list is
+				 * re-validated so a stale anchor on another order cannot survive either. */
+				order->SetCouplePrepAnchor(data == 0 ? INVALID_VEH_ORDER_ID : static_cast<VehicleOrderID>(data - 1));
+				R3RRecalcCouplePrepAnchors(host.list);
+				if (v != nullptr) InvalidateVehicleOrder(v, VIWD_MODIFY_ORDERS);
 				break;
 
 			case MOF_R3R_STATION_SEPARATION: {
@@ -6016,6 +6195,9 @@ bool Order::ShouldStopAtStation(StationID last_station_visited, StationID statio
  */
 /* R3R: defined in train_cmd.cpp. */
 bool R3RTrainStopsAtWaypoint(const Train *v);
+/* R3R (第 581 轮): defined in train_cmd.cpp; true when this station order is the
+ * anchor of a "prepare the pairing early" window and the train still has no lock. */
+bool R3RCouplePrepAtStationAnchor(const Train *v);
 
 bool Order::ShouldStopAtStation(const Vehicle *v, StationID station, bool waypoint) const
 {
@@ -6035,6 +6217,14 @@ bool Order::ShouldStopAtStation(const Vehicle *v, StationID station, bool waypoi
 	if (waypoint && v->type == VehicleType::Train && this == &v->current_order &&
 			this->GetDestination().ToStationID() == station &&
 			R3RTrainStopsAtWaypoint(static_cast<const Train *>(v))) return true;
+
+	/* R3R (第 581 轮, C3/C4): 提前配对锚点所在的站台必须真的停车 —— 这就是"点 A"。
+	 * 对"不停站"的车站命令尤其必要：不拦的话车头进站那一 tick 订单就被推进，
+	 * 点 A 根本不存在，车会直接开过去。只有该订单确实是有效窗口的锚点时才生效，
+	 * 普通不停站命令逐字不变。 */
+	if (!waypoint && v->type == VehicleType::Train && this == &v->current_order &&
+			this->GetDestination().ToStationID() == station &&
+			R3RCouplePrepAtStationAnchor(static_cast<const Train *>(v))) return true;
 
 	return this->ShouldStopAtStation(v->last_station_visited, station, waypoint);
 }

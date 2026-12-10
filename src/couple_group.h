@@ -19,6 +19,8 @@
 #include <string>
 #include <vector>
 
+struct Order; ///< R3R (第 581 轮): 提前配对判据需要"未来那条挂接命令"的订单对象。
+
 struct OrderList;
 struct Train;
 struct Vehicle;
@@ -334,6 +336,22 @@ void R3RReleaseCouplePair(Train *v, [[maybe_unused]] const char *why);
  * @return whether the couple group whitelist and the order destination allow it.
  */
 bool R3RCoupleAllowedIgnoringPair(const Train *coupler, const Train *target);
+
+/**
+ * R3R (第 581 轮): same test, but judged against an explicitly given coupling order.
+ *
+ * While the "prepare pairing after order X" window runs, the train is *not*
+ * executing the GOTO_COUPLE order yet, so `coupler->current_order` still names the
+ * anchor. The pairing scan must nevertheless use the future coupling order's
+ * destination and temporary couple group -- otherwise it would accept a consist
+ * waiting at the anchor's station, or ignore the group whitelist entirely.
+ *
+ * @param coupler      The moving chain which wants to couple.
+ * @param target       The chain which is being coupled onto.
+ * @param couple_order The GOTO_COUPLE order which will be executed later; must not be nullptr.
+ * @return whether the couple group whitelist and that order's destination allow it.
+ */
+bool R3RCoupleAllowedIgnoringPair(const Train *coupler, const Train *target, const Order *couple_order);
 
 /**
  * R3R (KI-170): which couple group is the segment of \a v temporarily a member of?

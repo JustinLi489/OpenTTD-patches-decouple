@@ -322,7 +322,7 @@ void R3RClearCoupleGroupsOfSegment(Train *v)
  * (`#define cdecl __cdecl`) turn it into the calling convention keyword and the
  * file stops compiling with C2059 __cdecl. `coupler_decl` / `target_decl` it is.
  */
-bool R3RCoupleAllowedIgnoringPair(const Train *coupler, const Train *target)
+static bool R3RCoupleAllowedIgnoringPairOrder(const Train *coupler, const Train *target, const Order &order)
 {
 	if (coupler == nullptr || target == nullptr) return false;
 
@@ -346,7 +346,6 @@ bool R3RCoupleAllowedIgnoringPair(const Train *coupler, const Train *target)
 	 * reachability, so it no longer asks this question at all.)
 	 * Enforcing it here therefore keeps "the target the path was planned for" and
 	 * "the coupling that is finally executed" in agreement. */
-	const Order &order = coupler->current_order;
 	if (order.IsType(OT_GOTO_COUPLE)) {
 		const DestinationID dest = order.GetDestination();
 		if (order.GetCoupleIsDepot()) {
@@ -472,6 +471,18 @@ bool R3RCoupleAllowedIgnoringPair(const Train *coupler, const Train *target)
 	const bool compatible = R3RCoupleGroupMasksCompatible(coupler_groups, target_groups);
 	
 	return compatible;
+}
+
+bool R3RCoupleAllowedIgnoringPair(const Train *coupler, const Train *target)
+{
+	if (coupler == nullptr || target == nullptr) return false;
+	return R3RCoupleAllowedIgnoringPairOrder(coupler, target, coupler->current_order);
+}
+
+bool R3RCoupleAllowedIgnoringPair(const Train *coupler, const Train *target, const Order *couple_order)
+{
+	if (coupler == nullptr || target == nullptr || couple_order == nullptr) return false;
+	return R3RCoupleAllowedIgnoringPairOrder(coupler, target, *couple_order);
 }
 
 /**

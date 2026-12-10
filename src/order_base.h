@@ -1027,6 +1027,46 @@ public:
 	}
 
 	/**
+	 * R3R (第 581 轮): does this coupling order start pairing *early*?
+	 *
+	 * 玩家口径（2026-12-10）：「前往挂接」命令可以带一个属性，表示"在这条命令之前的
+	 * 某条命令 X 完成后就开始尝试建立配对锁，并把等挂列车的位置快照一起准备好"。
+	 * 属性存在挂接命令自己身上（不新建订单类型、不插入隐藏行），指向 X 的索引。
+	 *
+	 * 存储：xdata2 的低 16 位存 X + 1，0 = 没有该属性。xdata2 在此之前没有任何
+	 * OT_GOTO_COUPLE 使用者（见文件头 "xdata2 users" 清单），且它已经在存档里
+	 * （order_sl.cpp 的 XSLFI_ORDER_EXTRA_DATA），所以不需要新字段、不升存档版本。
+	 *
+	 * 合法性（顺序、区间禁则）由 R3RCouplePrepAnchorValid() 判定，这里只存取。
+	 * @pre IsType(OT_GOTO_COUPLE) for a meaningful answer.
+	 */
+	inline bool HasCouplePrepAnchor() const
+	{
+		return this->IsType(OT_GOTO_COUPLE) && this->GetXData2Low() != 0;
+	}
+
+	/**
+	 * R3R (第 581 轮): the order index this coupling order prepares its pairing after.
+	 * @pre IsType(OT_GOTO_COUPLE).
+	 * @return The anchor order index, or #INVALID_VEH_ORDER_ID when the attribute is absent.
+	 */
+	inline VehicleOrderID GetCouplePrepAnchor() const
+	{
+		const uint16_t raw = this->GetXData2Low();
+		return raw != 0 ? static_cast<VehicleOrderID>(raw - 1) : INVALID_VEH_ORDER_ID;
+	}
+
+	/**
+	 * R3R (第 581 轮): set (or clear) the "prepare pairing after order X" attribute.
+	 * @param anchor The anchor order index, or #INVALID_VEH_ORDER_ID to clear.
+	 * @pre IsType(OT_GOTO_COUPLE).
+	 */
+	inline void SetCouplePrepAnchor(VehicleOrderID anchor)
+	{
+		this->SetXData2Low(anchor == INVALID_VEH_ORDER_ID ? 0 : static_cast<uint16_t>(anchor + 1));
+	}
+
+	/**
 	 * Set variable we have to compare.
 	 * @param condition_variable The new variable to compare on.
 	 */
@@ -1952,6 +1992,67 @@ public:
 };
 
 void UpdateOrderUIOnDateChange();
+
+/* ===================== R3R (第 581 轮): 提前配对锚点 =====================
+ *
+ * 语义：一条 OT_GOTO_COUPLE 命令可以记一个"锚点" X（同一张表里的某条订单）。
+ * 列车跑完 X 之后、开到这条挂接命令之前，就进入「等待配对窗口」：
+ *   - 每 tick 跑一次配对扫描（用挂接命令自己的目的地 / 临时分组筛候选）；
+ *   - 没有配对锁就停住，不推进、不订路；
+ *   - 锁建立后照常开去挂接，快照随锁一起建立（无需单独处理）。
+ *
+ * 判定放在 order_cmd.cpp（编辑期校验）与 train_cmd.cpp（运行期），
+ * 这三个声明是两者的公共入口。
+ */
+
+/**
+ * R3R (第 581 轮): is @p couple_index allowed to use @p anchor as its prep anchor?
+ *
+ * 由玩家拍板的口径（D4 + E2 + D6）：
+ *  - 锚点必须是"前往"类命令：车站 / 路点 / 车库；
+ *  - 沿**环**从锚点的下一条走到挂接命令的前一条，不得出现解挂、等挂、
+ *    另一条挂接命令、条件跳转；
+ *  - 挂接命令本身不得是车库型（`GetCoupleIsDepot()`）；
+ *  - 环距离必须 >= 1。
+ *
+ * @param list          The order list both indices belong to.
+ * @param couple_index  Index of the OT_GOTO_COUPLE order.
+ * @param anchor_index  Candidate anchor index.
+ * @return True when the anchor is legal for that coupling order.
+ */
+bool R3RCouplePrepAnchorValid(const OrderList *list, VehicleOrderID couple_index, VehicleOrderID anchor_index);
+
+/**
+ * R3R (第 581 轮): is the anchor stored on @p couple_index still legal?
+ * Same rules as above, reading the index out of the order itself.
+ */
+bool R3RCouplePrepAnchorValid(const OrderList *list, VehicleOrderID couple_index);
+
+/**
+ * R3R (第 581 轮): re-validate every stored anchor of @p list, clearing the ones
+ * which an edit has invalidated (deleted anchor order, forbidden order moved in
+ * between, coupling order turned into a depot target, ...).
+ *
+ * Must be called after any structural edit of the list (insert / delete / move).
+ */
+void R3RRecalcCouplePrepAnchors(OrderList *list);
+
+/**
+ * R3R (第 581 轮): find the coupling order whose prep anchor is @p index.
+ * Used by the order list drawing to append "为命令M 提前准备配对" to the anchor row.
+ * @return The coupling order index, or #INVALID_VEH_ORDER_ID when no order anchors there.
+ */
+VehicleOrderID R3RCouplePrepAnchorUser(const OrderList *list, VehicleOrderID index);
+
+/**
+ * R3R (第 581 轮): is this train (any car of the chain) currently inside a
+ * "prepare the coupling early" window, i.e. past its anchor order and not yet at
+ * the coupling order? Defined in train_cmd.cpp; used by the vehicle status text.
+ * @param v Any vehicle; non-train types and non-front engines answer false.
+ */
+bool R3RTrainInCouplePrepWindow(const Vehicle *v);
+
+
 
 /**
  * R3R (KI-541): is the order at @p index part of an "air" range?

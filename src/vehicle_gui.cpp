@@ -4693,6 +4693,36 @@ public:
 			AppendStringWithArgsInPlace(buffer, AdjustVehicleViewVelocityStringID(str), args);
 		};
 
+		/* R3R (第 581 轮, D7): 配对相关的黄色状态文本。
+		 *   - 被动方（等挂列车）：只要订单是"等待挂接"就始终显示，分已配对 / 未配对；
+		 *   - 主动方：没有锁且已停住时显示"等待配对车底"。涵盖两种等锁位置：
+		 *     ① 提前配对窗口内（锚点之后、挂接命令之前）；
+		 *     ② 正在执行挂接命令本身（锚点未设置，或窗口已走完）。
+		 *     ② 是玩家 2026-12-10 反馈的缺口：车在执行"前往挂接"命令原地等车底时，
+		 *     原生文本给的是蓝色的"前往 XX 车站 / 0 km/h"，读起来像还在正常行驶。
+		 * 必须早于下面的 Stuck 分支：窗口内拒绝订路会让列车被标成 Stuck，那条
+		 * "等待空余轨道"会把这里的文本盖掉（与 KI-719 的假警告同源）。
+		 * 崩溃 / 故障 / 玩家停止（红色 Stopped）仍然优先，故这里先排除它们。 */
+		if (v->type == VehicleType::Train) {
+			const Train *const r3r_head = Train::From(v->First());
+			if (r3r_head != nullptr && !r3r_head->vehstatus.Test(VehState::Crashed) &&
+					r3r_head->breakdown_ctr != 1 && !r3r_head->vehstatus.Test(VehState::Stopped) &&
+					!r3r_head->flags.Any(VehicleRailFlagsIsBroken)) {
+				if (r3r_head->current_order.IsType(OT_WAIT_COUPLE)) {
+					AppendStringInPlace(buffer, R3RGetCouplePairPartner(r3r_head) != nullptr
+							? STR_VEHICLE_STATUS_R3R_WAIT_COUPLE_PAIRED
+							: STR_VEHICLE_STATUS_R3R_WAIT_COUPLE_UNPAIRED);
+					return buffer.to_string();
+				}
+				const bool r3r_waiting_spot = r3r_head->current_order.IsType(OT_GOTO_COUPLE) ||
+						R3RTrainInCouplePrepWindow(r3r_head);
+				if (r3r_head->cur_speed == 0 && R3RGetCouplePairPartner(r3r_head) == nullptr && r3r_waiting_spot) {
+					AppendStringInPlace(buffer, STR_VEHICLE_STATUS_R3R_WAIT_CONSIST);
+					return buffer.to_string();
+				}
+			}
+		}
+
 		if (v->vehstatus.Test(VehState::Crashed)) {
 			AppendStringInPlace(buffer, STR_VEHICLE_STATUS_CRASHED);
 		} else if ((v->breakdown_ctr == 1 || (v->type == VehicleType::Train && Train::From(v)->flags.Any(VehicleRailFlagsIsBroken))) && !mouse_over_start_stop) {

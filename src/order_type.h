@@ -387,6 +387,7 @@ enum ModifyOrderFlags : uint8_t {
 	MOF_R3R_STATION_SEPARATION, ///< R3R: toggle the "自动调节班次" (automatic separation) marker of a station order.
 	MOF_R3R_WAIT_DISPATCH, ///< R3R: toggle the "等待分配" (wait for a dispatch pool schedule) marker of a station order.
 	MOF_R3R_STOP_AT_STATION, ///< R3R: toggle the "到达后停止" (stop at the station until started again) marker of a station order.
+	MOF_COUPLE_PREP_PAIR, ///< R3R (第 581 轮): set/clear the "在命令 X 完成后等待并尝试配对" attribute of a GOTO_COUPLE order. data = X + 1, 0 = clear.
 	MOF_END
 };
 

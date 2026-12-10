@@ -4817,6 +4817,9 @@ STR_VEHICLE_STATUS_TRAIN_STOPPING_VEL                           :{RED}{VELOCITY}
 STR_VEHICLE_STATUS_TRAIN_NO_POWER                               :{RED}No power
 STR_VEHICLE_STATUS_TRAIN_STUCK                                  :{ORANGE}Waiting for free path
 STR_VEHICLE_STATUS_AIRCRAFT_TOO_FAR                             :{ORANGE}Too far to next destination
+STR_VEHICLE_STATUS_R3R_WAIT_COUPLE_PAIRED                       :{YELLOW}Waiting for coupling (paired)
+STR_VEHICLE_STATUS_R3R_WAIT_COUPLE_UNPAIRED                     :{YELLOW}Waiting for coupling (unpaired)
+STR_VEHICLE_STATUS_R3R_WAIT_CONSIST                             :{YELLOW}Waiting for a consist to pair with
 
 STR_VEHICLE_STATUS_HEADING_FOR_STATION_VEL                      :{LTBLUE}{1:VELOCITY} - Heading for {0:STATION}
 STR_VEHICLE_STATUS_NO_ORDERS_VEL                                :{LTBLUE}{VELOCITY} - No orders
@@ -4982,6 +4985,10 @@ STR_ORDER_COUPLE_TEMP_GROUP_SEL                                 :{BLACK}Temporar
 STR_ORDER_COUPLE_TEMP_GROUP_NONE                                :None
 STR_ORDER_COUPLE_TEMP_GROUP_NAMED                               :Group {NUM}
 STR_ORDER_COUPLE_TEMP_GROUP_SUFFIX                              : (group: {RAW_STRING})
+STR_ORDER_COUPLE_PREP_PAIR_BUTTON                               :{BLACK}Pair early
+STR_ORDER_COUPLE_PREP_PAIR_TOOLTIP                              :{BLACK}Press this, then click an earlier "go to" order in the list. The train will wait there and look for its coupling partner as soon as that order is done, instead of only when the coupling order starts. Press the button again to clear it.
+STR_ORDER_COUPLE_PREP_PAIR_SUFFIX                               :{SPACE}(pairing after order {NUM})
+STR_ORDER_R3R_PREP_FOR_COUPLE_SUFFIX                            :{SPACE}(pairing for order {NUM})
 STR_ORDER_COUPLE_TEMP_GROUP_TOOLTIP                             :{BLACK}Couple group this train temporarily joins while it runs this order, on top of the groups its segment really belongs to. It couples onto that group's stock and loses the temporary membership once the coupling succeeded.
 
 # Order bottom buttons

@@ -57,6 +57,7 @@ enum OrderWidgets : WidgetID {
 	WID_O_R3R_YARD,                  ///< R3R: choose the destination yard of a station order (whole station, or any yard of the destination station).
 	WID_O_COUPLE_SIDE,               ///< R3R: choose which side of the coupled train to attach to (front = [this][target], rear = [target][this]).
 	WID_O_COUPLE_TEMP_GROUP,         ///< R3R: choose the couple group a GOTO_COUPLE order temporarily joins while it runs.
+	WID_O_COUPLE_PREP_PAIR,          ///< R3R (round 581): mark a coupling order to start looking for its pair after an earlier order.
 	WID_O_R3R_SEPARATION,            ///< R3R: toggle the auto separation marker of a station order (KI-575).
 	WID_O_SEL_COND_VALUE,            ///< Widget for conditional value or conditional cargo type.
 	WID_O_SEL_COND_AUX,              ///< Widget for auxiliary conditional cargo type. WID_O_SEL_COND_AUX... IDs must be sequential.

@@ -1697,6 +1697,21 @@ void DrawOrderString(const Vehicle *v, const Order *order, int order_index, int 
 	 * The closing marker belongs to the range but is not itself a placeholder. */
 	if (air_range && !order->IsType(OT_COUPLE_END)) AppendStringInPlace(line, STR_ORDER_R3R_AUTO_FILLED);
 
+	/* R3R (第 581 轮): 提前配对的两个提示后缀。
+	 *  - 挂接命令那行：在命令 N 完成后等待配对；
+	 *  - 锚点那行：为命令 M 提前准备配对。
+	 * 序号就是列表左侧显示的那个数字（STR_ORDER_INDEX 画的 order_index + 1）。 */
+	if (list != nullptr) {
+		if (order->HasCouplePrepAnchor() && R3RCouplePrepAnchorValid(list, static_cast<VehicleOrderID>(order_index))) {
+			AppendStringInPlace(line, STR_ORDER_COUPLE_PREP_PAIR_SUFFIX, order->GetCouplePrepAnchor() + 1);
+		} else {
+			const VehicleOrderID prep_user = R3RCouplePrepAnchorUser(list, static_cast<VehicleOrderID>(order_index));
+			if (prep_user != INVALID_VEH_ORDER_ID) {
+				AppendStringInPlace(line, STR_ORDER_R3R_PREP_FOR_COUPLE_SUFFIX, prep_user + 1);
+			}
+		}
+	}
+
 	int edge = DrawString(rtl ? left : middle, rtl ? middle : right, y, line, colour);
 	line.clear();
 
@@ -2026,6 +2041,7 @@ private:
 		/* WID_O_SEL_TOP_RIGHT */
 		DP_RIGHT_EMPTY     = 0, ///< Display an empty panel in the right button of the top row of the train/rv order window.
 		DP_RIGHT_REFIT     = 1, ///< Display 'refit' in the right button of the top  row of the train/rv order window.
+		DP_RIGHT_COUPLE_PREP = 2, ///< R3R (第 581 轮): display the "pair early" button of a station-targeted coupling order.
 
 		/* WID_O_SEL_TOP_YARD (R3R) */
 		DP_YARD_EMPTY       = 0, ///< R3R: no yard button (not a train station order).
@@ -2087,6 +2103,9 @@ private:
 	VehicleOrderID order_over = INVALID_VEH_ORDER_ID; ///< Order over which another order is dragged, \c INVALID_VEH_ORDER_ID if none.
 	OrderPlaceObjectState goto_type = OPOS_NONE;
 	bool goto_couple_mode = false; ///< The pick-station tool was started from the "Go to and couple" button.
+	/** R3R (第 581 轮): the coupling order whose "提前尝试配对" button was pressed and which
+	 *  now waits for the player to pick the anchor order from the list. */
+	VehicleOrderID couple_prep_armed = INVALID_VEH_ORDER_ID;
 	Scrollbar *vscroll = nullptr;
 	bool can_do_refit = false;     ///< Vehicle chain can be refitted in depot.
 	bool can_do_autorefit = false; ///< Vehicle chain can be auto-refitted.
@@ -3045,7 +3064,11 @@ public:
 						set_top_plane(train_row_sel, DP_GROUNDVEHICLE_ROW_NORMAL);
 						set_top_plane(left_sel, SZSP_NONE);
 						set_top_plane(middle_sel, SZSP_NONE);
-						set_top_plane(right_sel, SZSP_NONE);
+						/* R3R (第 581 轮): 车站型挂接命令把右侧空槽让给「提前尝试配对」按钮
+						 * （平面 2）；等待挂接命令与车库型挂接命令仍然整行留给分组下拉（D6）。 */
+						const bool r3r_prep_slot = order != nullptr && order->IsType(OT_GOTO_COUPLE) &&
+								!order->GetCoupleIsDepot() && this->vehicle->type == VehicleType::Train;
+						set_top_plane(right_sel, r3r_prep_slot ? DP_RIGHT_COUPLE_PREP : SZSP_NONE);
 					}
 					this->DisableWidget(WID_O_NON_STOP);
 					show_non_stop(false);
@@ -3304,6 +3327,8 @@ public:
 						set_top_plane(train_row_sel, DP_GROUNDVEHICLE_ROW_NORMAL);
 						set_top_plane(left_sel, DP_LEFT_LOAD);
 						set_top_plane(middle_sel, DP_MIDDLE_UNLOAD);
+						/* R3R (第 581 轮): 挂接命令的「提前尝试配对」按钮由上面的
+						 * OT_GOTO_COUPLE 分支负责；其它订单类型右侧是空面板。 */
 						set_top_plane(right_sel, DP_RIGHT_EMPTY);
 						this->DisableWidget(WID_O_NON_STOP);
 						show_non_stop(false);
@@ -3313,6 +3338,16 @@ public:
 					this->DisableWidget(WID_O_REFIT_DROPDOWN);
 					break;
 			}
+		}
+
+		/* R3R (第 581 轮): 「提前尝试配对」按钮的按下态。
+		 *  - 按下（armed）：正在等玩家从列表里点一条命令当锚点；
+		 *  - 保持按下：这条挂接命令已经带有提前配对属性。
+		 * 只在该槽位真的显示时才碰它 —— 隐藏的 widget 不在窗口查找表里。 */
+		if (this->IsWidgetActiveInLayout(WID_O_COUPLE_PREP_PAIR)) {
+			this->SetWidgetDisabledState(WID_O_COUPLE_PREP_PAIR, false);
+			this->SetWidgetLoweredState(WID_O_COUPLE_PREP_PAIR,
+					this->couple_prep_armed == sel || (order != nullptr && order->HasCouplePrepAnchor()));
 		}
 
 		/* R3R: the refit drop-down doubles as the segment-boundary selector of a
@@ -3413,7 +3448,10 @@ public:
 			/* Don't draw anything if it extends past the end of the window. */
 			if (!this->vscroll->IsVisible(i)) break;
 
-			DrawOrderString(this->vehicle, order, i, y, i == this->selected_order, false, ir.left, middle, ir.right);
+			/* R3R (第 581 轮): pass the order list so the "提前配对" suffixes can be drawn on
+			 * the coupling order and on its anchor. */
+			DrawOrderString(this->vehicle, order, i, y, i == this->selected_order, false, ir.left, middle, ir.right,
+					this->vehicle->type, this->vehicle->GetEffectiveOrders(), this->vehicle->owner);
 			y += line_height;
 
 			i++;
@@ -3752,6 +3790,18 @@ public:
 
 				VehicleOrderID sel = this->GetOrderFromPt(pt.y);
 
+				/* R3R (第 581 轮): 处于"挑锚点"状态时，这一击指定的是锚点命令，
+				 * 不再当作选中 / 拖动处理。 */
+				if (this->couple_prep_armed != INVALID_VEH_ORDER_ID) {
+					const VehicleOrderID armed = this->couple_prep_armed;
+					this->couple_prep_armed = INVALID_VEH_ORDER_ID;
+					if (sel < this->GetNumOrdersOfHost()) {
+						this->ModifyOrder(armed, MOF_COUPLE_PREP_PAIR, static_cast<uint16_t>(sel + 1));
+					}
+					this->UpdateButtonState();
+					break;
+				}
+
 				if (_ctrl_pressed && sel < this->GetNumOrdersOfHost()) {
 					TileIndex xy = this->GetOrder(sel)->GetLocation(this->vehicle);
 					if (xy == INVALID_TILE) xy = this->GetOrder(sel)->GetAuxiliaryLocation(_shift_pressed);
@@ -3833,6 +3883,24 @@ public:
 					SetObjectToPlaceWnd(SPR_CURSOR_MOUSE, PAL_NONE, HT_DRAG, this);
 				}
 
+				break;
+			}
+
+			case WID_O_COUPLE_PREP_PAIR: {
+				/* R3R (第 581 轮): 按下 = 进入"挑一条命令当锚点"的状态；再按一次取消；
+				 * 已经设置过就先清空（等同「取消提前配对」）。 */
+				const VehicleOrderID sel_idx = this->OrderGetSel();
+				const Order *const prep_order = this->GetOrder(sel_idx);
+				if (prep_order == nullptr || !prep_order->IsType(OT_GOTO_COUPLE) || prep_order->GetCoupleIsDepot()) break;
+				if (this->couple_prep_armed == sel_idx) {
+					this->couple_prep_armed = INVALID_VEH_ORDER_ID;
+				} else if (prep_order->HasCouplePrepAnchor()) {
+					this->couple_prep_armed = INVALID_VEH_ORDER_ID;
+					this->ModifyOrder(sel_idx, MOF_COUPLE_PREP_PAIR, 0);
+				} else {
+					this->couple_prep_armed = sel_idx;
+				}
+				this->UpdateButtonState();
 				break;
 			}
 
@@ -5257,6 +5325,9 @@ static constexpr std::initializer_list<NWidgetPart> _nested_orders_train_widgets
 					NWidget(WWT_PANEL, Colours::Grey), SetMinimalSize(60, 12), SetFill(1, 0), SetResize(1, 0), EndContainer(),
 					NWidget(NWID_BUTTON_DROPDOWN, Colours::Grey, WID_O_REFIT_DROPDOWN), SetMinimalSize(60, 12), SetFill(1, 0),
 															SetStringTip(STR_ORDER_REFIT_AUTO, STR_ORDER_REFIT_AUTO_TOOLTIP), SetResize(1, 0),
+					/* R3R (第 581 轮): "提前尝试配对" of a station-targeted coupling order. */
+					NWidget(WWT_TEXTBTN, Colours::Grey, WID_O_COUPLE_PREP_PAIR), SetMinimalSize(60, 12), SetFill(1, 0),
+															SetStringTip(STR_ORDER_COUPLE_PREP_PAIR_BUTTON, STR_ORDER_COUPLE_PREP_PAIR_TOOLTIP), SetResize(1, 0),
 				EndContainer(),
 				/* R3R: extra top-row dropdown. Plane 1 = destination yard of a rail
 				 * station order (GOTO_STATION). Plane 2 = couple group of a coupling
@@ -5655,6 +5726,9 @@ private:
 	bool placing_departure_via = false; ///< Picking the station of a "departures via" label.
 	bool placing_conditional = false;   ///< Waiting for the row a new conditional jump targets.
 	bool placing_conditional_retarget = false; ///< Waiting for the new jump target of the selected conditional.
+	/** R3R (第 581 轮): the coupling order whose "提前尝试配对" button was pressed here and which
+	 *  now waits for the player to pick the anchor order from the list. */
+	VehicleOrderID couple_prep_armed = INVALID_VEH_ORDER_ID;
 
 	/** Numeric entry ids used by ShowQueryString() in this window; negative so they never clash
 	 *  with a widget number. */
@@ -5750,6 +5824,10 @@ private:
 		this->SetWidgetDisabledState(WID_O_COUPLE_TEMP_GROUP, true);
 		this->SetWidgetDisabledState(WID_O_R3R_YARD, true);
 		this->SetWidgetDisabledState(WID_O_R3R_SEPARATION, true);
+		/* R3R (第 581 轮): the "pair early" button is only offered for a non-depot coupling
+		 * order; it starts greyed out like every other vehicle-less control. */
+		this->SetWidgetDisabledState(WID_O_COUPLE_PREP_PAIR, true);
+		this->SetWidgetLoweredState(WID_O_COUPLE_PREP_PAIR, false);
 		/* R3R (第 427 轮, KI-617): the label text row only applies to a text label order, the
 		 * departure board row only to a departures board label. */
 		this->SetWidgetDisabledState(WID_O_TEXT_LABEL, true);
@@ -5813,6 +5891,14 @@ private:
 					if (order->GetCoupleIsDepot()) {
 						this->SetWidgetDisabledState(WID_O_COUPLE_SIDE, false);
 						this->SetWidgetLoweredState(WID_O_COUPLE_SIDE, order->GetCoupleSide() == OCS_REAR);
+					} else {
+						/* R3R (第 581 轮): "提前尝试配对" lives in the right-hand slot of a
+						 * station-targeted coupling order (plane 2 of WID_O_SEL_TOP_RIGHT); a
+						 * depot-targeted one does not support it (D6). */
+						right = 2;
+						this->SetWidgetDisabledState(WID_O_COUPLE_PREP_PAIR, false);
+						this->SetWidgetLoweredState(WID_O_COUPLE_PREP_PAIR,
+								this->couple_prep_armed == this->selected || order->HasCouplePrepAnchor());
 					}
 					break;
 
@@ -6080,7 +6166,10 @@ public:
 		for (int i = this->vscroll->GetPosition(); i < ol->GetNumOrders() && y + line_height <= ir.bottom; i++) {
 			const Order *order = ol->GetOrderAt(i);
 			if (order == nullptr) break;
-			DrawOrderString(nullptr, order, i, y, i == this->selected, false, ir.left, middle, ir.right, this->vtype);
+			/* R3R (第 581 轮): same as the orders window -- the schedule is the list to search
+			 * for the "提前配对" anchor. */
+			DrawOrderString(nullptr, order, i, y, i == this->selected, false, ir.left, middle, ir.right, this->vtype,
+					this->GetSchedule(), this->GetCompany());
 			y += line_height;
 		}
 	}
@@ -6113,6 +6202,22 @@ public:
 				if (this->placing_conditional_retarget) {
 					if (valid_row) this->ModifySelectedOrder(MOF_COND_DESTINATION, static_cast<uint16_t>(row));
 					this->CancelPlacingGoto();
+					break;
+				}
+
+				/* R3R (第 581 轮): while "提前尝试配对" is armed, this click names the anchor
+				 * order. The attribute lives on the coupling order, so the selection is moved
+				 * back to it before the command is posted. */
+				if (this->couple_prep_armed != INVALID_VEH_ORDER_ID) {
+					const VehicleOrderID armed = this->couple_prep_armed;
+					this->couple_prep_armed = INVALID_VEH_ORDER_ID;
+					if (valid_row) {
+						this->selected = armed;
+						this->ModifySelectedOrder(MOF_COUPLE_PREP_PAIR, static_cast<uint16_t>(row + 1));
+					}
+					this->UpdateParameterWidgets();
+					this->UpdateButtonStates();
+					this->SetDirty();
 					break;
 				}
 
@@ -6177,6 +6282,24 @@ public:
 				int selected;
 				DropDownList list = CoupleSideDropDownList(order, selected);
 				ShowDropDownList(this, std::move(list), selected, WID_O_COUPLE_SIDE, 0, {}, DDSF_SHARED);
+				break;
+			}
+
+			case WID_O_COUPLE_PREP_PAIR: {
+				/* R3R (第 581 轮): press = arm and pick the anchor order from the list; press again
+				 * to disarm; pressing on an order which already has the attribute clears it. */
+				const Order *const prep_order = this->GetSelectedOrder();
+				if (prep_order == nullptr || !prep_order->IsType(OT_GOTO_COUPLE) || prep_order->GetCoupleIsDepot()) break;
+				if (this->couple_prep_armed == this->selected) {
+					this->couple_prep_armed = INVALID_VEH_ORDER_ID;
+				} else if (prep_order->HasCouplePrepAnchor()) {
+					this->couple_prep_armed = INVALID_VEH_ORDER_ID;
+					this->ModifySelectedOrder(MOF_COUPLE_PREP_PAIR, 0);
+				} else {
+					this->couple_prep_armed = static_cast<VehicleOrderID>(this->selected);
+				}
+				this->UpdateParameterWidgets();
+				this->SetDirty();
 				break;
 			}
 
