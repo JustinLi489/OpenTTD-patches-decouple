@@ -32736,3 +32736,48 @@ tick 探针不会触发；要么用 `R3R_UNPAUSE` 这类开关，要么让玩家
 
 玩家原话「我口误了，把 1.1.1 说成了 1.0.1」⇒ 本次联机测试用的是 **R3R-v1.1.1**。
 日志里 5 份 `R3R-v1.1.1 (0)`；另 3 份为 `R3R-v1.1.0-4-g8c9985d45-m`（旧测试版，含已删探针）。
+
+---
+
+## 第 580 轮续：双头链合链失败（已修，玩家实测通过）
+
+### 第 580 轮 · **KI-824：段尾的「假双头」身份不跟链尾角色走 ⇒ 双头链永远合不上（已修）**
+
+- **玩家对照试验**：铰接式链能合链；**双头链永远合不上**。
+- **实测证据**（临时诊断，已删除）：
+  ```
+  DH front=218 frontEngine=1 frontMulti=1 frontFake=0
+     rear=219  rearEngine=0  rearMulti=1  rearFake=0  rearIsRear=1
+     adjacent=0 inSeg=1
+  TCFAIL why=cand3-head-not-engine × 73；merged=1 出现 0 次
+  ```
+- **根因**：`TryTrainCouple()` 的候选 2/3 会逻辑翻 v，把**链尾**提升为链头，而
+  `:11714` / `:11757` 的守卫要求新链头 `IsEngine()`。双头的后半台原生没有 engine 位；
+  `SetSegmentTailFakeEngine()`（只由 `CmdMakeSegment()` 调用）只在"设段那一刻"给身份，
+  而 `R3RFlipChainBySegments()` 迁移 `SegmentBack` 时**不搬这个身份** —— 整链倒置后
+  链尾换成另一半台，身份留在旧车上。
+- **修法**：新增 `R3RNormaliseSegmentTailEngineIdentity()`，把"带 `SegmentBack` 的那一节"
+  与"engine 位 + `FakeDualHead`"对齐（不是 `SegmentBack` 的 `FakeDualHead` 撤销）。
+  四处调用：`R3RFlipChainBySegments()` 末尾、`R3RUndoLogicalFlip()`、`Couple()` 提交点。
+  必须与 `SetSegmentTailFakeEngine()` 同序（先补身份，后 `ConsistChanged`）。
+  `NormaliseDualHeads()` 按玩家要求未改动。
+- **状态**：已修 + 已编译，**玩家手操实测通过**。
+
+### 第 580 轮 · 回归审查：KI-813 曾丢失（已补回）
+
+- **发现**：`0ab9374217` 的提交说明写了 KI-813 的两处修复，但实际 diff 里**没有** ——
+  本会话中途一次 `git checkout -- src/train_cmd.cpp` 撤销临时探针时把它们一起撤了。
+- **已补**：`25a0309583` 重新应用（`orphan` 支先离环 + 去掉 `shared &&`）。
+- **教训**：`git checkout -- <file>` 会丢掉该文件全部未提交的功能改动，不能用来"只撤探针"。
+
+### 第 580 轮 · 已知保留风险（未改码，需实际游玩观察）
+
+1. **快照不跟随"车底换到另一条到发线"**：`R3RRefreshCoupleSnapTile()` 只在快照为空时补齐；
+   若等待车底被移到同站另一排，挂接会 `found=0` 一直等。可达性低。
+2. **存档/校验和变化**：`R3VP` 新增 `couple_snap_tile`；校验和新增标记 `0x30`
+   ⇒ **本版本与 v1.1.1 不能混版本联机**（会立即失步）。旧存档可正常读入。
+3. **合链失败时标 Stuck 可能触发自动掉头**：约 `wait_for_pbs_path * DAY_TICKS` tick 后
+   若 `reverse_at_signals` 开启，机车可能自行掉头重试。KI-824 修好后该路径已少见。
+   若不希望掉头，可改为只清链头速度、不标 Stuck。
+4. **`NormaliseDualHeads()` 未改**：KI-824 让链尾拿到 engine 位后，其 `:3807` 早退守卫
+   会直接放行，该搬迁**不再触发**；但"双头两半分居链两端"的形状仍存在。

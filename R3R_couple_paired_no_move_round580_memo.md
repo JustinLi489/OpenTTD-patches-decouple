@@ -461,3 +461,108 @@ engine 计数等都会错）。
   所以 B 实质上退化成 A 的时机差异。
 - 两者都改动 `TryTrainCouple`，而该函数自 v1.0.9 起未变，改动需要单独验证
   单头/铰接式不受影响。
+
+---
+
+## 13. 收口与回归审查（2026-12-10）
+
+### 13.1 玩家实测确认
+
+> 「经过我的手操实测，双头列车的挂接目前已经没有发现问题。」
+
+KI-824 生效。抓到的实测证据（修复前）：
+`TCFAIL why=cand3-head-not-engine` × 73，`merged=1` 0 次，`TCOK` 0 次；
+`DH rear=219 rearEngine=0 rearMulti=1 rearFake=0 rearIsRear=1 adjacent=0 inSeg=1`。
+
+### 13.2 提交记录
+
+```
+25a0309583  R3R: re-apply the order-ring fixes lost in a working-tree revert (KI-813)
+df8f1c2fe3  R3R: keep the segment-tail engine identity on the actual chain tail (KI-824)
+a490adb449  docs: dual-head couple failure
+df64668974  docs: record rounds 578-580
+0ab9374217  R3R: couple snapshot lifetime, crash fixes, and no-cram on failed merge
+```
+
+### 13.3 **回归审查发现：KI-813 曾丢失，已补回**
+
+审查中最重要的一项：`0ab9374217` 的提交说明写了 KI-813 的两处修复，但**实际 diff 里没有**——
+本会话中途我用过一次 `git checkout -- src/train_cmd.cpp` 撤销临时探针，把这两处一起撤了，
+之后只补回了其余改动。
+
+现已重新应用并单独提交（`25a0309583`）：
+- `R3RReturnBorrowedOrders()` 的 `orphan` 支在清空 `orders` 前先离环；
+- `R3ROrderListOwnedInChain()` 去掉 `shared &&` 前置。
+
+⇒ **教训**：`git checkout -- <file>` 会连同该文件里所有未提交的功能改动一起丢，
+不能用来"只撤探针"。要撤探针必须逐块删。
+
+### 13.4 逐项回归风险清单
+
+| # | 改动 | 风险等级 | 结论 |
+|---|------|---------|------|
+| 1 | `strings.cpp` `{DEPOT}` 判空 | 极低 | 只在车库已拆时改变显示（由"崩溃"变"空名"），正常路径不变 |
+| 2 | `pbs.cpp` lookahead 先 `ValidateLookAhead` | **中** | 影响**所有**用真实制动的列车。已核实 `GetTileTrackdirBits` 对隧道/桥梁返回对应 track 位，`ValidateLookAhead` 不会误判；只有真正过期的 lookahead 才回落。回落等价于"没有 lookahead"，是原生既有形态 |
+| 3 | `yapf_costcache.hpp` 挂接寻路绕开全局段缓存 | 低 | 只影响挂接寻路，结果等价、略有性能代价；普通寻路逐字不变 |
+| 4 | `yapf_destrail.hpp` 快照改读锁字段 | **中** | 见 §13.5 的第 1 条保留风险 |
+| 5 | `yapf_destrail.hpp` `CheckNumberOfWagons` 恒真 | 低 | `SetNumCouple()` 无调用点、UI 无控件，位域本来只可能读到解挂残留；`snap_rej=3` 成为死分支（无害）。`CountVehiclesInChain` 仍有其它用户，无死代码 |
+| 6 | `vehicle_base.h` 新增字段 + `R3VP` 新键 | **中** | 见 §13.5 的第 2 条 |
+| 7 | `R3RRefreshCoupleSnapTile()` 稳态补快照 | 低 | 仅在快照为空时 O(链长) 计算一次，之后零开销 |
+| 8 | `CheckTrainCollision` 回退为只认配对锁 | 低 | 恢复 v1.0.9 行为；跨组错配的防护仍在建锁扫描层（KI-816） |
+| 9 | 合链失败时刹链头 + `MarkTrainAsStuck` | **中** | 见 §13.5 的第 3 条 |
+| 10 | `R3RNormaliseSegmentTailEngineIdentity()`（KI-824） | 见 §13.5 第 4 条 | 纯新增、四处调用，且玩家已实测通过 |
+| 11 | KI-813 两处环修复 | 低 | 与 `:2404`/`:8099` 同一守卫口径 |
+
+### 13.5 保留的风险点（未改码，供后续观察）
+
+**① 快照不会跟随"车底换到另一条到发线"**
+
+`R3RRefreshCoupleSnapTile()` 只在**快照为空**时补齐。若等待车底在配对锁存续期间被移到
+同站的**另一条**到发线，`R3RStaticTargetValid()` 因"不同排号"返回假 ⇒ 挂接寻路 `found=0`
+⇒ 机车一直等，直到锁被释放/重建。
+
+可达性低（WAIT_COUPLE 车底不会自己开走；库内移动时快照本来就是空的，会正常补齐），
+但**不是零**。若要更稳，可把补齐条件从"为空"放宽成"为空或车底已不在锚点那条线上"。
+
+**② 存档格式变化 + 状态校验和变化**
+
+- `R3VP` 新增 `couple_snap_tile` 键：旧存档可正常读（`Load_R3VP()` 显式归零后再读），
+  新存档被旧二进制读取时该键会被忽略。
+- `R3RUpdateStateChecksum()` 新增标记 `0x30`：**本版本与 v1.1.1 联机会立即失步**。
+  这是预期行为（版本不同），但发布说明里必须写清楚不能混版本联机。
+- 快照由"锁 + 车底位置"唯一确定，两端在建锁的同一 tick 必然算出同一个值，
+  因此**不应**产生假失步。
+
+**③ 合链失败时的 `MarkTrainAsStuck` 可能触发自动掉头**
+
+Stuck 处理在 `wait_counter % (wait_for_pbs_path * DAY_TICKS) == 0 && reverse_at_signals`
+时会尝试掉头。合链失败现在会被标 Stuck，理论上约 2000+ tick 后机车可能自行掉头重试。
+
+- 该路径只在 `TryTrainCouple()` 连续失败时到达；KI-824 修好后已大幅少见。
+- 若不希望掉头，可改成只清链头速度、不标 Stuck（同样能止住穿模，因为下一 tick
+  走停驶分支时 `TrainCoupleHandler()` 仍会重试）。
+- **需要玩家在实际游玩中留意**：是否出现"挂接贴住后机车自己掉头走开"。
+
+**④ `NormaliseDualHeads()` 按玩家要求未改动**
+
+它在段内会把双头两半强行搬成相邻（`train_cmd.cpp:3817-3824`）。实测现场是
+`adjacent=0 inSeg=1`，即它每次都想动手，只是 `ArrangeTrains` 的改动被
+`RestoreTrainBackup` 回滚了。KI-824 让链尾有了 engine 位后，`:3807` 的早退守卫
+（`other_multiheaded_part->IsEngine()`）会直接放行，所以这条现在**不再触发**。
+但"双头两半可以分居链的两端"这个形状仍然存在，未来若有人改动该守卫需要重新评估。
+
+**⑤ 未验证：`R3RRefreshCoupleSnapTile` 只由主动方稳态分支调用**
+
+被动方（等待车底）那一侧的快照由 `R3RPairCoupleTargets()` 同时写入，所以两端一致。
+若将来出现"只有一端被调用"的路径，快照会半边为空；`R3RRefreshCoupleSnapTile()`
+两端一起写，可自愈。
+
+### 13.6 本次审查使用的验证手段
+
+- 逐条 `grep` 全部 10 个 KI 编号 → 均在源码中出现。
+- `git diff ed9a89df26..HEAD -- src/` 逐文件人工复核。
+- `grep -c "^-"` 确认 KI-824 是**纯新增**（61 行、0 删除）。
+- `GetTileTrackdirBits` → `GetTileTrackStatus_TunnelBridge` 源码确认隧道/桥梁不会误判。
+- `read_lints` 8 个改动文件 → 0 诊断。
+- 加载 `Tredean Transport, 1953-02-26.sav` 冒烟 90 秒 → 无崩溃、无新崩溃日志。
+- 全量编译 `[5/5] Linking`，exit 0，`build\openttd.exe` 2026-12-10 10:0x。
