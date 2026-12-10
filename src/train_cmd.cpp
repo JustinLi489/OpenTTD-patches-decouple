@@ -7992,15 +7992,19 @@ void R3RRebuildCouplePriorities(Train *chain)
 static bool R3ROrderListOwnedInChain(const Train *front, const OrderList *ol)
 {
 	if (ol == nullptr) return true;
-	const bool shared = ol->IsShared();
 	for (const Train *s = front; s != nullptr; s = s->Next()) {
 		if (s->orders_backup == ol) return true;
 		if (s->orders != ol) continue;
 		/* R3R (KI-465 修法 D): 跟随别的表时 orders 仍指向自己的表，所以持有指针
 		 * 现在就是真的拥有。只有旧档/旧机制（借用态但无跟随指针）才把借来的表
-		 * 放在 orders 里，此时按共享环/独占两条旧口径判别。 */
+		 * 放在 orders 里，此时按共享环判别。 */
 		if (s->r3r_orders_borrowed && !s->IsR3RFollower()) {
-			if (shared && (s->PreviousShared() != nullptr || s->FirstShared() == s)) return true;
+			/* R3R (第 578 轮, KI-813): 不能要求这张表**已经被共享**（num_vehicles > 1）。
+			 * 单成员表（或读档后环还没补齐的表）的 first_shared 就是 s 本人，那时
+			 * "s 在环上"已经足以证明表归本链；旧判据把它判成"无主"，随后的
+			 * R3RReturnBorrowedOrders(s, true) 会在 `orders = nullptr` 时把 s 一个人
+			 * 留在 first_shared 上，DebugCheckSanity 立刻以 `0x0, <表>` 断言。 */
+			if (s->PreviousShared() != nullptr || s->FirstShared() == s) return true;
 			continue;
 		}
 		return true;
@@ -8174,6 +8178,16 @@ static bool R3RReturnBorrowedOrders(Train *chain, bool orphan)
 		chain->DeleteUnreachedImplicitOrders();
 		
 	} else if (orphan) {
+		/* R3R (第 578 轮, KI-813): 清空 orders 之前必须先离开它的共享环。
+		 * 现场（2026-12-09 联机，4 份日志）断言参数恒为 `0x0, 0x<表指针>`：
+		 * 某辆车仍挂在 first_shared 上，orders 已被清成 nullptr，下一次
+		 * CheckOrders / CheckCaches 调 DebugCheckSanity() 就崩（v1.1.1 带 WITH_ASSERT）。
+		 * 这里与 :2404/:8099 同一口径：只有真的挂在环上才 RemoveFromShared()。 */
+		if (chain->orders != nullptr &&
+				(chain->PreviousShared() != nullptr || chain->NextShared() != nullptr ||
+				 chain->orders->GetFirstSharedVehicle() == chain)) {
+			chain->RemoveFromShared();
+		}
 		chain->orders = nullptr;
 	}
 	chain->orders_backup = nullptr;
