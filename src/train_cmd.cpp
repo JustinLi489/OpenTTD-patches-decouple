@@ -855,9 +855,24 @@ bool R3RTrainStopsAtWaypoint(const Train *v)
 	const VehicleOrderID next = (next_index < num) ? static_cast<VehicleOrderID>(next_index) : 0;
 	/* R3R (第 308 轮, 玩家 2026-10-26 拍板撤销 R307-1): 后面跟 GOTO_COUPLE 的路点
 	 * 恢复「头停在路点上等挂接」的语义（KI-453）。挂接命令不再有前驱类型限制，
-	 * 所以这里也回到了「下一条是不是挂接命令」这个原始判据。 */
+	 * 所以这里也回到了「下一条是不是挂接命令」这个原始判据。
+	 *
+	 * R3R (第 583 轮, 玩家 2026-12-11)：「车库型挂接**没有**中途等待点。」
+	 *
+	 * 现场：`[尽头式路点（要换向）] → [前往车库挂接]`，列车在路点处就进入配对检查、
+	 * 停在那里不走。根因就是本判据把"下一条是挂接命令"一律当成等待区路点，
+	 * 而车库型挂接的挂接点**就是车库本身**，中途不存在"等车底的地方"。
+	 *
+	 * 更硬的理由是口径一致性：「提前配对」在 `R3RCouplePrepAnchorValid()`
+	 * （order_cmd.cpp:970-971，D6）里已经明确写了"车库型挂接没有站台线可作锚点"
+	 * 而拒绝设置锚点。同一件事在两处各写一套判据，必然分叉 —— 本轮把这里统一到
+	 * 那个结论上：车库型挂接不视为等待点。
+	 *
+	 * 作用域：仅 `OT_GOTO_COUPLE && GetCoupleIsDepot()`；站台型挂接、普通路点、
+	 * 普通订单逐字不变。 */
 	const Order *next_order = v->GetOrder(next);
-	return next_order != nullptr && next_order->IsType(OT_GOTO_COUPLE);
+	return next_order != nullptr && next_order->IsType(OT_GOTO_COUPLE) &&
+			!next_order->GetCoupleIsDepot();
 }
 
 /**
@@ -970,9 +985,12 @@ static bool R3RWaypointOrderStopsForCouple(const Train *v, const Order *order)
 	for (uint i = 0; i < num; i++) {
 		if (v->GetOrder(static_cast<VehicleOrderID>(i)) != order) continue;
 		/* R3R (第 308 轮, 撤销 R307-1): 与 R3RTrainStopsAtWaypoint() 同一判据 ——
-		 * 下一条是挂接命令就在此路点停车等挂接（KI-453 原语义）。 */
+		 * 下一条是挂接命令就在此路点停车等挂接（KI-453 原语义）。
+		 * R3R (第 583 轮): 车库型挂接没有中途等待点，与 R3RTrainStopsAtWaypoint()
+		 * 逐字同源（这两处是"两本账"的高危点，改一处必须改另一处）。 */
 		const Order *const next_order = v->GetOrder(static_cast<VehicleOrderID>(i + 1 < num ? i + 1 : 0));
-		return next_order != nullptr && next_order->IsType(OT_GOTO_COUPLE);
+		return next_order != nullptr && next_order->IsType(OT_GOTO_COUPLE) &&
+				!next_order->GetCoupleIsDepot();
 	}
 	return false;
 }
@@ -13610,6 +13628,12 @@ static bool R3RShouldHoldForCouple(const Train *v)
 {
 	if (v == nullptr || !v->IsFrontEngine()) return false;
 	if (!v->current_order.IsType(OT_GOTO_COUPLE)) return false;
+	/* R3R (第 583 轮，玩家 2026-12-11): 车库型挂接没有中途等待点 —— 挂接点就是车库
+	 * 本身，不存在"在路点上等车底"的位置。若不过滤，`[路点] → [车库挂接]` 会在路点处
+	 * 被扣住，而本函数的解除条件是"配对锁存在"，路点栅栏那边还要"配对对象停在站台格上"
+	 * （`R3RShouldCutCoupleAtWaitPoint()` 的 pair_ready）—— 车库里的车底永远不满足，
+	 * 于是永久停车。口径与 `R3RTrainStopsAtWaypoint()`、`R3RCouplePrepAnchorValid()`（D6）一致。 */
+	if (v->current_order.GetCoupleIsDepot()) return false;
 
 	const VehicleOrderID num_orders = v->GetNumOrders();
 	if (num_orders == 0) return false;
@@ -13852,7 +13876,27 @@ static bool R3RShouldWaitForCouplePair(const Train *v)
 {
 	if (v == nullptr || !v->IsFrontEngine()) return false;
 	if (R3RGetCouplePairPartner(v) != nullptr) return false;
-	if (v->current_order.IsType(OT_GOTO_COUPLE)) return v->track != TRACK_BIT_DEPOT;
+	/* R3R (第 583 轮续二, 玩家 2026-12-11): **车库型挂接不在这里被按住。**
+	 *
+	 * 玩家现场：「我注意到在列车转头之前就被"等待配对车底"卡住了，连 movingfront
+	 * 都没有来得及转换」。命令形状 `[尽头式路点（换向）] → [前往车库挂接]`。
+	 *
+	 * 根因就是本函数：本判据为真时下方把 `cur_speed` 清零并令 `j = 0`
+	 * （:24871 一带），于是 `j < adv_spd` 走停驶分支 —— 而**换向恰恰只在移动分支里
+	 * 才发生**（`TrainCheckIfLineEnds()` → `ReverseTrainDirection()`，见 :24936）。
+	 * ⇒ 车停在尽头式路点上、`GetMovingFront()` 永远换不过来，
+	 * 而订单在车头进入路点格时**已经**推进成 `OT_GOTO_COUPLE`
+	 * ⇒ 界面上就是"等待配对车底"，且永久死锁。
+	 *
+	 * 车库型挂接的挂接点就是车库本身、且合并必须在亚空间里完成 ⇒ 车必须先能开
+	 * （含先能换向）才谈得上挂接。"先有配对再起动"对它结构上是反的，与
+	 * `parked-no-pair` 门（KI-833）同一个道理，这里是同一件事的第 5 处判据。
+	 *
+	 * 作用域仅 `GetCoupleIsDepot()`：站台型挂接与提前配对窗口逐字不变。 */
+	if (v->current_order.IsType(OT_GOTO_COUPLE)) {
+		if (v->current_order.GetCoupleIsDepot()) return false;
+		return v->track != TRACK_BIT_DEPOT;
+	}
 	/* R3R (第 581 轮, D8): 提前配对窗口内没有锁时同样不许起步 —— 这是"回滚到
 	 * 挂接命令之前的状态"的落地方式：不动订单索引，就地停住并继续扫描。 */
 	return R3RCouplePrepBlocksMovement(v);
@@ -13944,11 +13988,20 @@ int R3RShouldCutCoupleAtWaitPoint(const Train *v, uint32_t *wait_wp)
 	 * 唯一一条 CPL-WAITCUT 就是 state=2）。 */
 	const bool stage_waypoint = v->current_order.IsType(OT_GOTO_WAYPOINT);
 	if (stage_waypoint) {
-		/* 下一条不是 GOTO_COUPLE ⇒ 普通路点，照旧通过，绝不拦。 */
+		/* 下一条不是 GOTO_COUPLE ⇒ 普通路点，照旧通过，绝不拦。
+		 * R3R (第 583 轮): `R3RTrainStopsAtWaypoint()` 现在已排除车库型挂接
+		 * （车库型挂接没有中途等待点），所以这一句同时承担了"车库型挂接不筑墙"。 */
 		if (!R3RTrainStopsAtWaypoint(v)) return 0;
 	} else if (!v->current_order.IsType(OT_GOTO_COUPLE)) {
 		return 0;
 	}
+	/* R3R (第 583 轮，玩家 2026-12-11): 车库型挂接不筑等候墙。
+	 *
+	 * 本函数下游的 `pair_ready` 要求配对对象**停在站台格上**
+	 * （`IsRailStationTile(a->tile)`，见下方 :14044），而车库型挂接的车底在车库的
+	 * 亚空间里、`tile` 是雨棚格 ⇒ 永远不满足 ⇒ 墙恒不放行（返回 2）⇒
+	 * `[路点] → [车库挂接]` 的列车永久停在路点上。 */
+	if (v->current_order.IsType(OT_GOTO_COUPLE) && v->current_order.GetCoupleIsDepot()) return 0;
 
 	const VehicleOrderID order_index = v->cur_real_order_index;
 	auto bar = _r3r_wbar_state.find(v->index.base());
@@ -18703,8 +18756,23 @@ static bool R3RIsParkedWaiting(Train *consist, const char **reason)
 	const bool r3r_goto_couple = consist->current_order.IsType(OT_GOTO_COUPLE);
 	const bool r3r_in_depot = IsRailDepotTile(consist->tile);
 	const Train *const r3r_partner = r3r_goto_couple ? R3RGetCouplePairPartner(consist) : nullptr;
+	/* R3R (第 583 轮续, 玩家 2026-12-11): **车库型挂接不进 `parked-no-pair` 门。**
+	 *
+	 * 玩家现场：「前往车库的挂接还是会在前往车库挂接命令前面等配对」。
+	 *
+	 * 本门是"先有配对再起动"（2026-10-26 拍板）的落地：没有配对锁就拒绝订路、车原地等。
+	 * 那条规则成立的前提是**挂接点在开阔轨道上**——车若无锁滑过去，就会滑到目的地干等。
+	 *
+	 * 车库型挂接的结构正好相反：**挂接点就是车库本身，而且必须在亚空间里完成合并**。
+	 * 车不先开进库，就根本到不了挂接点；而本门要求"先有锁才许动"，
+	 * 于是车永远停在库外，锁也可能因为对端还是普通订单/被停止而建不起来 ⇒ 互相等死。
+	 *
+	 * 所以车库型挂接在这里放行：让它按普通到库逻辑开到库、进亚空间，
+	 * 由库内挂接块（`:24383` 一带）完成扫描与合并。作用域仅 `GetCoupleIsDepot()`；
+	 * 站台型挂接与所有普通订单逐字不变。 */
+	const bool r3r_couple_depot = r3r_goto_couple && consist->current_order.GetCoupleIsDepot();
 
-	if (r3r_goto_couple && r3r_partner == nullptr && !r3r_in_depot) {
+	if (r3r_goto_couple && !r3r_couple_depot && r3r_partner == nullptr && !r3r_in_depot) {
 		/* R3R (第 318 轮, 玩家拍板「第二本帐可以删」+「按上一帧走」): 本门不再自己
 		 * 遍历全图找候选。
 		 *
