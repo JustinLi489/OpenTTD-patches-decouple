@@ -14781,45 +14781,19 @@ static bool R3RChainFullyInDepot(const Train *v)
 	return true;
 }
 
-/**
- * R3R (U-396-1c, R-396-1): 「本车刚在这个库格放行过」的短期豁免。
+/* R3R (第 582 轮): 这里曾有一张 `_r3r_depot_self_release` 表，记「本车刚在哪座雨棚格
+ * 上置过旗」，用来回答"这面旗是不是我的"。**已整体删除。**
  *
- * 现场（build\R3R_debug.log 的 DEPOT-STAY veh=27 resv=1 track=128）：出库放行一次后
- * :15455 在本库格订下 SetDepotReservation(tile, true)，此后
- *   - CheckTrainStayInDepot() 的 :15367 把这条自己的预留当成障碍 -> exit=11；
- *   - 就算闯过 exit=11，TryPathReserve() 的 :18807 还有同一句「库内列车的库格预留
- *     必不可能是自己的」-> TPRRF_NONE -> MarkTrainAsStuck -> exit=12。
- * 而 wait_counter 在 :15364（判定之前）就被清零，于是每 37 tick 重来一次，一次都出不去。
+ * 玩家的判断（2026-12-11）：「车库雨棚格等价于普通轨道格，你给他记账，正是我们之前请走的
+ * '账本'在这里回来了」。这个判断成立 ——
+ *  - 普通轨道格的占用状态由地图上的预留位本身表达，没有第二本账；
+ *  - 雨棚格的占用状态同理，由那面旗本身表达（`HasDepotReservation`）；
+ *  - 一旦另建一张表，就必然出现"表里说有、地图上没有"（或反过来）的漂移，
+ *    这正是本工程反复吃过的"两本账分叉"。
  *
- * 上游 JGRPP 没有这两处判定，靠「每 37 tick 无条件再放行一次」自然把车推出去：放行 tick
- * 把 moving_front->track 从 TRACK_BIT_DEPOT 改成普通位（:15463-15464），下一 tick 的
- * :15318-15320 循环就 return false，整 tick 不再走库逻辑。
- *
- * 所以这里只做最小的一件事：记住「本车刚在这个库格放行过」，在此后
- * R3R_DEPOT_SELF_RELEASE_TICKS 个 tick 内把自己的库格预留当成「不是障碍」。别人的预留照
- * 旧阻塞（HasDepotReservation 的首次判断不变）；车离格后 tile 不再匹配，记录自然失效，
- * 因此不需要跨文件清理、也不动存档格式。
- */
-struct R3RDepotSelfReleaseRecord {
-	TileIndex tile;
-	uint32_t tick;
-};
-static std::unordered_map<uint32_t, R3RDepotSelfReleaseRecord> _r3r_depot_self_release;
-static const uint32_t R3R_DEPOT_SELF_RELEASE_TICKS = 256;
-
-static void R3RMarkDepotSelfRelease(const Train *v)
-{
-	const Train *head = v->First();
-	_r3r_depot_self_release[head->index.base()] = R3RDepotSelfReleaseRecord{ head->tile, (uint32_t)_tick_counter };
-	if (_r3r_depot_self_release.size() <= 1024) return;
-	for (auto it = _r3r_depot_self_release.begin(); it != _r3r_depot_self_release.end();) {
-		if ((uint32_t)_tick_counter - it->second.tick >= R3R_DEPOT_SELF_RELEASE_TICKS) {
-			it = _r3r_depot_self_release.erase(it);
-		} else {
-			++it;
-		}
-	}
-}
+ * 结论：**不需要任何归属判定**。车在亚空间里 ⇒ 按原生的规则把旗清掉即可
+ * （原生 `VehicleEnterDepot()` 的第一件事就是 `SetDepotReservation(tile, false)`，
+ * 见 vehicle.cpp:2752-2753）。驻留门只是绕过了那次调用，把同一条规则补上就行。 */
 
 /**
  * R3R (第 399 轮, R-399-1'): 「挂车半截预留」记账。
@@ -14878,34 +14852,37 @@ static bool R3RCouplePartialReserved(const Train *v, TileIndex mf_tile, TileInde
 }
 
 /**
- * R3R (第 397 轮, R-397-1): 库格上的预留是不是"自己的"。
+ * R3R (第 582 轮): 驻留时按**原生规则**清旗。
  *
- * 第 396 轮 R-396-1 首版把判据做成"本车在 256 tick 内曾在此库格放行过"，
- * 种子写在 SetDepotReservation() 之后（:15518），但死锁态在 exit_blocked
- * 处就 return 了（:15509），**放行码根本不可达** ⇒ 种子永不建立，豁免永不
- * 触发（现场 DEPOT-SELF-RELEASE = 0，见 R3R_depot_selfrelease_round397_memo.md
- * §三）。那是一个自我依赖的循环。
+ * 原生对雨棚格的规则只有一条：**车完全进库 ⇒ 格上不留旗**
+ * （`VehicleEnterDepot()` 的第一件事就是 `SetDepotReservation(t->tile, false)`，
+ * vehicle.cpp:2752-2753）。旗子的其余原生生命周期也都是完整的：
+ *   要穿门进库 ⇒ `TryReserveRailTrack()` 置旗（pbs.cpp:458-464）
+ *   要出门     ⇒ `:15089` 置旗
+ *   订路失败   ⇒ `:19436` 清旗
+ *   尾车离开雨棚格 ⇒ `ClearPathReservation()` → `UnreserveRailTrack()` 清旗
+ *                    （pbs.cpp:609-615，由 `:23005` 调用）
+ * ⇒ 旗子表示的是「**有人正在穿这道门**」，与普通轨道格的预留位同性质。
  *
- * 现在的判据与"是否曾经放行"解耦，只问**这个库格预留现在归谁**：
- * GetTrainForWholeTileReservation() 的第一句就是"格上停着车即主人"，而库内
- * 待发的整列车正压在这个库格上 ⇒ 返回本链；只有当格上没车、而走预留回溯
- * 找到**另一列车**时才判为别人的预留（照旧阻塞）。这同时覆盖了"存档带入的
- * 残留位"（无主 ⇒ 回溯失败 ⇒ 返回 nullptr，此时格上仍是本车，仍然豁免）。
+ * R3R 的两条驻留门（库型 `GOTO_COUPLE` 驻留、`OT_WAIT_COUPLE` 驻留）在"整车已在亚空间"
+ * 时直接 `return`，**绕过了 `VehicleEnterDepot()` 那一步** ⇒ 车"置了旗却不走"
+ * （KI-561：订单索引被打回 `GOTO_COUPLE`）⇒ 旗没人收 ⇒ 出库闸门恒拦自己。
+ * 现场：`DEPOT-STAY veh=27 exit=11 resv=1 track=128 fully=1 order=16`。
  *
- * @param v 库内列车（任何一节）。
- * @return true = 该库格预留属于本链（可以放行），false = 别人的预留。
+ * 所以这里只做一件事：**把原生那条规则补上**。
+ * 不判断旗归谁、不做占用几何、不记账 —— 调用方的条件
+ * （`R3RChainFullyInDepot`：整车每一节 `track == TRACK_BIT_DEPOT`）已经保证
+ * "车完全在亚空间里"，而按原生语义，此时这面旗本来就不该存在。
+ *
+ * @param tile 雨棚格。
  */
-static bool R3RDepotSelfReleased(const Train *v)
+static void R3RClearDepotFlagOnReside(TileIndex tile)
 {
-	const Train *const head = v->First();
-	if (!IsRailDepotTile(head->tile)) return false;
-	if (!HasDepotReservation(head->tile)) return false;
+	if (!IsRailDepotTile(tile)) return;
+	if (!HasDepotReservation(tile)) return;
 
-	/* Standing on the tile is ownership by definition; this also keeps the
-	 * answer stable for a reservation whose bookkeeping bit was carried over
-	 * in the savegame (a stray bit has no reachable booking train). */
-	const Train *const owner = GetTrainForWholeTileReservation(head->tile);
-	return owner != nullptr && owner->First() == head;
+	SetDepotReservation(tile, false);
+	if (_settings_client.gui.show_track_reservation) MarkTileDirtyByTile(tile, VMDF_NOT_MAP_MODE);
 }
 
 /**
@@ -14937,7 +14914,21 @@ static bool CheckTrainStayInDepot(Train *v)
 	if (v->current_order.IsType(OT_GOTO_COUPLE) && v->current_order.GetCoupleIsDepot() &&
 			IsRailDepotTile(v->tile) &&
 			v->current_order.GetDestination().ToDepotID() == GetDepotIndex(v->tile) &&
-			R3RChainFullyInDepot(v)) return true;
+			R3RChainFullyInDepot(v)) {
+		/* R3R (第 582 轮): 整车已在亚空间 ⇒ 按原生规则把旗清掉。
+		 *
+		 * 本条驻留门绕过了 `VehicleEnterDepot()`，而"车完全进库 ⇒ 清旗"正是
+		 * `VehicleEnterDepot()` 的第一件事（vehicle.cpp:2752-2753）。不补这一步，
+		 * 就会出现"置了旗却不走"（KI-561：订单索引被打回 `GOTO_COUPLE`）⇒ 旗没人收
+		 * ⇒ 出库闸门恒拦自己（`exit=11`，每 37 tick 一轮）。
+		 *
+		 * 这里刻意**不做任何判定**：不猜旗归谁、不做占用几何、不记账。
+		 * 历史教训：`R3RDepotSelfReleased()`（用"格上停着哪列车"猜归属）在两链同处
+		 * 一个雨棚格时必然答错 ⇒ 两链同时获准出门 ⇒ 撞毁（KI-831）；
+		 * 第 582 轮一度改成"记账 + 解析凭据"，结果是玩家指出的"账本又回来了"。 */
+		R3RClearDepotFlagOnReside(v->tile);
+		return true;
+	}
 
 	/* bail out if not all wagons are in the same depot or not in a depot at all */
 	for (const Train *u = v; u != nullptr; u = u->Next()) {
@@ -14965,6 +14956,8 @@ static bool CheckTrainStayInDepot(Train *v)
 	 * to be coupled"), like a normal wait order. Without this the consist would
 	 * keep creeping along (it has a minimal power to avoid the auto-stop check). */
 	if (v->current_order.IsType(OT_WAIT_COUPLE)) {
+		/* R3R (第 582 轮): 同上 —— 停在亚空间里等挂接的链不留旗（原生"完全进库即清旗"）。 */
+		R3RClearDepotFlagOnReside(v->First()->tile);
 		return true;
 	}
 
@@ -14989,14 +14982,18 @@ static bool CheckTrainStayInDepot(Train *v)
 		v->wait_counter = 0;
 
 		seg_state = _settings_game.pf.reserve_paths ? SigSegState::Path : UpdateSignalsOnSegment(v->tile, DiagDirection::Invalid, v->owner);
-		/* R3R (第 397 轮, R-397-1): 库格上停着的就是本链 ⇒ 这一格的预留算"自有残留"，
-		 * 不再算障碍；别人的预留（回溯到另一列车）照旧阻塞。第一版依赖"曾经放行过"的
-		 * tick 快照，而放行码在 exit_blocked 之后不可达 ⇒ 恒不生效，见
-		 * R3RDepotSelfReleased() 的说明与 R3R_depot_selfrelease_round397_memo.md。 */
-		const bool depot_reserved = HasDepotReservation(v->tile);
-		const bool self_released = depot_reserved && R3RDepotSelfReleased(v);
-		
-		if (seg_state == SigSegState::Full || (depot_reserved && !self_released)) {
+		/* R3R (第 582 轮): **恢复原生硬拦。**
+		 *
+		 * 这里曾有一条 `self_released` 豁免（R-397-1 的 `R3RDepotSelfReleased()`），
+		 * 语义是"这面旗是我自己置的 ⇒ 不算障碍"。它同时是 KI-831 撞毁的直接成因：
+		 * 判据用"格上停着哪列车"猜归属，而 `GetFirstVehicleOnTile()` 返回的是
+		 * **最后进入该格的**那节车（vehicle.cpp:884），两链同处一个雨棚格的亚空间时
+		 * 后进者必然把旗判成自己的 ⇒ 两链同时获准出门 ⇒ 在雨棚格上撞毁。
+		 *
+		 * 产生"自己的旗挡住自己"那个死锁的真正原因（KI-561）是驻留时没清旗，
+		 * 已由 `R3RClearDepotFlagOnReside()` 在两条驻留门里按原生规则补上（见那两处说明），
+		 * 因此这里不再需要任何豁免，逐字回到 0.73.5 的判据。 */
+		if (seg_state == SigSegState::Full || HasDepotReservation(v->tile)) {
 			/* Full and no PBS signal in block or depot reserved, can't exit. */
 			exit_blocked = true;
 		}
@@ -15087,8 +15084,6 @@ static bool CheckTrainStayInDepot(Train *v)
 	}
 
 	SetDepotReservation(v->tile, true);
-	/* R3R (U-396-1c, R-396-1): 记下「本车刚在此库格放行过」，供后续 tick / TryPathReserve 判自我预留。 */
-	R3RMarkDepotSelfRelease(v);
 	if (_settings_client.gui.show_track_reservation) MarkTileDirtyByTile(v->tile, VMDF_NOT_MAP_MODE);
 
 	VehicleServiceInDepot(v);
@@ -19181,8 +19176,13 @@ static TryPathReserveResultFlags R3RTryPathReserveCore(Train *consist, bool mark
 	 * at the depot tile itself but starts from the next tile. If we are still
 	 * inside the depot, a depot reservation can never be ours. */
 	if (moving_front->track == TRACK_BIT_DEPOT) {
-		/* R3R (U-396-1c, R-396-1): 自己刚放行时订下的库格预留不算障碍，否则即使闯过
-		 * CheckTrainStayInDepot() 的 exit=11，这里也会 MarkTrainAsStuck 成 exit=12。 */
+		/* R3R (第 582 轮): **库格预留恢复原生硬拦**（原来这里有一条
+		 * `R3RDepotSelfReleased()` 豁免，与 CheckTrainStayInDepot 的出库闸门同源、
+		 * 同属"猜旗子归谁"的归属推断，已随该函数一并删除 —— 它两链同处一个雨棚格时
+		 * 必然把旗判给后进者，是 KI-831 撞毁的直接成因）。
+		 *
+		 * "自己的旗挡住自己"那个死锁（KI-561）改由驻留门清旗解决：
+		 * `R3RClearDepotFlagOnReside()`，见 CheckTrainStayInDepot 里的说明。 */
 		/* R3R (第 398 轮, REG-398-A): 出库闸门总读数。
 		 *
 		 * 卡死态（exit=12 每 37 tick 一次、TPR-EXIT/TPR-WALK 全静默）证明 NONE 来自
@@ -19190,12 +19190,11 @@ static TryPathReserveResultFlags R3RTryPathReserveCore(Train *consist, bool mark
 		 * 没有探针，是唯一的盲点 —— 它连 MarkTrainAsStuck 都不做，车却必须等满 37
 		 * tick 重试。把两者连同"预留归谁"一次打全（纯读，行为零改动）。 */
 		const bool r3r_depot_resv = HasDepotReservation(moving_front->tile);
-		const bool r3r_self_rel = r3r_depot_resv && R3RDepotSelfReleased(consist);
 		const DiagDirection r3r_depot_dir = GetRailDepotDirection(moving_front->tile);
 		const TileIndex r3r_next_tile = TileAddByDiagDir(moving_front->tile, r3r_depot_dir);
 		const bool r3r_next_resv = HasReservedTracks(r3r_next_tile, DiagdirReachesTracks(r3r_depot_dir));
 		
-		if (r3r_depot_resv && !r3r_self_rel) {
+		if (r3r_depot_resv) {
 			if (mark_as_stuck) MarkTrainAsStuck(consist);
 			return TPRRF_NONE;
 		} else if (r3r_next_resv && !R3RCouplePartialReserved(consist, moving_front->tile, r3r_next_tile)) {
@@ -19893,7 +19892,7 @@ enum R3RDesyncStateKind : uint8_t {
 	R3RDSK_COUPLE_AUTORESERVE     = 10, ///< key = vehicle
 	R3RDSK_FORCE_REPLAN           = 11, ///< key = vehicle
 	R3RDSK_JUST_REVERSED          = 12, ///< key = vehicle
-	R3RDSK_DEPOT_SELF_RELEASE     = 13, ///< key = vehicle, tile, tick
+	R3RDSK_DEPOT_SELF_RELEASE     = 13, ///< **已废弃**（第 582 轮删除账本）：保留编号以免后续枚举重排，产出点与读取点均已移除
 	R3RDSK_COUPLE_PARTIAL_RESERVE = 14, ///< key = vehicle, tile, tick, b = logged flag
 	R3RDSK_RETIRED_ORPHAN_SEEN    = 15, ///< retired in round 569 (KI-786), ignored on load
 	/* R3R (第 537 轮, KI-723): 预留闭合环的失败备忘（`_r3r_loop_memo`）。
@@ -20039,7 +20038,6 @@ void R3RSessionStateReset()
 	_r3r_couple_autoreserve.clear();
 	_r3r_force_replan.clear();
 	_r3r_just_reversed.clear();
-	_r3r_depot_self_release.clear();
 	_r3r_couple_partial_reserve.clear();
 	_r3r_loop_memo.clear();
 	_r3r_moving_block.clear();
@@ -20356,17 +20354,9 @@ void Save_R3DS()
 		R3RAppendDesyncRow(slt, i, R3RDSK_JUST_REVERSED, id.base());
 	}
 
-	/* kind 13/14：带时间窗的"自订预留"记账（决定能不能出库）。 */
-	{
-		std::vector<uint32_t> keys;
-		keys.reserve(_r3r_depot_self_release.size());
-		for (const auto &kv : _r3r_depot_self_release) keys.push_back(kv.first);
-		std::sort(keys.begin(), keys.end());
-		for (const uint32_t k : keys) {
-			const R3RDepotSelfReleaseRecord &rec = _r3r_depot_self_release[k];
-			R3RAppendDesyncRow(slt, i, R3RDSK_DEPOT_SELF_RELEASE, k, 0, 0, rec.tile.base(), rec.tick);
-		}
-	}
+	/* kind 13：`R3RDSK_DEPOT_SELF_RELEASE` 的产出点已随账本删除（第 582 轮，
+	 * 玩家：「雨棚格等价于普通轨道格，不该有账本」）。枚举值保留以维持编号稳定，
+	 * 读档时忽略；下面直接是 kind 14。 */
 	{
 		std::vector<uint32_t> keys;
 		keys.reserve(_r3r_couple_partial_reserve.size());
@@ -20561,10 +20551,10 @@ void Load_R3DS()
 				_r3r_just_reversed.insert(VehicleID((uint16_t)rec.key));
 				break;
 
-			case R3RDSK_DEPOT_SELF_RELEASE:
-				_r3r_depot_self_release[rec.key] = R3RDepotSelfReleaseRecord{
-						TileIndex(rec.tile), (uint32_t)rec.tick };
-				break;
+			/* R3R (第 582 轮): `R3RDSK_DEPOT_SELF_RELEASE`(13) 的账本已删除
+			 * （雨棚格的占用由地图上的旗本身表达，不要第二本账）。枚举值保留以维持
+			 * 编号稳定，读到该行时直接忽略 —— 它只出现在联机 desync 行里，
+			 * 不影响存档。 */
 
 			case R3RDSK_COUPLE_PARTIAL_RESERVE:
 				_r3r_couple_partial_reserve[rec.key] = R3RCouplePartialReserveRecord{
@@ -21048,20 +21038,6 @@ void R3RUpdateStateChecksum()
 	}
 	{
 		std::vector<uint32_t> keys;
-		keys.reserve(_r3r_depot_self_release.size());
-		for (const auto &kv : _r3r_depot_self_release) keys.push_back(kv.first);
-		std::sort(keys.begin(), keys.end());
-		for (const uint32_t k : keys) {
-			const R3RDepotSelfReleaseRecord &rec = _r3r_depot_self_release[k];
-			UpdateStateChecksum(((uint64_t)k << 40) ^ 0x1A ^ ((uint64_t)rec.tile.base() << 8));
-			/* R3R (第 537 轮续, L-15): `tick` 决定
-			 * `_tick_counter - tick >= R3R_DEPOT_SELF_RELEASE_TICKS`（:13918）——
-			 * 过了窗就把自己的库格预留当成普通障碍，行为完全不同。 */
-			UpdateStateChecksum(((uint64_t)k << 40) ^ 0x2B ^ (uint64_t)rec.tick);
-		}
-	}
-	{
-		std::vector<uint32_t> keys;
 		keys.reserve(_r3r_couple_partial_reserve.size());
 		for (const auto &kv : _r3r_couple_partial_reserve) keys.push_back(kv.first);
 		std::sort(keys.begin(), keys.end());
@@ -21492,10 +21468,10 @@ void R3RWriteDesyncSummary(std::string &out)
 			_r3r_decomp_seams.size(), _r3r_waiter_purged.size(), _r3r_wbar_state.size(),
 			_r3r_couple_enter_tick.size(), _r3r_pair_scan_tick.size(), _r3r_pair_verdict.size());
 	fmt::format_to(std::back_inserter(out),
-			"  session: commit_fail={} no_target={} wait_heals={} autoreserve={} force_replan={} just_reversed={} depot_self_release={} partial_reserve={}\n",
+			"  session: commit_fail={} no_target={} wait_heals={} autoreserve={} force_replan={} just_reversed={} partial_reserve={}\n",
 			_r3r_couple_commit_fail.size(), _r3r_couple_no_target.size(), _r3r_couple_wait_heals.size(),
 			_r3r_couple_autoreserve.size(), _r3r_force_replan.size(), _r3r_just_reversed.size(),
-			_r3r_depot_self_release.size(), _r3r_couple_partial_reserve.size());
+			_r3r_couple_partial_reserve.size());
 
 	/* R3R (第 538 轮, KI-749): **`_r3r_loop_memo` 必须可见**。
 	 *
@@ -21681,21 +21657,6 @@ void R3RWriteDesyncSummary(std::string &out)
 			++used;
 		}
 		dump_budget(used, "pair_verdict", keys.size());
-	}
-	{
-		std::vector<uint32_t> keys;
-		keys.reserve(_r3r_depot_self_release.size());
-		for (const auto &kv : _r3r_depot_self_release) keys.push_back(kv.first);
-		std::sort(keys.begin(), keys.end());
-		size_t used = 0;
-		for (const uint32_t k : keys) {
-			if (used >= MAX_ROWS) break;
-			const R3RDepotSelfReleaseRecord &rec = _r3r_depot_self_release[k];
-			fmt::format_to(std::back_inserter(out), "  depot_self_release veh={} tile={} tick={}\n",
-					k, rec.tile.base(), (uint64_t)rec.tick);
-			++used;
-		}
-		dump_budget(used, "depot_self_release", keys.size());
 	}
 	{
 		std::vector<uint32_t> keys;
