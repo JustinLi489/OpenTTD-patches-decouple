@@ -34256,3 +34256,40 @@ tick 探针不会触发；要么用 `R3R_UNPAUSE` 这类开关，要么让玩家
   ⇒ `Ptrs_STNN` 里 `assert(filtered_goods_desc.size() == 0)`
   （`src\sl\station_sl.cpp:1319-1321`）**不受新增项影响**。
 - **状态（补充）**：`build\openttd.exe` = S1 + S2(P3) + 本修复；发布树未编。
+
+## 第 608 轮：提交 + 发行版 R3R-v1.1.2beta
+
+#### 第 608 轮 · **提交与发行版构建记录（无 KI，纯发布工序）**
+
+- **玩家原话（2026-12-13）**：「请你提交变更并编译发行版。版本号为R3R-v1.1.2beta」
+- **提交**：分支 `feature/decouple`，commit **`93b907c80e`**
+  「R3R: passengers travel to a final destination (S1/S2) and survive multiplayer joins」，
+  18 个文件、+1305 / −32。含 S1、S2(P3)、联机修复，以及第 598 轮遗留的
+  multi-stop boarding（`order.r3r_multi_stop_boarding`，默认 **true**）与
+  LGJOB/FJOB/MCF1 只读计时探针。
+- **未入库**：`R3R_*_memo.md` 命中 `.gitignore:65` 的 `/R3R_*_memo.md`（按既有约定，备忘只留本地）。
+- **版本号机制（下次照做的要点）**：版本串来自
+  `cmake/scripts/FindVersion.cmake:69` 的 `git describe --tags --abbrev=9 --dirty=-m`；
+  `TAG` 非空时直接作为 `REV_VERSION`（`:87-90`）。⇒ **改版本号 = 在目标 commit 上打 tag**，
+  不改任何文件、不改 CMake 参数、不重新 configure。`-m` 后缀是 dirty 标记，
+  工作区有未提交改动时自动出现（这就是之前一直显示 `R3R-v1.1.2alpha-m` 的原因）。
+- **本次打标**：`git tag -a R3R-v1.1.2beta -m "..."`，`git describe` 返回 `R3R-v1.1.2beta`。
+- **发行版构建**：`build-release`（RelWithDebInfo，`build.ninja` 内 `R3R_PROBES_DEFAULT=0`
+  631 处 ⇒ 探针关闭）；清空 **633** 个 obj 后全量；手补 `INCLUDE`/`LIB`/`PATH`
+  （MSVC 14.51.36231 + Windows Kits 10.0.26100.0，vcvars64 在沙箱被拦）；
+  `ninja -C build-release -j2 openttd.exe`（**-j2**：可用物理内存仅约 1 GB，
+  发布树 /O2 占用高，见脚本 KI-24）。
+- **构建自证**：`-- Version string: R3R-v1.1.2beta, Release: 0.73.5`；
+  `generated/rev.cpp` 的 `_openttd_revision[] = "R3R-v1.1.2beta"`、
+  hash `93b907c80e3511ddac11c618d5384e2309fc27f8`；
+  `[709/709] Linking CXX executable openttd.exe`；
+  `build-release/R3R_v112beta.done` = `EXIT_CODE=0`；
+  `error C`/`FAILED`/`warning C` 全 0；`build-release/openttd.exe` **24 020 480 B**
+  2026-12-13 21:55:17；709 步 / 47 分 16 秒。
+- **exe 字面量**：`R3R-v1.1.2beta` FOUND、`R3R-v1.1.2alpha` **MISSING**（旧串已被替换）、
+  `destflow` FOUND（联机修复进了发行版）。
+- **注意**：709 步里先跑 `src\settingsgen` 重生成设置表（`game_settings.ini` 新增了
+  `order.r3r_multi_stop_boarding`），这是预期的。
+- **未做**：未打包 zip（玩家只要求编译）；未运行 exe 冒烟（GUI 需人工启动）；
+  内测树 `build\openttd.exe`（探针 ON）仍停在 09:56:23。
+- **详见** `R3R_mp_desync_audit_round607_memo.md` §9。
