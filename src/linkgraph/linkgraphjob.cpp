@@ -12,12 +12,23 @@
 #include "../window_func.h"
 #include "linkgraphjob.h"
 #include "linkgraphschedule.h"
+#include <chrono> // R3R (第 598 轮): read-only timing of the main-thread join.
 
 #include "../safeguards.h"
 
 /* Initialize the link-graph-job-pool */
 LinkGraphJobPool _link_graph_job_pool("LinkGraphJob");
 INSTANTIATE_POOL_METHODS(LinkGraphJob)
+
+/* R3R (S2, round 606): the "in-between stop" penalty is proportional to the travel time of
+ * the edge instead of a fixed day. A traveller who stays on the same vehicle through a stop
+ * pays TravelTime * k / 100 extra, so the whole path costs total * (1 + k/100).
+ * Rationale: a fixed DAY_TICKS doubled the cost of any short hop (a slow train between close
+ * stations), which made the graph refuse every route with an intermediate stop, while it was
+ * barely noticeable on long fast lines. It also silently shrank with the day length setting.
+ * k = 0 removes the penalty entirely; k = 100 doubles the cost of every in-between stop.
+ * NOTE: hard-coded for now; promote to LinkGraphSettings if play-testing asks for a knob. */
+static constexpr uint R3R_LINKGRAPH_STOP_PENALTY_PERCENT = 10;
 
 /**
  * Static instance of an invalid path.
@@ -104,6 +115,15 @@ void LinkGraphJob::FinaliseJob()
 	if (!LinkGraph::IsValidID(this->link_graph.index)) return;
 
 	uint16_t size = this->Size();
+
+	/* R3R (第 598 轮): read-only measurement of the main-thread join bill. Swapping
+	 * the flow tables in happens here, on the main thread, for every station at
+	 * once, and single-player runs this with PerformanceElement::GameLoopLinkGraph
+	 * disabled, so it never shows up in the frame graph. sumk counts the entries
+	 * walked below (one per origin station), which is what the bill scales with. */
+	const auto r3r_fjob_start = std::chrono::steady_clock::now();
+	uint64_t r3r_fjob_sumk = 0;
+
 	for (NodeID node_id = 0; node_id < size; ++node_id) {
 		Node from = (*this)[node_id];
 
@@ -125,6 +145,13 @@ void LinkGraphJob::FinaliseJob()
 		LinkGraph *lg = LinkGraph::Get(ge.link_graph);
 		FlowStatMap &flows = from.Flows();
 		FlowStatMap &geflows = ge.CreateData().flows;
+		r3r_fjob_sumk += geflows.size(); // R3R (第 598 轮): entries the loop below must walk.
+
+		/* R3R: the destination-keyed table cannot express "this edge is gone" or "this
+		 * edge is restricted", both of which the origin-keyed table handles below. When
+		 * either happens the derived table is dropped and the station keeps using the
+		 * native lookup until the next recalculation. */
+		bool r3r_dests_usable = true;
 
 		for (Edge &edge : from.GetEdges()) {
 			if (edge.Flow() == 0) continue;
@@ -136,6 +163,7 @@ void LinkGraphJob::FinaliseJob()
 					lg_edge.LastUpdate() == EconTime::INVALID_DATE) {
 				/* Edge has been removed. Delete flows. */
 				StationIDVector erased = flows.DeleteFlows(to);
+				r3r_dests_usable = false;
 				/* Delete old flows for source stations which have been deleted
 				 * from the new flows. This avoids flow cycles between old and
 				 * new flows. */
@@ -143,6 +171,7 @@ void LinkGraphJob::FinaliseJob()
 			} else if (lg_edge.LastUnrestrictedUpdate() == EconTime::INVALID_DATE) {
 				/* Edge is fully restricted. */
 				flows.RestrictFlows(to);
+				r3r_dests_usable = false;
 			}
 		}
 
@@ -185,9 +214,30 @@ void LinkGraphJob::FinaliseJob()
 			geflows.insert(std::move(*it));
 		}
 		geflows.SortStorage();
+
+		/* R3R: publish the destination-keyed counterpart of the table above. Only a
+		 * complete table from a job that ran both MCF passes to the end is used;
+		 * anything else leaves the station on the native origin-keyed lookup. */
+		if (this->r3r_dests_complete && r3r_dests_usable) {
+			GoodsEntryData &ged = ge.CreateData();
+			ged.dest_flows.Clear();
+			FlowStatMap &dests = from.Dests();
+			for (FlowStatMap::iterator it(dests.begin()); it != dests.end(); ++it) {
+				ged.dest_flows.insert(std::move(*it));
+			}
+			ged.dest_flows.SortStorage();
+			ged.dest_flows_valid = !ged.dest_flows.empty();
+		} else {
+			ge.R3RInvalidateDestFlows();
+		}
+
 		ge.RemoveDataIfUnused();
 		InvalidateWindowData(WindowClass::StationView, st->index, this->Cargo());
 	}
+
+	Debug(linkgraph, 1, "R3R FJOB graph={} cargo={} stations={} sumk={} us={}",
+			this->LinkGraphIndex().base(), (uint)this->Cargo(), (uint)size, r3r_fjob_sumk,
+			std::chrono::duration_cast<std::chrono::microseconds>(std::chrono::steady_clock::now() - r3r_fjob_start).count());
 }
 
 /**
@@ -241,7 +291,10 @@ void LinkGraphJob::Init()
 		uint distance_anno;
 		if (express) {
 			/* Compute a default travel time from the distance and an average speed of 1 tile/day. */
-			distance_anno = (edge.TravelTime() != 0) ? edge.TravelTime() + DAY_TICKS : calculate_distance() * DAY_TICKS;
+			const uint32_t travel_time = (edge.TravelTime() != 0) ? edge.TravelTime() : calculate_distance() * DAY_TICKS;
+			/* R3R: punish an in-between stop in proportion to the travel time of the edge
+			 * (see R3R_LINKGRAPH_STOP_PENALTY_PERCENT). Replaces the former fixed + DAY_TICKS. */
+			distance_anno = static_cast<uint>(static_cast<uint64_t>(travel_time) * (100 + R3R_LINKGRAPH_STOP_PENALTY_PERCENT) / 100);
 		} else {
 			distance_anno = calculate_distance();
 		}
@@ -298,7 +351,7 @@ void Path::Fork(Path *base, uint cap, int free_cap, uint dist)
  * @param max_saturation Maximum saturation of edges.
  * @return Amount of flow actually pushed.
  */
-uint Path::AddFlow(uint new_flow, LinkGraphJob &job, uint max_saturation)
+uint Path::AddFlow(uint new_flow, LinkGraphJob &job, uint max_saturation, NodeID dest)
 {
 	if (this->GetParent() != nullptr) {
 		LinkGraphJob::Edge &edge = job[this->GetParent()->node].GetEdgeTo(this->node);
@@ -310,11 +363,20 @@ uint Path::AddFlow(uint new_flow, LinkGraphJob &job, uint max_saturation)
 				return 0;
 			}
 		}
-		new_flow = this->GetParent()->AddFlow(new_flow, job, max_saturation);
+		new_flow = this->GetParent()->AddFlow(new_flow, job, max_saturation, dest);
 		if (this->flow == 0 && new_flow > 0) {
 			job[this->GetParent()->node].Paths().push_back(this);
 		}
 		edge.AddFlow(new_flow);
+
+		/* R3R: record the same flow keyed by final destination. At the parent station,
+		 * cargo heading for \a dest continues via this leg's node. This is the only
+		 * place that knows both the destination and the actual (capacity-clamped)
+		 * amount, so the destination table is built here rather than in FlowMapper,
+		 * which only sees legs with all destinations already mixed together. */
+		if (dest != INVALID_NODE && new_flow > 0) {
+			job[this->GetParent()->node].Dests().AddFlow(job[dest].Station(), job[this->node].Station(), new_flow);
+		}
 	}
 	this->flow += new_flow;
 	return new_flow;

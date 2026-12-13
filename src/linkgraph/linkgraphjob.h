@@ -121,6 +121,7 @@ private:
 		uint received_demand = 0;              ///< Received demand towards this node.
 		PathList paths{};                      ///< Paths through this node, sorted so that those with flow == 0 are in the back.
 		FlowStatMap flows{};                   ///< Planned flows to other nodes.
+		FlowStatMap dests{};                   ///< R3R: planned flows keyed by final destination instead of by origin (derived, not saved).
 		std::span<DemandAnnotation> demands{}; ///< Demand annotations belonging to this node.
 		std::span<Edge> edges{};               ///< Edges with annotations belonging to this node.
 
@@ -159,6 +160,14 @@ public:
 	std::unique_ptr<uint[]> demand_matrix;                        ///< Demand matrix.
 	uint demand_matrix_count = 0;                                 ///< Count of non-zero entries in demand_matrix.
 	std::vector<DemandAnnotation> demand_annotation_store;        ///< Demand annotation store.
+
+	/**
+	 * R3R: whether the destination-keyed flows in the node annotations are complete.
+	 * Not saved: a job restored from a savegame starts with incomplete data, so its
+	 * result is not published and the stations keep their previous table until the
+	 * next recalculation.
+	 */
+	bool r3r_dests_complete = false;
 
 	DynUniformArenaAllocator path_allocator; ///< Arena allocator used for paths
 
@@ -204,6 +213,19 @@ public:
 		 * @return Flows.
 		 */
 		const FlowStatMap &Flows() const { return this->node_anno.flows; }
+
+		/**
+		 * R3R: get the flows running through this node, keyed by final destination.
+		 * Populated while flow is pushed; empty until the first push towards a node.
+		 * @return Destination-keyed flows.
+		 */
+		FlowStatMap &Dests() { return this->node_anno.dests; }
+
+		/**
+		 * R3R: get a constant version of the destination-keyed flows.
+		 * @return Destination-keyed flows.
+		 */
+		const FlowStatMap &Dests() const { return this->node_anno.dests; }
 
 		/**
 		 * Get the paths this node is part of.
@@ -475,7 +497,7 @@ public:
 		}
 	}
 
-	uint AddFlow(uint f, LinkGraphJob &job, uint max_saturation);
+	uint AddFlow(uint f, LinkGraphJob &job, uint max_saturation, NodeID dest = INVALID_NODE);
 	void Fork(Path *base, uint cap, int free_cap, uint dist);
 
 	inline bool GetAnnosSetFlag() const { return HasBit(this->parent_storage, 0); }

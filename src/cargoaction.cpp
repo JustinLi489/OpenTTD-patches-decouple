@@ -198,7 +198,11 @@ bool StationCargoReroute::operator()(CargoPacket *cp)
 {
 	CargoPacket *cp_new = this->Preprocess(cp);
 	if (cp_new == nullptr) cp_new = cp;
-	StationID next = this->ge->GetVia(cp_new->GetFirstStation(), this->avoid, this->avoid2);
+	/* R3R: keep the destination and only change the path. Falls back to the native
+	 * origin-keyed lookup when the packet has no destination or the station has no
+	 * destination-keyed table. */
+	StationID next = this->ge->R3RGetVia(cp_new->GetDestination(), this->avoid, this->avoid2);
+	if (next == StationID::Invalid()) next = this->ge->GetVia(cp_new->GetFirstStation(), this->avoid, this->avoid2);
 	assert(next != this->avoid && next != this->avoid2);
 	if (this->source != this->destination) {
 		this->source->RemoveFromCache(cp_new, cp_new->Count());
@@ -223,7 +227,10 @@ bool VehicleCargoReroute::operator()(CargoPacket *cp, std::vector<CargoPacket *>
 	CargoPacket *cp_new = this->Preprocess(cp);
 	if (cp_new == nullptr) cp_new = cp;
 	if (cp_new->GetNextHop() == this->avoid || cp_new->GetNextHop() == this->avoid2) {
-		cp->SetNextHop(this->ge->GetVia(cp_new->GetFirstStation(), this->avoid, this->avoid2));
+		/* R3R: see StationCargoReroute above. */
+		StationID next = this->ge->R3RGetVia(cp_new->GetDestination(), this->avoid, this->avoid2);
+		if (next == StationID::Invalid()) next = this->ge->GetVia(cp_new->GetFirstStation(), this->avoid, this->avoid2);
+		cp->SetNextHop(next);
 	}
 	if (unlikely(this->source != this->destination)) {
 		this->source->RemoveFromMeta(cp_new, VehicleCargoList::MoveToAction::Transfer, cp_new->Count());

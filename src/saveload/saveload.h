@@ -438,6 +438,8 @@ enum class SaveLoadVersion : uint16_t {
 	R3RArticOverride, ///< Saveload version: 369, R3R: placeholder, no field is gated on it (this copy is not the live framework).
 	R3RParked, ///< Saveload version: 370, R3R: Train::r3r_parked, the depot parking flag of the in-depot GOTO_COUPLE exemption (KI-118 fix A).
 	R3RArticOverrideSaved, ///< Saveload version: 371, R3R: baked overrides are written to the savegame (mirror of the live src/sl constant).
+	R3RPaxDestination, ///< Saveload version: 372, R3R: placeholder, no field is gated on it (this copy is not the live framework; CargoPacket::destination lives in src/sl/cargopacket_sl.cpp).
+	R3RDestFlows, ///< Saveload version: 373, R3R: placeholder, no field is gated on it (this copy is not the live framework; StationGoodsDestFlowStructHandler lives in src/sl/station_sl.cpp).
 
 	MaxVersion, ///< Highest possible saveload version.
 };

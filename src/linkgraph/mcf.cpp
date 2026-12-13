@@ -11,6 +11,7 @@
 #include "../core/math_func.hpp"
 #include "mcf.h"
 #include "../3rdparty/cpp-btree/btree_map.h"
+#include <chrono> // R3R (第 598 轮): read-only MCF timing.
 
 #include "../safeguards.h"
 
@@ -486,7 +487,7 @@ uint MultiCommodityFlow::PushFlow(DemandAnnotation &anno, Path *path, uint min_s
 {
 	dbg_assert(anno.unsatisfied_demand > 0);
 	uint flow = std::min(std::max(anno.demand / accuracy, min_step_size), anno.unsatisfied_demand);
-	flow = path->AddFlow(flow, this->job, max_saturation);
+	flow = path->AddFlow(flow, this->job, max_saturation, anno.dest);
 	anno.unsatisfied_demand -= flow;
 	return flow;
 }
@@ -667,6 +668,14 @@ MCF1stPass::MCF1stPass(LinkGraphJob &job) : MultiCommodityFlow(job)
 		accuracy = Clamp(IntSqrt((4 * accuracy * accuracy * size) / demand_count), CeilDiv(accuracy, 4), accuracy);
 	}
 
+	/* R3R (第 598 轮): read-only counters. The outer loop runs again whenever
+	 * demand is left OR a cycle had to be eliminated, and EliminateCycles is
+	 * O(N*E) per call, so the number of rounds is what turns "one more edge" into
+	 * a superlinear cost jump. */
+	uint r3r_rounds = 0;
+	uint r3r_cycle_rounds = 0;
+	auto r3r_mcf_start = std::chrono::steady_clock::now();
+
 	do {
 		more_loops = false;
 		for (NodeID source = 0; source < size; ++source) {
@@ -699,7 +708,17 @@ MCF1stPass::MCF1stPass(LinkGraphJob &job) : MultiCommodityFlow(job)
 			if (!source_demand_left) finished_sources[source] = true;
 			this->CleanupPaths(source, paths);
 		}
-	} while ((more_loops || this->EliminateCycles()) && !job.IsJobAborted());
+		++r3r_rounds;
+		if (!more_loops && this->EliminateCycles()) {
+			more_loops = true;
+			++r3r_cycle_rounds;
+		}
+	} while (more_loops && !job.IsJobAborted());
+
+	Debug(linkgraph, 1, "R3R MCF1 graph={} nodes={} rounds={} cyclerounds={} us={}",
+			job.LinkGraphIndex().base(), (uint)size, r3r_rounds, r3r_cycle_rounds,
+			std::chrono::duration_cast<std::chrono::microseconds>(
+					std::chrono::steady_clock::now() - r3r_mcf_start).count());
 }
 
 /**
@@ -739,4 +758,8 @@ MCF2ndPass::MCF2ndPass(LinkGraphJob &job) : MultiCommodityFlow(job)
 			this->CleanupPaths(source, paths);
 		}
 	}
+
+	/* R3R: the second pass is the last step that pushes flow, so the destination-keyed
+	 * annotations are complete now (unless the job was aborted mid-way). */
+	if (!job.IsJobAborted()) job.r3r_dests_complete = true;
 }

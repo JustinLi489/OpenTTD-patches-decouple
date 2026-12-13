@@ -18,6 +18,7 @@
 #include "../misc_cmd.h"
 #include "../network/network.h"
 #include <algorithm>
+#include <chrono> // R3R (第 598 轮): read-only job timing.
 
 #include "../safeguards.h"
 
@@ -268,7 +269,17 @@ void LinkGraphJobGroup::JoinThread()
 {
 	LinkGraphJobGroup *job_group = (LinkGraphJobGroup *)group;
 	for (LinkGraphJob *job : job_group->jobs) {
+		/* R3R (第 598 轮): read-only comparison of the scheduler's cost estimate
+		 * (C = N^2, which ignores the edge count) against the wall-clock time the
+		 * job actually takes. This is what decides whether jobs overrun their
+		 * join tick and stall the game. */
+		const auto r3r_job_start = std::chrono::steady_clock::now();
 		LinkGraphSchedule::Run(job);
+		const auto r3r_job_us = std::chrono::duration_cast<std::chrono::microseconds>(
+				std::chrono::steady_clock::now() - r3r_job_start).count();
+		Debug(linkgraph, 1, "R3R LGJOB graph={} cargo={} nodes={} edges={} est={} us={}",
+				job->LinkGraphIndex().base(), (uint)job->Cargo(), (uint)job->Graph().Size(),
+				(uint)job->Graph().GetEdges().size(), (uint)job->Graph().CalculateCostEstimate(), r3r_job_us);
 	}
 }
 

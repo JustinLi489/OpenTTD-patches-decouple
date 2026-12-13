@@ -167,7 +167,8 @@ CargoPacket::CargoPacket(CargoPacketID index, uint16_t count, Money feeder_share
 		travelled(original.travelled),
 		source(original.source),
 		first_station(original.first_station),
-		next_hop(original.next_hop)
+		next_hop(original.next_hop),
+		destination(original.destination) // R3R: a split keeps the destination of the original.
 {
 	dbg_assert(count != 0);
 #ifdef WITH_FULL_ASSERTS
@@ -299,6 +300,10 @@ void CargoPacket::PayDeferredPayments()
 {
 	for (CargoPacket *cp : CargoPacket::Iterate()) {
 		if (cp->first_station == sid) cp->first_station = StationID::Invalid();
+		/* R3R: the destination station is gone, so the goal is unreachable. Clearing it
+		 * makes the packet fall back to the origin-based lookup instead of looking up
+		 * a destination that no longer has a flow table. */
+		if (cp->destination == sid) cp->destination = StationID::Invalid();
 	}
 }
 
@@ -667,15 +672,20 @@ bool VehicleCargoList::Stage(bool accepted, StationID current_station, std::span
 		StationID cargo_next = StationID::Invalid();
 		MoveToAction action = MoveToAction::Load;
 
+		/* R3R: when the packet knows its final destination and the station has a
+		 * destination-keyed table, route by destination. Otherwise everything below
+		 * behaves exactly like the native origin-keyed lookup. */
+		const FlowStat *r3r_dest_fs = ge->R3RGetDestFlowStat(cp->GetDestination());
+
 		auto handle_forced_transfer = [&]() {
 			action = MoveToAction::Transfer;
 			/* We cannot send the cargo to any of the possible next hops and
 			 * also not to the current station. */
 			FlowStatMap::const_iterator flow_it(flows.find(cp->first_station));
-			if (flow_it == flows.end()) {
+			if (r3r_dest_fs == nullptr && flow_it == flows.end()) {
 				cargo_next = StationID::Invalid();
 			} else {
-				FlowStat new_shares = *flow_it;
+				FlowStat new_shares = r3r_dest_fs != nullptr ? *r3r_dest_fs : *flow_it;
 				new_shares.ChangeShare(current_station, INT_MIN);
 				for (StationID st : next_station) {
 					if (new_shares.empty()) break;
@@ -695,25 +705,53 @@ bool VehicleCargoList::Stage(bool accepted, StationID current_station, std::span
 			action = MoveToAction::Deliver;
 		} else if (force_transfer && !transfer_cargodist_mode) {
 			handle_forced_transfer();
+		} else if (cp->GetDestination() != StationID::Invalid() && cp->GetDestination() == current_station) {
+			/* R3R: this station is where the cargo is heading, so the journey ends here.
+			 * The native table expresses this by having the current station as a next
+			 * hop; with a destination there is nothing to look up. */
+			cargo_next = current_station;
+			action = VehicleCargoList::ChooseAction(cp, cargo_next, current_station, accepted, next_station);
+		} else if (!transfer_cargodist_mode && cp->GetNextHop() != StationID::Invalid() &&
+				cp->GetNextHop() != current_station &&
+				std::ranges::find(next_station, cp->GetNextHop()) != std::end(next_station)) {
+			/* R3R (第 598 轮): the cargo already carries a next hop (it was set when
+			 * it changed vehicles) and this vehicle still serves that station, so
+			 * the answer is by definition Keep -- Entering the table below would
+			 * draw a fresh random share and could bounce it off the vehicle at an
+			 * intermediate stop. Reusing the previous decision keeps a rider aboard
+			 * through any number of stops and saves one map lookup plus one RNG
+			 * draw per packet per station. It never overrides a delivery: the
+			 * "next hop is here" case is excluded and handled natively below, and
+			 * a forced-transfer order keeps the native path so the Keep-to-transfer
+			 * conversion still happens. */
+			action = MoveToAction::Keep;
 		} else {
 			/* Rewrite an invalid source station to some random other one to
 			 * avoid keeping the cargo in the vehicle forever. */
 			if (cp->first_station == StationID::Invalid() && !flows.empty()) {
 				cp->first_station = flows.FirstStationID();
 			}
-			bool restricted = false;
-			FlowStatMap::const_iterator flow_it(flows.find(cp->first_station));
-			if (flow_it == flows.end()) {
-				cargo_next = StationID::Invalid();
-			} else {
-				cargo_next = flow_it->GetViaWithRestricted(restricted);
-			}
-			action = VehicleCargoList::ChooseAction(cp, cargo_next, current_station, accepted, next_station);
-			if (restricted && action == MoveToAction::Transfer) {
-				/* If the flow is restricted we can't transfer to it. Choose an
-				 * unrestricted one instead. */
-				cargo_next = flow_it->GetVia();
+			if (r3r_dest_fs != nullptr) {
+				/* R3R: sample the next hop towards the packet's own destination. The
+				 * destination entry is never restricted (restricted stations get no
+				 * destination table at all), so no re-draw is needed here. */
+				cargo_next = r3r_dest_fs->GetVia();
 				action = VehicleCargoList::ChooseAction(cp, cargo_next, current_station, accepted, next_station);
+			} else {
+				bool restricted = false;
+				FlowStatMap::const_iterator flow_it(flows.find(cp->first_station));
+				if (flow_it == flows.end()) {
+					cargo_next = StationID::Invalid();
+				} else {
+					cargo_next = flow_it->GetViaWithRestricted(restricted);
+				}
+				action = VehicleCargoList::ChooseAction(cp, cargo_next, current_station, accepted, next_station);
+				if (restricted && action == MoveToAction::Transfer) {
+					/* If the flow is restricted we can't transfer to it. Choose an
+					 * unrestricted one instead. */
+					cargo_next = flow_it->GetVia();
+					action = VehicleCargoList::ChooseAction(cp, cargo_next, current_station, accepted, next_station);
+				}
 			}
 			if (transfer_cargodist_mode && action == MoveToAction::Keep) {
 				handle_forced_transfer();

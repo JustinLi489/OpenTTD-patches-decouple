@@ -432,6 +432,8 @@ enum SaveLoadVersion : uint16_t {
 	SLV_R3R_ARTIC_OVERRIDE,                 ///< R3R: reserved boundary for the de-articulated-group baked overrides. No field is gated on it: the overrides were only ever described in the abandoned src/saveload copy, never written by this framework, so savegames at 369/370 do not contain them.
 	SLV_R3R_PARKED,                         ///< R3R: Train::r3r_parked, the depot parking flag of the in-depot GOTO_COUPLE exemption (KI-118 fix A).
 	SLV_R3R_ARTIC_OVERRIDE_SAVED,           ///< R3R: the baked weight/power/max-speed overrides (Train::*_override) are actually written to the savegame. Must stay a new version: savegames at 369/370 have no room for these three fields.
+	SLV_R3R_PAX_DESTINATION,                ///< R3R: CargoPacket::destination, the final station a cargo packet is heading for (empty for packets written by older versions).
+	SLV_R3R_DEST_FLOWS,                     ///< R3R: GoodsEntryData::dest_flows, the destination-keyed flow table. Must be saved: it feeds cargo generation, so a joining client without it would draw a different RNG sequence than the running ones (desync).
 
 	SL_MAX_VERSION,                         ///< Highest possible saveload version
 

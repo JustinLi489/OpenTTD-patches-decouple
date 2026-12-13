@@ -1921,6 +1921,8 @@ STR_CONFIG_SETTING_NOSERVICE_HELPTEXT                           :When enabled, v
 
 STR_CONFIG_SETTING_R3R_DISPATCH_POOL_CAPACITY                   :Dispatch pool capacity per station yard: {STRING2}
 STR_CONFIG_SETTING_R3R_DISPATCH_POOL_CAPACITY_HELPTEXT          :Maximum number of dispatch schedules which may be stored in one yard of a station. This limits the number of stored schedules only, not the number of trains which may run one of them
+STR_CONFIG_SETTING_R3R_MULTI_STOP_BOARDING                      :Board passengers for later stops: {STRING1}
+STR_CONFIG_SETTING_R3R_MULTI_STOP_BOARDING_HELPTEXT             :When enabled, a vehicle loading cargo may also take cargo whose next hop is one of its upcoming stops, not only the very next one. Cargo stays aboard through the intermediate stops and only changes vehicles where the route requires it
 
 ########### R3R moving block
 STR_CONFIG_SETTING_R3R_MOVING_BLOCK_MARGIN                      :Moving block safety margin: {STRING2} tiles

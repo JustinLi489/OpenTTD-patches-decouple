@@ -170,6 +170,7 @@ NamedSaveLoadTable GetCargoPacketDesc()
 		NSL("source_id",          SLE_CONDVAR(CargoPacket, source.id,            SLE_UINT16, SLV_125, SL_MAX_VERSION)),
 		NSL("travelled.x",        SLE_CONDVAR_X(CargoPacket, travelled.x,        SLE_INT32, SL_MIN_VERSION, SL_MAX_VERSION, SlXvFeatureTest(XSLFTO_AND, XSLFI_CARGO_TRAVELLED))),
 		NSL("travelled.y",        SLE_CONDVAR_X(CargoPacket, travelled.y,        SLE_INT32, SL_MIN_VERSION, SL_MAX_VERSION, SlXvFeatureTest(XSLFTO_AND, XSLFI_CARGO_TRAVELLED))),
+		NSL("destination",        SLE_CONDVAR(CargoPacket, destination,          SLE_UINT16, SLV_R3R_PAX_DESTINATION, SL_MAX_VERSION)),
 
 		/* Used to be paid_for, but that got changed. */
 		NSL("", SLE_CONDNULL(1, SL_MIN_VERSION, SLV_121)),

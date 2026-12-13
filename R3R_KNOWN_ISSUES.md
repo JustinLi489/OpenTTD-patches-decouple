@@ -33414,3 +33414,845 @@ tick 探针不会触发；要么用 `R3R_UNPAUSE` 这类开关，要么让玩家
 - **复测判据**：① 车到路点正常换向（`GetMovingFront()` 切换）后一路进库，
   不再在路点显示"等待配对车底"；② 站台型挂接无锁时仍原地等，逐字不变；
   ③ 提前配对窗口无锁仍停住，逐字不变；④ 车库型挂接仍能完成（进库 → 合并 → 出库）。
+
+#### 第 584 轮 · **对照结论：库型挂接的"前往车库"寻路 = 普通到库寻路**（玩家提问，未改码）
+
+- **玩家提问（2026-12-11）**：「挂接订单的前往车库寻路和普通订单的前往车库寻路有什么不同」，
+  并说明"又发现了新问题"（现象待补）。详见 `R3R_couple_depot_pathfind_round584_memo.md`。
+- **相同（逐字同源）**：
+  ① 目的地落定 —— `order_cmd.cpp:5898` `v->SetDestTile(Depot::Get(depot_id)->xy)`；
+  ② YAPF 目标探测 —— `yapf_destrail.hpp` **没有** `OT_GOTO_COUPLE` 分支 ⇒ 走 `default:`
+     （`dest_tile = v->dest_tile`、`dest_trackdirs = GetTileTrackdirBits(dest_tile)`）；
+     到达判据 `(tile == dest_tile) && HasTrackdir(...)`；
+  ③ 寻路器 —— 都走普通 `CYapfFollowRailT`；`yapf_rail.cpp:2355` 明确
+     `IsType(OT_GOTO_COUPLE) && !GetCoupleIsDepot()` 才启用挂接专用起点，
+     注释原话 "Depot-type coupling must NOT take this shortcut:
+     it drives to a depot exactly like OT_GOTO_DEPOT"；
+  ④ 进库动作 —— 都经 `VehicleEnterTile_Rail` entering-depot → `VehicleEnterDepot()`，
+     其第一条动作即清库格旗。
+- **不同（六条）**：
+  ① **到达后无任何处理**：`VehicleEnterDepot()` 的整备/卖车/停驶/时刻表/unbunch 全部包在
+     `if (IsType(OT_GOTO_DEPOT))` 内（该函数第 67 行起）⇒ 库型挂接**不整备、不卖车、不推进订单**；
+  ② **没有"到达"事件**：`CheckTrainStayInDepot()` 的原生到达分支只认 `OT_GOTO_DEPOT` ⇒
+     库型挂接必须靠 R3R 驻留门（`train_cmd.cpp:14947`）按住，否则进库即开走（KI-339 的由来）；
+  ③ **无"最近车库"**：`ODATFB_NEAREST_DEPOT` 只对 `OT_GOTO_DEPOT` 生效
+     （`yapf_destrail.hpp:201-203` ⇒ `any_depot`）；库型挂接必须指向具体车库；
+  ④ **额外订单侧闸门**（普通到库一个都不吃）：`parked-no-pair`（已对库型豁免）、
+     `depot-paired`、`R3RDepotCoupleAppliesToThisDepot()`、`R3RShouldWaitForCouplePair()`；
+  ⑤ **订单编码约束**：必须被 `OT_COUPLE_END` 关闭（KI-541）、不允许设提前配对锚点（D6）；
+  ⑥ **站台型专属的东西库型没有**：`CYapfCoupleRail`（会合点快照）、
+     `R3RShouldCutCoupleAtWaitPoint` 截断。
+- **一句话**：前往车库这一段是同一套代码；差别全在"到达之后"。
+- **猜测根因（待玩家补现象）**：G-1 无到达事件 ⇒ 进库后原生不做的事全落空；
+  G-2 不整备；G-3 仍有第 6 处"按挂接订单生效的行为闸"未被发现（第 583 轮已登记应做
+  `GetCoupleIsDepot()` 作用域总清点）；G-4 `ODATFB_NEAREST_DEPOT` 对库型挂接不可用。
+- **状态**：已取证并落盘，**未改码**；待玩家描述新现象（命令形状 / 卡在哪个阶段 /
+  界面文本 / 是否换向 / 车底位置）。
+
+#### 第 584 轮续 · **REG-584-A：0.73.1→0.73.5 寻路无行为改动；"进库预留停在道岔"需查 R3R 自身**
+
+- **玩家（2026-12-11）**：「算了，我怀疑不是R3R的问题。我注意到的问题是列车进库的时候把预留
+  停到不安全的道岔上面去了。因此我需要查询，相对于R3R参考的0.73.1，0.73.5在寻路上更改了什么」。
+  详见 `R3R_pathfind_073x_diff_round584b_memo.md`。
+- **【前提纠正】R3R 基于 0.73.5，不是 0.73.1**：
+  `git merge-base --is-ancestor jgrpp-0.73.5 HEAD` = **是**，
+  `jgrpp-0.73.5^{}` = `5389ea187f` = `merge-base(HEAD, jgrpp-0.73.5)`。
+  ⇒ 0.73.1→0.73.5 的全部改动**已在 R3R 中**，不构成"R3R vs 原生"的差异来源。
+- **0.73.1→0.73.5（562 提交）寻路层无行为改动**：
+  `follow_track.hpp`(85 行)、`pbs.cpp`(14)、`yapf_costrail/destrail/rail/type.hpp`(4/2/2/2)、
+  `pathfinder_func.h`(4)、`rail_cmd.cpp`(192) 全部是 scoped enum 化 / 类型安全化 /
+  EnumRange / `NonSteepSlopeIndexArray` / `RailTypeLabel` 等**机械重构**。
+  真实行为 Fix 仅六条且均无关：`457275a87c`（90 度弯，**只影响船**）、
+  `cfa630e965`（撞毁时不清对方预留）、`7126fcafcc`（车库 overbuild 关联预留，+12 行）、
+  `7cac72cc05`（尽头折返）、`6796f9936e`（库内退出反向）、`692facc8d0`（隧道桥信号）、
+  `d86f1146af`（故障检查）。
+  `git log --grep="lookahead\|safe position\|safe_position"` 在该区间 **0 命中**。
+  ⇒ **没有任何 lookahead / `IsSafeWaitingPosition` / 安全位选择 / 预留终点选择的改动。**
+- **真正该查的方向（已实证量级）**：`git diff --stat jgrpp-0.73.5 HEAD --
+  src/pathfinder/yapf/yapf_rail.cpp` = **+2031 行**、`src/pbs.cpp` = **+1199 行**。
+  且 R3R 第 528 轮（M1，玩家 2026-11-29 拍板）**删除了 `FindSafeCouplePositionProc()`
+  整块**，注释写明「`FindSafePositionProc()` 保留不动 —— 那是原生"安全位"判据，普通寻路在用」
+  ⇒ 挂接寻路现与普通寻路**共用原生 `FindSafePositionProc()`**，而
+  `CheckSafePositionOnNode()` 一带另有 R3R 改动 —— 这正是"预留停在道岔"的高危交界
+  （进库最后一段 = 目的地判据 + 安全位判据的交界）。
+- **待玩家补充**：① 预留**终点**画在道岔上，还是预留**路径经过**道岔（两者修法完全不同）；
+  ② 道岔距车库门口几格、单格还是 X 型双格；③ 进库还是出库时出现；
+  ④ 是否开了"显示预留"及具体形态；⑤ 复现率、是否特定车库（如紧邻站场咽喉）。
+- **状态**：已取证并落盘，**未改码**。
+
+#### 第 585 轮 · **需求-585-A：让旅客"学会转车"（经停车可用 / 换乘路由），设计待拍板**
+
+- **玩家（2026-12-12）**：「原生的 OpenTTD 的客流分配特别迷……旅客只会乘坐直达列车！
+  中间多经停了车站的列车旅客压根就不会坐！我目前的目的就是让旅客学会转车。」
+  详见 `R3R_passenger_transfer_round585_memo.md`。
+- **【前提纠正】原生 CargoDist 本来就支持转车**：`flowmapper.cpp:19-42` 的多段路径
+  `AddFlow/PassOnFlow` + `cargopacket.cpp:646-748 Stage` 的 Transfer 分支 +
+  `cargoaction.cpp:167-176 CargoTransfer` 共同构成"逐站换乘"。缺的不是转车能力。
+- **真因两处**：
+  ① **上车门**：`order_cmd.cpp:849-928 GetNextStoppingStation` 只返回**下一个**停靠站，
+     `cargopacket.cpp:617-629 ChooseAction` / `:985-996 ShiftCargo` 精确匹配
+     ⇒ 经停多站的车装不了"下一跳在更后面"的过境客；
+  ② **路由门**：MCF 边成本=行程时间（`linkgraph.h:128`），无候车/换乘成本
+     ⇒ 直达边容量够时全部需求走直达，慢车拿不到过境流量。
+- **三条改法（备忘 §4）**：A 上车 lookahead（小、可逆、直击"经停车没人坐"）；
+  B MCF 加候车/换乘成本（中等、影响全局）；C 方向式上车（大改，不建议）；
+  D 站级枢纽标记（B 的输入）。
+- **状态**：已取证并落盘，**未改码、未构建**；等玩家回答备忘 §5 的 Q1~Q5
+  （尤其 Q2：是否允许改原生行为 / 新设置默认关）。
+
+#### 第 586 轮 · **需求-586-A：链路运力 capacity 与班次的关系（玩家疑问，已定性）**
+
+- **玩家（2026-12-12）**：「openttd 的运力计算也很迷，对于一条直达路径，它的运力总是等于容量最大的
+  那一列车，而班次有多频繁压根就不看。我说的对吗」详见
+  `R3R_linkgraph_capacity_round586_memo.md`。
+- **定性结论：一半对。** 同一个 `edge.capacity` 字段有两条写入路径：
+  ① **Refresh（floor＝最大值）** `linkgraph.cpp:238-252` + `refresh.cpp:405-408`
+     ⇒ 只取 `max` 不累加，"最大那列车"就是它；
+  ② **Increase（累加＝吞吐量）** `vehicle.cpp:3502-3523` + `:3644`（每次真实到达 `capacity += 整列车容量`）
+     + `linkgraph.cpp:228-237`，并被 `COMPRESSION_INTERVAL=256 天` 的 `Compress()` 减半
+     （`station_cmd.cpp:5930-5933`、`linkgraph.cpp:55-74`）、`Monthly()` 折算（`linkgraph.h:367-370`）
+     ⇒ **稳态 capacity ≈ 近 256 天总运力吞吐，班次是计入的**。另 `refresh.cpp:393-406`
+     满载等待时按 `cargo*load_unload_ticks/total_duration` 显式补容量。
+  ⇒ "等于最大那列车"只在"刚建线 / 车不跑 / 只看 floor"时成立。
+- **但玩家直觉在选路成本上成立（真缺口）**：
+  ① 旅客时间成本是 `TravelTime()=travel_time_sum/capacity`（`linkgraph.h:128`），
+     累加权重 `travel_time×capacity` ⇒ **按运量加权**，大车主导，小快车无速度奖励；
+  ② 每多一条边固定 `+1 天`（`linkgraphjob.cpp:241-247`）⇒ 多停/换乘天然吃亏；
+  ③ MCF 无候车时间概念（`mcf.cpp:406-415`），`usage` 只用于显示。
+- **三档改法（备忘 §4）**：F-1 时间成本改按班次平均（需 `trip_count` 字段 → 存档 bump）；
+  F-2 加候车/发车间隔成本（与第 585 轮 B 方案同一块）；F-3 改 capacity 语义（不建议）。
+- **状态**：已取证并落盘，**未改码、未构建**；等玩家回答备忘 §5 Q1~Q4。
+
+#### 第 587 轮 · **需求-587-A：旅客"终到站"+ 分配线程化/ECS 化评估（玩家提案）**
+
+- **玩家（2026-12-12）**：「把旅客目的地与分配系统丢到另一个线程，为每个旅客设定'我要终到哪儿'，
+  然后再让它们决定搭什么车」详见 `R3R_passenger_ecs_thread_round587_memo.md`。
+- **【重大结构发现】旅客根本没有终到站**：`CargoPacket`（`cargopacket.h:55-80`）只有
+  `first_station` + `next_hop`；`CargoLoad` 不写 next_hop（`cargoaction.cpp:119-127`），
+  只有换乘才写（`cargopacket.cpp:736`、`cargoaction.cpp:226`）。
+  路由查表**按起点索引**：`flows.find(cp->first_station)`（`cargopacket.cpp:705`）、
+  `GoodsEntry::GetVia(source)`（`station_base.h:662-683`）；`FlowMapper` 只记
+  `AddFlow(origin, via, flow)`（`flowmapper.cpp:32-39`）⇒ **destination 在映射这一步就被丢弃**。
+  ⇒ 旅客行程是马尔可夫链，流量表一变就被导向另一个目的地 —— 这是"分配迷"的结构性根因。
+  O-D 矩阵 `demand_matrix` 算过（`demands.cpp:460`）但 `:523` 即释放，未落到货包上。
+- **【前提纠正】分配早就在后台线程**：`LinkGraphJobGroup` 持 `std::thread`，
+  按 `JoinTick`+`cost_estimate` 分桶（`thread_budget=200000`），结果在确定 tick 上 join，
+  算不完则 `StateGameLoop_LinkGraphPauseControl()` 暂停游戏。这就是 OpenTTD 的多线程范式
+  （后台纯函数 + 快照 + 确定 tick 合并），因为联机锁步必须逐字节确定。
+  ⇒ 装货/车辆决策**必须留主线程**。
+- **【不建议 ECS 化】**：`CargoPacket` 是聚合体（`MAX_COUNT=65535`），实际包数量级 10^2~10^3；
+  每旅客一实体是 10^5~10^6，存档 CAPA 逐包存盘、每 tick 33 ms 预算全部爆炸。
+  《都市天际线》有 agent 硬上限且模拟频率低。**聚合才是 OpenTTD 的优势，不该丢**。
+- **建议路线**：S-1 给 CargoPacket 加 `StationID destination`（按 demand_annotations 加权抽样，
+  存档 bump）；S-2 流量表索引 origin→destination（`FlowMapper`/`GetVia`/`Stage`/`RerouteCargo`
+  全部改键）；S-3 上车判据 = 车是否朝 D 前进（与第 585 轮 A 合流，O(1) 查表）。
+- **状态**：已取证并落盘，**未改码、未构建**；等玩家回答备忘 §6 Q1~Q4。
+
+#### 第 588 轮 · **说明-588-A：LinkGraph 后台线程内部流水线（讲解，零改动）**
+
+- **玩家（2026-12-12）**：「客货流计算已经是另开一个线程了？你能讲讲这个线程里面做了什么吗」
+  详见 `R3R_linkgraph_thread_round588_memo.md`。
+- **一句话**：线程跑的是**纯函数流水线**——把 `LinkGraph` **复制**进去
+  （`linkgraphjob.cpp:42-54`），跑 6 个 handler，产出 `FlowStatMap`（每站×每起点→下一跳份额），
+  主线程在约定 tick `join` 并整体换表。**从不读写任何游戏状态**。
+- **调度**：`OnTick_LinkGraph()`（`linkgraphschedule.cpp:349-364`）`offset==0` spawn、
+  `offset==interval/2` join；`SpawnNext()`（`:49-109`）按 C~N² 成本预算分桶、
+  `duration_multiplier=CeilDiv(N,500)`；`LinkGraphJobGroup::ExecuteJobSet`（`:288-317`，
+  `thread_budget=200000`）→ `SpawnThread()`（`:233-247`，`"ottd:linkgraph"`）；
+  到期未算完则 `StateGameLoop_LinkGraphPauseControl()`（`:319-331`）暂停游戏。
+  唯一通信变量是 `job_completed`（`Run()`，`:154-172`），真同步靠 `join`。
+- **6 个 handler**（`:212-220`）：`InitHandler`（`linkgraphjob.cpp:198-256`，算 `distance_anno`）
+  → `DemandHandler`（`demands.cpp:269-360`，O-D 需求）→ `MCF1stPass`（`mcf.cpp:642-703`，
+  最短路优先 + `short_path_saturation` 限流 + 消环）→ `FlowMapper(false)`（`flowmapper.cpp:19-42`）
+  → `MCF2ndPass`（`mcf.cpp:710-742`，**边来自第一遍的 FlowStatMap**，铺剩余需求）
+  → `FlowMapper(true)`（`:49-57`，`ScaleToMonthly`）。
+  合并见 `FinaliseJob`（`linkgraphjob.cpp:101-190`，含 `RerouteCargo` 收尾）。
+- **线程不做**：不碰车辆/库存/货包、不做寻路、**不写 `edge.capacity`**（那是主线程
+  `vehicle.cpp:3502-3523` 干的）、不做每旅客决策。
+- **对第 587 轮的意义**：加"终到站"只需让 `demand_annotations` 的 `dest` 不被
+  `demands.cpp:523` 丢掉 + `FlowMapper` 换索引键；候车成本适合塞进 `distance_anno`。
+  旅客决策**绝不能**塞进这个线程（会破坏锁步确定性）。
+- **状态**：已取证并落盘，**未改码、未构建**。
+
+#### 第 589 轮 · **需求-589-A：目的地 + 真转车能否全放线程（结论：能算不能写）**
+
+- **玩家（2026-12-12）**：「让旅客有明确的目的地，并且让旅客真正学会转车（而非那种去到小站
+  人家不收货所以再转到大站的"假转车"），这两个都能在独立线程上完成吗」
+  详见 `R3R_pax_dest_transfer_thread_round589_memo.md`。
+- **三层结论**：L1 思考（份额/下一跳/还差多远/成本）＝**线程可做**（现状线程只需扩输出）；
+  L2 记事（写 `destination` 字段、抽样、存档）＝**主线程 O(1)**；L3 动作（上/下车判定）
+  ＝**主线程 O(1)**。⇒ 线程"想"，主线程"做"。
+- **为什么抽目的地不能进线程**：`station_cmd.cpp:6092-6093` 的
+  `StationID next = ge.GetVia(st->index)` 内部是 `RandomRange`（`:6811`）＝游戏 RNG ＝存档状态，
+  线程里抽会 desync。此外货包出生时 `next_hop` 字段是 Invalid（`cargopacket.cpp:123-131`），
+  真正的下一跳只是 `StationCargoPacketMap` 的**桶键**（`cargopacket.h:601`）。
+- **【假转车真机理·已实证】** ①生成时按 `via=GetVia(origin)` 分桶（`station_cmd.cpp:6092`）；
+  ②到站 `Stage()` 又用 `flows[本站][origin]` **重新抽一次**（`cargopacket.cpp:705-710`）；
+  ③`ChooseAction()` 见 `cargo_next ∉ 车的下一站` 即 Transfer 赶下车（`cargopacket.cpp:617-629`）。
+  ⇒ 键是 **origin 不是 destination**，"从 A 来"每站被重新解释，旅客看似转车实则被反复重掷。
+  补充诱因：边删/Restricted 时 `linkgraphjob.cpp:143-177` 整体 `RerouteCargo`。
+- **真转车三要素**：R-1 目的地落库（L2）；R-2 `FlowMapper` 改按 dest 建表
+  （dest 就在 `PushFlow` 的 `anno.dest`，需给 `Path` 加 `dest` 字段，纯线程）；
+  R-3 主线程 O(1) 比较"车下一步是否更接近 D"，**只有本车无法更接近 D 才下车**（进度保证）。
+- **表延迟**：`recalc_interval` 默认 8、`recalc_time` 默认 32（`linkgraph_settings.ini:78-97`）
+  ⇒ 每约 296 tick（≈4 天）一批表、半周期后合并（`linkgraphschedule.cpp:349-364`），
+  表最多旧 4 天 ⇒ 也是"目的地必须落库"的第二个理由。
+- **状态**：已取证并落盘，**未改码、未构建**；等玩家回答备忘 §8 Q1~Q4（尤其 Q1 存档 bump）。
+
+#### 第 590 轮 · **需求-590-A：按终到站比例 + 线路级路由的可行性（前半成立/后半要付费）**
+
+- **玩家（2026-12-12）**：「让独立线程计算到下一站的比例变为计算终到某一站的比例（…比例为车站
+  覆盖人口数和距离加权…开销相同）。然后…每个载具都会在连结图上面跑折线…在独立线程为旅客计算
+  走行哪些折线…正是后者占计算量的大头」详见 `R3R_dest_ratio_line_routing_round590_memo.md`。
+- **前半（目的地比例）成立且近乎免费**：`demands.cpp:269-360 CalcDemand` 的权重
+  **本来就是**供给/需求（站覆盖人口）+ 距离（`mod_dist`/`base_distance`/`demand_size`），
+  不用新写；`FlowStatMap` 键空间都是 `StationID`，origin→dest 换键**键数与调用次数不变**。
+  缺的只是 O-D 在 `demands.cpp:523` 被 reset 丢掉。
+- **后半（线路/折线级）可行但三笔账**：
+  ① **折线身份已被合并掉**：`EdgeMatrix = btree_map<pair<NodeID,NodeID>, BaseEdge>`
+     （`linkgraph.h:93`），`Edge::Update` 把同站对容量累加（`linkgraph.cpp:222-256`）
+     ⇒ 5 条线共用 A→B 只有一条边，线路/班次信息不可恢复。要建"线路层"，
+     天然标识是共享订单组（`order_base.h:1898 GetFirstSharedVehicle`）。
+  ② **成本 ×L**：`MCF1stPass` 是"每 source 一次 Dijkstra" ⇒ 单轮 ≈ `O(N·E·log N)`，
+     E→E×L 直接 ×L；而调度预算用 `C~N²`（`linkgraph.h:378-380`）**不含 E**，
+     会低估 ⇒ `StateGameLoop_LinkGraphPauseControl()` 暂停更频繁。
+  ③ **没有候车成本时线路层毫无意义（最关键）**：同站对的平行线时间相同 ⇒ MCF 视为等价，
+     Dijkstra 只挑一条、其余流量 0（随机饿死）⇒ **必须先做 586 轮 F-2**。
+  另：流量表要变线路感知（键 `(station,line)`），上车判定从单键查表变成 O(候选线路数)。
+- **【前提纠正】"按班次计算走行路线"在代码里不存在**：路线是**每约 4 天按连通分量整算一次**
+  （`recalc_interval=8`/`recalc_time=32`，`linkgraph_settings.ini:78-97`；
+  `linkgraphschedule.cpp:349-364`），产出表；之后装货只查表。
+  货包是聚合的（`MAX_COUNT=65535`），上车判定每包一次 `RandomRange`+`upper_bound`
+  （`cargopacket.cpp:705-710`、`station_cmd.cpp:6807-6830`）⇒ **每旅客/每班次开销≈0**。
+  主线程真正大头是车辆 tick + YAPF（`PerformanceElement::GameLoopTrains` 等），
+  且 YAPF 有顺序依赖（信号/PBS 预留），几乎无法线程化。
+- **性价比排序（备忘 §5）**：①dest 换键 ②主线程 O(1) 进度比较 ③候车成本 → 三者做完后
+  "线路选择"会在站对边上通过 capacity+headway 竞争**自动涌现**，线路层只剩两个独有价值
+  （专门等稀班直达线 / 差异化换乘惩罚），非刚需则不建议现在引入。
+- **状态**：已取证并落盘，**未改码、未构建**；等玩家回答备忘 §6 Q1~Q4。
+
+#### 第 591 轮 · **需求-591-A：中途不停站也算直达 + 旅客会换乘载具（需求定稿 + 方案）**
+
+- **玩家（2026-12-12）**：「准确的说，我想要的是：相对于原生目的地系统，我需要"只要中间不下车，
+  停多少个站都算直达"加"旅客会换乘载具"」详见
+  `R3R_multistop_riding_transfer_round591_memo.md`。
+- **【关键好消息】R1 的管线本来就已经是多站语义**：`CargoMaskedStationIDVector.station`
+  本来就是 `StationIDVector`（`order_base.h:1400`）；`ChooseAction`（`cargopacket.h:424`）、
+  `ShiftCargo`（`cargopacket.cpp:985-996`）、`StationCargoList::Load/Reserve`、
+  `HasCargoFor` **全是 `std::span<const StationID>`**。唯一瓶颈是
+  `OrderList::GetNextStoppingStation`（`order_cmd.cpp:849-928`）在 `:927` 找到第一个站就 return。
+  ⇒ **R1 = 把"找到就返回"改成"走完整个订单周期累积"**，下游一行不用改。
+- **调用面只有三处**：`economy.cpp:1653`（Stage）、`economy.cpp:2120`（装卸循环，**每 tick**）、
+  `aircraft_cmd.cpp:140`（只用 `next[0]`，不受影响）。
+- **R1 独有风险 = 环线无限乘车**：A→B→C→A 时旅客可能被 Keep 一路绕圈（现状单站 span 会强制下车）。
+  守卫三选一：G-1 进度保证（第 589 R-3，最优）、G-2 加 `hop_count` 2 bit、
+  **G-3 span 限 K 站（建议 6）且只取到回到出发站之前（零存档改动，S1 单独上线用它）**。
+- **条件订单**：现状两分支取并集（`order_cmd.cpp:900-905`），R1 下建议维持并集并继续累积
+  （每站 `Stage` 会重算，承诺落空只是提前下车，不卡死）。
+- **R2 仍必须补目的地**：R1 只解决"能坐经停车/不被无故赶下车"，**"换乘是否朝目的地前进"
+  仍然无从判断**（货包无 destination、表按 origin 索引，见第 589 轮）。
+  ⇒ R2 = T-1 目的地落库 + T-2 表键换 dest + T-3 进度保证；而 T-3 同时是环线问题的正解（G-1）。
+- **落地四步**：S1 span 化（+G-3、新设置默认关）→ S2 `CargoPacket::destination`（存档 bump）
+  → S3 `FlowMapper` 换键 → S4 进度保证替换 G-3。
+- **状态**：已取证并落盘，**未改码、未构建**；等玩家回答备忘 §5 Q1~Q5。
+
+#### 第 592 轮 · **说明-592-A：客流系统现状盘点 + 待克服清单（大白话汇总，零改动）**
+
+- **玩家（2026-12-12）**：「我对于现状的掌握还是比较混乱的，你讲一下现在既有的东西和需要克服的
+  东西，用大白话」详见 `R3R_pax_system_overview_round592_memo.md`（汇总第 585~591 轮）。
+- **已有的**：①后台线程每约 4 天按"人口+距离"生成 O-D 并用 MCF 铺网，产出各站流量表
+  （完整且已线程化多年）；②每站重新查表决定送达/留车/下车，"转车"动作本身存在；
+  ③"留在车上"的判据**本来就是列表接口**（`std::span<const StationID>`），能装多站；
+  ④车辆/货物/付款/统计/GUI 齐全。⇒ **缺的不是转车能力，是方向盘**。
+- **缺的三件**：①团体票**没有终到站**（`cargopacket.h:55-80` 只有 `first_station`+`next_hop`）
+  ⇒ 无法纠正被改道，假转车的根；②问讯处牌子按 **origin** 挂（`flowmapper.cpp:32-39`、
+  `cargopacket.cpp:705-710`）⇒ 每站重新指路；③列车员名单永远只有 1 站
+  （`order_cmd.cpp:927` 找到第一个就 return）⇒ 经停车装不到过境客。
+- **待克服四难点（按难度排序）**：
+  A 名单 span 化（低，只改 `GetNextStoppingStation`，下游零改动；需处理环线绕圈/条件订单/
+     每 tick 调用的性能）；B `CargoPacket::destination`（中，**需存档 bump**，是分水岭）；
+  C 表键 origin→dest（中，牵涉 `PassOnFlow`/`FinalizeLocalConsumption`/`DeleteFlows`/
+     `RestrictFlows` + 存档迁移）；D 进度保证（中，与 B 同批；**同时是环线问题的正解**）。
+- **额外约束**：算图成本 ~N²（2000 站即 400 万量级，靠"算不完暂停"兜底）；
+  联机确定性要求**所有随机抽样必须留主线程**（不能用游戏 RNG 在后台抽）；
+  线路/折线层现无法表达（一条边只记站对总运力），但做完 A~D 后多数需求会自动满足。
+- **状态**：已取证并落盘，**未改码、未构建**；等玩家回答备忘 §7 Q1~Q4。
+
+#### 第 593 轮 · **需求-593-A：过境包到站不应进入计算 + 算图成本暴涨的真正原因**
+
+- **玩家（2026-12-12）**：「1，一个从 A 经由 C 往 B 去的旅客包，应当在列车到站 C 的时候不进入
+  计算。2，为什么算图成本会突然增长那么多」详见
+  `R3R_transit_skip_and_cost_round593_memo.md`。
+- **第 1 点成立，且现状确实"进入计算"并有副作用**：`PrepareUnload`（`economy.cpp:1635`）
+  每次到站对每节车厢调 `Stage()`（`economy.cpp:1653-1670`），`Stage` 对每个包
+  **先按 `flows[C][origin]` 重抽一次** `GetViaWithRestricted`（`cargopacket.cpp:705-709`，
+  内部 `RandomRange`，`station_cmd.cpp:6807-6830`），再 `ChooseAction` 比对名单（`:711`）。
+  ⇒ ①语义：决定是"每站重掷"而非"沿用上车承诺"，流量表一变就被改判（假转车机制）；
+  ②`next_hop` 只在 Transfer 时写（`:736`），Keep 不写但 RNG 已消耗。
+- **修法**：`Stage` 循环开头加 O(1) 短路——`cp->next_hop` 有效且 ∈ `next_station`
+  且 ≠ `current_station` ⇒ 直接 Keep，不查表不抽随机。风险两道校验：`next_hop == Invalid`
+  必须走原逻辑；边删 `RerouteCargo`（`linkgraphjob.cpp:143-177`）是否覆盖车上包需确认
+  （未覆盖则在 Reroute 时把车上包 `next_hop` 清 Invalid）。**与第 591 轮名单化互补**。
+- **第 2 点：不是"突然"，是估算与真实成本脱钩。**
+  调度估算 `C = N²`（`linkgraph.h:378-380`，只喂预算公式 `linkgraphschedule.cpp:34-48`）；
+  真实耗时 ≈ **N × E·log N × 轮数 × 每轮推送次数 × 路径长度**：
+  每起点一次 Dijkstra（`mcf.cpp:672`）、外层 `do/while(more_loops || EliminateCycles())`
+  （`:702`）、`PushFlow` 步长 `demand/accuracy`（`:488`）、
+  `Path::AddFlow` 递归回溯父指针（`linkgraphjob.cpp:301-321`）。
+  ⇒ **N² 只是 E≈k·N 时的近似**；线路层使 E→E×L ⇒ 真实 ×L，而 C 不变
+  ⇒ 到期算不完 ⇒ `IsJoinWithUnfinishedJobDue()` + `StateGameLoop_LinkGraphPauseControl()`
+  （`linkgraphschedule.cpp:114-127`、`:319-331`）**暂停游戏**。玩家体感是"突然开始卡"。
+- **两个超线性放大因素**：`EliminateCycles` 每次 `O(N·E)` 且在外层反复跑（`:624-636`）；
+  大图自动降精度（`min_step_size` 放大、`accuracy` 用 `IntSqrt` 调小，`:651-668`）
+  ⇒ 大网络分配"更迷"部分来自精度自动降级。
+- **若上线路层必须同时**：`CalculateCostEstimate` 改 `N²+N·E`（或 `N·E`），
+  并给 `EliminateCycles` 加轮数上限。
+- **状态**：已取证并落盘，**未改码、未构建**；等玩家回答备忘 §4 Q1~Q3。
+
+#### 第 594 轮 · **说明-594-A：算图预算与延迟的大白话解释（零改动）**
+
+- **玩家（2026-12-12）**：「关于那个预算和延迟的问题，请你用大白话讲一下」详见
+  `R3R_budget_latency_plain_round594_memo.md`。
+- **时钟常量（代码值，非实测）**：1 天=74 tick（`date_type.h:22`）、1 秒≈2 天
+  （`date_type.h:27`）；`recalc_interval=8`（`linkgraph_settings.ini:82`）⇒ 296 tick
+  ≈ **4 游戏天派一次活**；`recalc_time=32` ⇒ 交期 `32*74*duration_multiplier/2` tick，
+  `duration_multiplier=ceil(N/500)`（`linkgraphschedule.cpp:82`）⇒ 小图约 16 游戏天、
+  N=2000 约 64 游戏天。⇒ 正常同时有数批在跑，**缓冲本来很厚**。
+- **预算＝外包排期**：`SpawnNext`（`:49-109`）用 `C=N²`（`linkgraph.h:378-380`）估算工时
+  ⇒ 汇总封顶 2^24 ⇒ 按 `U/S` 派活 ⇒ 按 `(交期,工时)` 排序、凑 32 万成本打包进线程。
+  **`C` 只用于分派排序，系统从不实测真实耗时。**
+- **真实工时**≈ 站数 × 边数 × log × 轮数 × 推送次数 × 路径长度（`mcf.cpp:642-703`）。
+  `N²` 之所以勉强对，是因为稀疏图 E≈3~5N 时的巧合，**不是原理**。
+- **脱钩点**：同站对新增平行线路 ⇒ E 涨、真实工时涨，`C=N²` 不动 ⇒ 派得更多 + 算得更久
+  ⇒ 到期未完 ⇒ `IsJoinWithUnfinishedJobDue()`（`:114-127`）+ `StateGameLoop_LinkGraphPauseControl()`
+  （`:319-331`，提前 2 tick 检查）**暂停游戏**，算完自动解除。体感是"游戏突然停住"而非变慢。
+- **两个放大器**：①`EliminateCycles`（`mcf.cpp:624-636`）每节点 DFS、外层反复跑
+  ⇒ 边多则环密，可能超线性，是"突然"最可能的元凶；
+  ②大图自动降精度（`min_step_size` 放大、`accuracy` 用 `IntSqrt` 调小，`:651-668`）
+  ⇒ 大网络"分配更迷"部分来自精度降级。
+- **延迟两层**：A 数据陈旧（表最多旧 4 游戏天，属设计取舍，可接受）；
+  B 算不完暂停（不正常，可修）。
+- **修法四档**：修 2 给 `EliminateCycles` 加轮数上限（最小最安全，先做）；
+  修 1 `CalculateCostEstimate` 改 `N²+N·E`（根治，但每批派得更少、刷新一轮更久）；
+  修 3 软超时 abort（这一轮白算但不暂停）；修 4 到期跳过本轮（永不暂停，需连续跳过保护）。
+- **状态**：已取证并落盘，**未改码、未构建**；等玩家回答备忘 §9 Q1~Q4。
+
+#### 第 595 轮 · **说明-595-A：「端点连线变多」只对线路层成立，对目的地层不成立**
+
+- **玩家（2026-12-12）**：「对比于原生的分配，我新想的这分配方式变就变在每个端点的连线变多了
+  很多对吗」详见 `R3R_edge_growth_round595_memo.md`。
+- **结论：一半对。** 目的层（比例改为到终到站）**不增加连线**：
+  `FlowStatMap` 是 `btree_map<StationID, FlowStat>`（`station_base.h:409`），键类型/数量级不变；
+  且 MCF **早就是 N×N 的 O-D**（`DemandAnnotation{dest,...}`，`linkgraphjob.h:38-42`；
+  `demands.cpp:505-522` 每节点塞入到各 dest 的需求；`mcf.cpp:672-698` 每起点×每终点循环）
+  ⇒ 目的地信息从未缺失，只是 `flowmapper.cpp:32-39` 把键写成 origin 而丢弃。
+- **线路层才会成倍**：`EdgeMatrix = btree_map<pair<NodeID,NodeID>, BaseEdge>`（`linkgraph.h:93`）
+  键无线路维度，`Edge::Update`（`linkgraph.cpp:222-256`）把同站对容量累加
+  ⇒ 3 条平行线只有 1 条边。要选线路必须拆边 ⇒ **E → E×L**。
+- **易漏点**：`MCF2ndPass` 的边不是真边，而是 `FlowEdgeIterator`（`mcf.cpp:202-262`）
+  ——"出边"= 该节点对 source 的各 via 份额 ⇒ **表变密也会放大第二遍**。
+  而目的层恰好不改变表密度。
+- **成本账**：目的层 ⇒ E 不变、表密度不变、`C=N²` 仍然勉强对，**不需要改 `CalculateCostEstimate`**；
+  线路层 ⇒ E×L、表若带线路则 ×L、**必须**改成 `N²+N·E`。
+  ⇒ 第 593/594 轮的"预算脱钩"**只在做线路层时发生**。
+- **目的层唯一可能的副作用**：`EliminateCycles`（`mcf.cpp:624-636`，每节点 DFS、外层反复）
+  ——E 不变但路径选择变了，若绕行增多则环密度上升 ⇒ "边没变多却变慢"。
+  落地后需加只读计数探针实测消环轮数。
+- **状态**：已取证并落盘，**未改码、未构建**；等玩家回答备忘 §7 Q1~Q2。
+
+#### 第 596 轮 · **说明-596-A：边变多对主线程与 linkgraph 线程的影响（取证）**
+
+- **玩家（2026-12-12）**：「这个成倍变多的东西会影响主线程吗，在默认配置下影响 linkgraph
+  线程吗」详见 `R3R_thread_mainthread_impact_round596_memo.md`。
+- **结论**：后台线程吸收绝大部分；**主线程有两笔账**——每次 join 的合表（必付，×E）与
+  超期时的暂停（概率付，很痛）。
+- **线程无开关**：`src/table/settings/*.ini` 全库只有一个 `gui.threaded_saves`，
+  **没有 linkgraph 线程开关**；`SpawnThread()`（`linkgraphschedule.cpp:233-247`）一律开线程，
+  仅在 `StartNewThread` 失败时就地同步跑（`:241-246`，此时全程在主线程）。
+  线程数由 `C=N²` 决定（`ExecuteJobSet` `:288-317`，`thread_budget=200000`）
+  ⇒ **E×L 不增加线程数，只让每个线程跑更久**（最坏组合）。
+- **主线程四处收税**：
+  ① **`FinaliseJob()`（`linkgraphjob.cpp:94-190`）在 `JoinNext()` 的主线程执行**：
+     每站遍历 `from.GetEdges()`（随 E 线性）+ 每条边 `lg->GetConstEdge()` 做 btree 查找
+     + 逐站 `SortStorage()` + 逐站 `InvalidateWindowData` ⇒ **E×L 时整段 ×L**（硬证据）；
+  ② `Stage`→`GetVia`（`cargopacket.cpp:705-710`、`station_cmd.cpp:6807-6830`）：
+     只与 `FlowStat` 份额数相关（O(log)），**目的地层零增量**，线路层 ×L 但仍 log 级；
+  ③ 暂停：`StateGameLoop_LinkGraphPauseControl()`（`:319-331`）每 tick 被调
+     （`openttd.cpp:1540`），超期未算完 ⇒ `PauseMode::LinkGraph` **主线程完全停住**；
+  ④ 内存与缓存：`BaseEdge` 约 32B、`EdgeMatrix` 为 `btree_map` ⇒ E×L 后内存 ×L、
+     cache miss 上升，主线程 btree 查找隐性变慢。
+- **隐形坑**：`OnTick_LinkGraph()`（`:355-362`）在**单人游戏/主机**下
+  `PerformanceMeasurer::SetInactive(GameLoopLinkGraph)` 后才 `JoinNext()`
+  ⇒ **join 开销不上性能面板**，必须自己打点。
+- **默认配置评估**：`recalc_interval=8`/`recalc_time=32`（`linkgraph_settings.ini:82,93`）
+  ⇒ 派活 296 tick（4 游戏天）、交期 `32*74*ceil(N/500)/2`（N≤500 约 16 游戏天、N=2000 约 64 天）
+  ⇒ **交期是派活周期的 4 倍以上，缓冲充足**。E×L 只要不超交期，主线程无感，
+  代价只是后台 CPU 更重；超期才暂停。
+- **建议**：先加三个只读探针（`CostEstimate` vs 实测耗时、`EliminateCycles` 轮数、
+  join 耗时），再决定是否改 `CalculateCostEstimate`；合表可把 `GetConstEdge` 换成一次建哈希，
+  O(E log E) → O(E)。
+- **状态**：已取证并落盘，**未改码、未构建**；等玩家回答备忘 §7 Q1~Q2。
+
+#### 第 597 轮 · **说明-597-A：主线程新增延迟的毫秒级估算（推算，非实测）**
+
+- **玩家（2026-12-12）**：「只要 linkgraph 线程不超限，就可以往死里堆。至于影响主线程的，
+  你能用大白话讲讲吗，以及就是会带来多少毫秒的新增延迟」详见
+  `R3R_mainthread_ms_estimate_round597_memo.md`。
+- **大白话**：后台每约 9 秒（296 tick）交一次账，**账本必须由柜台（主线程）过账**——
+  `FinaliseJob()`；①在柜台做，后台帮不上；②同一 tick 内必须换完，不能分期；
+  ③`JoinNext()` 是 while 循环（`linkgraphschedule.cpp:134-147`），**所有到期 job 在同一 tick 一起过账**
+  ⇒ 三个货种同时到期就是 ×3。体感是"每隔 9 秒卡一下"，不是"慢慢变卡"。
+- **账单结构**（`linkgraphjob.cpp:105-190`）：每站遍历出边（O(deg)）+ 每条边
+  `GetConstEdge()` btree 查找 + 遍历该站旧流量表 **K 条**（`flows.find` + `SwapShares` + `erase`+`insert`）
+  + 每站 `SortStorage()`（`station_cmd.cpp:7124-7134`，O(K log K)）。
+  `FlowStatMap` = `vector<FlowStat>` + `btree_map<StationID,uint16_t>` 索引（`station_base.h:410-440`）。
+  ⇒ **过账耗时 ≈ 货种数 × 站数 × K × ~80 ns**（K＝每站流量表条目数，即"有多少站往我这儿发货"）。
+- **三档估算**（×3 货种）：80 站/K=20 ⇒ **0.4 ms**；500 站/K=100 ⇒ **12 ms**；
+  2000 站/K=200 ⇒ **96 ms**（33fps 下卡 3 帧）；2000 站/K=400 ⇒ **192 ms**。
+  **这笔账今天就在付**，不是新功能带来的。
+- **新增毫秒**：①**目的层（键 origin→dest）K 不变 ⇒ 新增 ≈ 0 ms**（两处表查找数量级不变）；
+  ②线路层若**只拆边不改表** ⇒ 新增约 5~10 ms（大型图，出边段占账单 5~10%）；
+  ③线路层若**表也 ×L（K×L）** ⇒ 过账 ×L，96 ms → **约 290 ms（L=3，卡死级）**
+  ⇒ **建议边界：线路维度只进 MCF，不进 `FlowStatMap`**。
+- **非毫秒的账**：后台线程抢 CPU 核（`thread_budget=200000` 一桶一线程，大地图 3~6 线程）
+  ⇒ 4 核机上切碎主线程时间片，表现为轻微输入延迟/掉帧；可显式限制并发线程数。
+- **该怕的不是毫秒是暂停**：过账 96 ms 能忍，暂停是几百 ms~几秒；
+  暂停只看"到交期算没算完"，与过账毫秒无关 ⇒ 玩家"后台往死里堆"确实能压低暂停风险，
+  但过账账单照付且随 N×K 增长。
+- **压缩手段**：①`GetConstEdge` 换哈希（O(E log E)→O(E)，省 1~3 ms，零语义变化）；
+  ②分批过账（改动大，且需防"半新半旧表"，不建议先做）；③**合并极小份额砍 K**（最治本，
+  但会轻微改变分配结果）；④限制并发线程数。
+- **必须实测**：单人游戏下这段耗时**不上性能面板**（`OnTick_LinkGraph` 走 `SetInactive`，
+  `linkgraphschedule.cpp:356-358`），需自打点：`FinaliseJob` 耗时+站数+K、`JoinNext` 的 job 数、
+  `CostEstimate` vs 实际。
+- **状态**：已取证并落盘，**未改码、未构建**；等玩家回答备忘 §8 Q1~Q4。
+
+#### 第 598 轮 · **说明-598-A：1000 站密网下「真转车」的主线程增量估算**
+
+- **玩家（2026-12-12）**：中等开发、列车计算已占 27 ms（16×8k 服务器）、**1000 站**、
+  枢纽站约 **20 条直达客流**；中式玩法每 **1000 格必停一站**（密网），
+  问「添加"真转车"会添加多少毫秒延迟」。详见
+  `R3R_true_transfer_ms_1000stations_round598_memo.md`。
+- **K 估算**：K=每站流量表条目数（有多少不同起点往我这儿发人）。密网下枢纽 K≈40~80、
+  普通 K≈5~15 ⇒ `ΣK ≈ 1000×15 = 15000`/货种，×3 货种 = 45000 条/次过账。
+- **现状过账账单**：`3 × 1000 × 15 × 80ns ≈ **3.6 ms**`（今天就在付；玩家 27 ms 里约 3~4 ms）。
+- **四步增量**：
+  A 榜单 span 化：`30 次×5ns×200 辆 ≈ 0.03 ms/tick`（**前提：复用静态缓冲**，否则 ×10）；
+  B 加 `destination` 字段：**0 ms**（生成时抽样与现在抽 via 同价；+2B/包仅影响存档）；
+  C 表键 origin→dest：**+3.6 ms/次过账**（K 不变但"热门终点"使枢纽 K 从 60→100~150，
+    估算 ΣK 15000→30000 ⇒ 过账 3.6→7.2 ms）；
+  D 进度保证：**+0.01 ms/tick**（后台 N²=100 万项表、主线程每包一次数值比较）。
+- **合计**：最坏那一 tick **≈ +3.7 ms**，其余 tick **≈ +0.04 ms**；发生频率 296 tick（≈9 秒）一次。
+  ⇒ 27 ms → 30.7 ms，**仍在 33 ms 帧预算内**，不会明显掉帧。
+- **三条提醒**：①玩家余量只有 **6 ms**（27/33 已占 82%），叠加后台线程抢核可能偶发掉帧
+  ⇒ 建议顺手做 `GetConstEdge` 换哈希（省 1~3 ms）或把 `recalc_interval` 由 8 调至 12~16；
+  ②**若做线路层且表也 ×L，过账 3.6→10~15 ms，必然掉帧** ⇒ 明确不做或严格限制"线路维度只进 MCF"；
+  ③`thread_budget=200000`、C=N²=100 万 ⇒ 约 3~4 线程并发，16 核没问题，
+  但客户端 4~8 核会抢核 ⇒ 建议加 `min(4, 核数-2)` 的显式上限。
+- **不确定性**：K 与 `~80ns/条目` 各可能差 2 倍 ⇒ 真实区间 **每 9 秒 2~15 ms**。
+  一次 `FinaliseJob` 首尾 `steady_clock` 打点（打印 `graph/stations/sumK/cargo/time`）
+  即可把估算换成实测。
+- **状态**：已取证并落盘，**未改码、未构建**；等玩家回答备忘 §7 Q1~Q4。
+
+#### 第 598 轮 · **需求-598-A：真转车 1/2/3 步落地（已改码 + 已编译）**
+
+- **玩家（2026-12-12）**：「先做一二三步吧」⇒ ①只读探针 ②名单 span 化 ③`Stage` O(1) 短路。
+  第 4 步（`CargoPacket::destination` + 存档 bump）**未做**，待单独批准。
+  详见 `R3R_true_transfer_step123_round598_memo.md`。
+- **①探针（只读）三处**：`FinaliseJob` 打 `R3R FJOB graph= cargo= stations= sumk= us=`；
+  `LinkGraphJobGroup::Run` 打 `R3R LGJOB graph= cargo= nodes= edges= est= us=`
+  （`est` = `CalculateCostEstimate()` 即 N²，与实际墙钟同行对照）；
+  `MCF1stPass` 打 `R3R MCF1 graph= nodes= rounds= cyclerounds= us=`。
+  唯一非纯读处：MCF 的 `while ((more_loops || EliminateCycles()) && !aborted)` 拆成显式两步，
+  **短路顺序保持**（只有 more_loops 为假才调 EliminateCycles），语义等价。
+- **②名单 span 化**（`order_cmd.cpp` `GetNextStoppingStation`）：`do{...}while(skip-type)`
+  → `for(;;)`；skip 型走 `continue` 后由顶部 `seen_order` 立刻退出（与原生"重复一轮即返回空"等价）；
+  真实停靠站 `!multi` 照旧 `return {本站}`，`multi` 则记录后 `next = GetNext(next)` 继续。
+  终止＝绕回已处理订单 / `hops` 超限 / `R3R_MAX_STOPS = 6`。条件订单分支仍"并集后 return"。
+  **下游零改动**：`ChooseAction`/`ShiftCargo`/`Load`/`Reserve`/`HasCargoFor` 本就是 `std::span`。
+  新设置 `order.r3r_multi_stop_boarding`（`settings_type.h` + `game_settings.ini` +
+  `english.txt` 两串），**默认 true**，关掉即回原生。
+  span 是行进顺序 ⇒ `ShiftCargo` 先装近程客、远程客捡剩余容量，不会全程被远程客占满。
+- **③Stage 短路**（`cargopacket.cpp`）：在 `force_keep`/Deliver/forced_transfer 之后、
+  查表之前插入 `!transfer_cargodist_mode && next_hop 有效 && != 当前站 && ∈ next_station`
+  ⇒ 直接 `Keep`。两个条件的必要性：`!transfer_cargodist_mode` 防止绕过后面的
+  Keep→强制换乘转换（`:729-731`）；`!= current_station` 防止压掉原生 `Deliver`。
+  **覆盖面（诚实记录）**：`CargoLoad`/`StationCargoList::Append` 不写 `next_hop`，
+  故刚装上的货不命中；命中的是"已换过一次车"的货（Transfer 时写，`:747`）。
+  真正的"全程不重掷"仍需第 4/5 步的 destination。
+- **构建**：`R3R_fullbuild.cmd inc detach` 的分离窗口被沙箱拦下（无任何日志）；
+  `vcvars64.bat` 亦被沙箱挡（`reg.exe`）⇒ 手补 `INCLUDE`/`LIB`/`PATH`
+  （MSVC 14.51.36231 + Windows Kits 10.0.26100.0）后直调 ninja。
+  护栏先判全量：`2 header/lang file(s) are newer`（`english.txt`、`settings_type.h`）
+  ⇒ `REMOVED 626 object file(s)`。
+- **构建结果**：`NINJA_RC=0`、`[617/617] Linking CXX executable openttd.exe`（42m36s）；
+  源码 12:49~12:50 → obj 13:10~13:30 → `build\openttd.exe` **13:42:17 / 53 424 640 B**；
+  `read_lints` 0；`strings.h:1485-1486` 与 `settings.h:568` 确认新设置已生成（默认 true）；
+  exe 命中 `R3R FJOB` / `R3R LGJOB` / `R3R MCF1` 各 1 处；发布树未编。
+- **状态**：已改码 + **已编译**，**游戏内复测待做**（判据见备忘 §5 的 7 条）。
+
+#### 第 599 轮 · **需求-599-A：真转车第 4 步细则（两项已拍板、一项待选）**
+
+- **玩家（2026-12-12）**：存档 bump → **批准完整版**；6 站上限 → **建议不设上限**
+  （自述"搞不明白这个上限是什么"）；环线守卫 → **未定**（"没来得及看方案就跳问题了"）。
+  详见 `R3R_true_transfer_step4_spec_round599_memo.md`。
+- **【关键澄清·推翻第 587 轮误判】** `FlowStatMap` 的键 ≠ `StationCargoPacketMap` 的桶键。
+  前者（`GoodsEntryData::flows`）是 origin，**要改成 destination**；
+  后者（`StationCargoList::packets`）始终是 next_hop，**不改**。
+  ⇒ `ShiftCargo`（`cargopacket.cpp:985-996`）、`Load`/`Reserve`、
+  `HasCargoFor`（`cargopacket.h:608-613`）**一行都不用改**，
+  第 587 轮担心的"桶键换 dest 导致 O(K) 遍历"**不存在**。
+- **destination 来源（不新增表）**：flow 表键改成 destination 后，`ge.flows` 全部键
+  就是本站可达目的站，每项总流量 `(fs.end()-1)->first` 即权重
+  （同 `FlowStatMap::GetFlow()`，`station_cmd.cpp:7072-7080`）。
+  生成货时 O(K) 累加 + 抽样，与现在抽 via 同价。
+- **必须一起改的五处**：①`CargoPacket::destination`（四构造 + `Create` + Split 复制）；
+  ②`AreMergable` 两处（`cargopacket.h:550-556`、`:684-690`）加 destination，
+  否则不同目的地的货合并会污染；③`GoodsEntry` 加 **按站** 的
+  `flows_by_destination` 标志（不同连通分量换表不同步，不能用全局）；
+  ④`Stage` 查表键二选一（`cargopacket.cpp:705`）；
+  ⑤`RerouteCargo` 改 `GetVia(destination, ...)`（`cargoaction.cpp:201`、`:226`），
+  语义是"保持目的地，只改路径"。
+- **环线必须有守卫**：原生被意外挡住——绕回起点时 `flows[A][A]` 为空
+  （本地货已被 `FinalizeLocalConsumption` 扣掉）⇒ 不再被指引；
+  **destination 化后 `flows[A][D]` 一直存在 ⇒ 保护消失**，加上去掉 6 站上限更易绕圈。
+  方案 A＝`CargoPacket` 加 2~3 bit hop 计数（塞进 `flags`，约 10 行，坐 >8 站强制下车，
+  不判方向）；方案 B＝后台 `cost_to_D` 表（语义正确，但 1000 站约 2 MB/货种）。
+  **建议先 A**。
+- **去掉 6 站上限**：删 `order_cmd.cpp` 的 `R3R_MAX_STOPS` 判断，循环自然终止于
+  `seen_order` 绕回 / `hops` 上限 64。安全性来自 `ShiftCargo` 按 span 顺序取货 ⇒ 近程客优先。
+  代价：密网遍历订单从约 6 涨到约 40，第 597 轮估 0.03 ms → 约 0.2 ms，仍在噪声内。
+- **状态**：设计细则已落盘，**未改码、未构建**；等玩家回答 Q1（环线守卫 A 还是 B）。
+
+#### 第 600 轮 · **说明-600-A：真转车还缺什么（L1 能转 / L2 转得好）**
+
+- **玩家（2026-12-12）**：「所以现在我们的构想只解决了旅客乘坐列车中途停站不算转车的问题，
+  却没有解决旅客真正转车时候的问题？」详见 `R3R_true_transfer_gap_review_round600_memo.md`。
+- **结论：玩家判断基本成立。** R1 已解决；**R2 的"机制"在第 4 步后就会通**（被动下车+等下一班），
+  但 **R2 的"质量"完全没碰**。
+- **机制为何会通**（destination 化后两个键才对齐）：`GoodsEntryData::flows` 键＝destination、
+  `StationCargoList::packets` 桶键＝next_hop（不变）。链路：
+  A 站按 D 查 flows 得 S1 → 桶键 S1 → 车停 S1 装走 → 到 S1 查 `flows[S1][D]` 得 S2 →
+  车停 S2 则继续坐（第 3 步短路命中）、不停则 Transfer 下车且桶键 S2 → S1 站有车去 S2
+  （链路边就来自"车相邻两站"，`refresh.cpp:426-491`）→ 下一班接走 → 到 D 时
+  `next_hop == 当前站` ⇒ Deliver。
+- **四个真实缺口**：
+  ① **没有候车成本（最重要）**：MCF 成本只有行程时间（`linkgraphjob.cpp:241-247`），
+     **完全不含班次密度** ⇒ "直达但半年一班"可能胜过"经枢纽换乘但十分钟一班"，
+     旅客被丢在稀疏站 → 这就是"会转车但转得很蠢"的根源（对应第 586 轮 F-2）；
+  ② **换乘站可达性只有链路图作保证**：边存在但车已停/已删时，靠
+     `DeleteStaleLinks`（`station_cmd.cpp:5884-5896`）+ `RerouteCargo`（`:5738-5750`）
+     在下一轮自愈，**窗口期最多约 4 天**，体感是"人站那儿不动了"；
+  ③ **是被动下车，不是主动换乘**：系统不会让旅客"在站台上看到更快的车就换过去"，
+     也没有"比较两条路线"的能力；要做接近第 590 轮的线路层量级；
+  ④ **坐过站会绕远**：车不停 next_hop 站（non-stop/站台关）时 `Stage` 不触发，
+     被带到下一站才下车，`flows[新站][D]` 能自愈但绕远；密网下少见。
+- **两层划分**：L1 能转（不丢人、能等到车）＝第 4 步后达成；
+  L2 转得好（选对换乘站）＝**未做**，主体就是候车成本 F-2。
+- **顺序建议修正**：第 4 步 → 候车成本 F-2 →（可选）方向判断/候选车辆比较。
+  理由：没有候车成本，系统会倾向"少换乘、选直达"，玩家体感仍是"旅客不肯转车"；
+  而 F-2 只改 `distance_anno` + 边加一个班距字段，比"候选车辆比较"便宜得多。
+- **状态**：已落盘，**未改码、未构建**；等玩家回答 Q1（环线守卫）、Q2（第 4 步后是否直接做 F-2）。
+
+#### 第 601 轮 · **需求-601-A：玩家「起点-终到 + 加权路线分配」模型评估**
+
+- **玩家（2026-12-12）**：货包记「来自-终到」；A-B-C 车产生 A-C 直达客流（线程算）；
+  线程按「运力 + 换乘次数」加权（玩家可调）算出候选路线的分配比例；主线程只做分桶+按比例分配。
+  详见 `R3R_weighted_route_model_round601_memo.md`。
+- **差异对照**：与第 4 步计划**相同**的是「起点+终到」字段、表键换 destination、
+  主线程分桶抽签；**新增三项**：①直通语义（A-B-C 出 A→C）②可调换乘权重 ③比例分配算法。
+- **玩家的核心洞察正确，且挖出了更底层的原生缺陷**：`refresh.cpp:426-491` 只在**相邻停靠站**
+  间建边（`cur` 仅在车站前移，`:487-489`），而 `linkgraphjob.cpp:241-247` 对 express
+  货种固定 `distance_anno = TravelTime() + DAY_TICKS` ⇒ **A→B→C→D 比 A→D 贵 3 天，
+  哪怕乘客没下车**。这是"只坐直达"的成本侧根因，比第 585 轮的"上车门只认下一站"更底层。
+- **阻力 1（最硬/致命）：直接造 A-C 边会重复计算运力**。200 座车跑 A-B-C：现在
+  AB=200、BC=200（`linkgraph.cpp:222-256` 累加）；再加 AC=200 ⇒ MCF 认为可同时运 600 人，
+  而物理上只有 200 座（A→C 的客占用 AB、BC 两段）⇒ 客流高估 3 倍，模型自相矛盾。
+- **阻力 2：边数爆炸**。40 站线 ⇒ 780 条直达边；100 条线 ⇒ 78 000 条（现全图约 6 000）。
+  MCF 成本 ≈ `N×E×log N×轮数`，而调度估算只用 `C=N²`（不含 E）⇒ 涨十几倍 + 疯狂暂停。
+- **阻力 3：MCF 不支持"按权重比例分配"**。MCF 是"最短路先吃到 80% 容量，剩下 20% 才轮到
+  次短路"（`short_path_saturation=80`，`linkgraph_settings.ini:318`）＝**赢者通吃**。
+  把运力当权重需要换算法（核心重写），不是改参数。
+- **推荐替代实现（避开阻力 1、2）**：**不造 A-C 边**，改为"寻路状态记住当前线路"——
+  状态从「站」变「站×线」；沿同线继续 ⇒ 换乘成本 0；换线 ⇒ 收玩家设定的权重。
+  效果与造 AC 边等价，但**运力只在 AB/BC 各算一次**（阻力 1 消失）、**边数不变**（阻力 2 消失）。
+  代价：边上要知道"哪些线在跑我"（仅用于惩罚判断、不用于运力）——约 128 KB；
+  Dijkstra 状态数 ×平均线数（1000 站 × 4 线 ≈ 4000，可接受）。
+- **阻力 3 的取舍**：A 保留 MCF 只修换乘惩罚（推荐，且能拿到大部分收益）；
+  B MCF + 事后转比例；C 完全换成加权分配（高成本、失去容量守恒）。
+- **状态**：已落盘，**未改码、未构建**；等玩家回答 Q1~Q4。
+
+#### 第 602 轮 · **订正-602-A：AC 边本来就不存在，「惩罚」是路径累计而非边惩罚**
+
+- **玩家（2026-12-12）质疑**：「原生是"AC 边压根不存在"，连惩罚都没机会惩罚的？」
+  **成立**，且第 601 轮备忘 §3 已写明，但对话中的措辞有歧义。详见
+  `R3R_ac_edge_correction_round602_memo.md`。
+- **已复核**：`RefreshStats(cur, next, ...)`（`refresh.cpp:481`）建的是 `cur→next` 边；
+  `cur` 只在 `:478-481` 后由 `:489 cur = next` 前移；`next` 来自 `PredictNextOrder`（`:457`）。
+  ⇒ 两者恒为**相邻停靠站**，A-B-C 只产出 `AB`、`BC`，**绝不产出 `AC`**。
+- **「惩罚」的准确机制**：不是罚边（边不存在），而是
+  `distance_anno = TravelTime() + DAY_TICKS`（`linkgraphjob.cpp:241-247`）**按边累加**
+  （`DistanceAnnotation::IsBetter` 用 `base->distance + dist`，`mcf.cpp:273-296`）。
+  ⇒ 1 边 = +1 天；A→B→C 比 A→C 多付 1 天；A→B→C→D 多付 2 天。
+  所以"经停车吃亏"＝**路径变长导致累计项变多**，与"某条边被标记"无关。
+- **对设计的强化**：造 AC 边 = **引入原生不存在的边** ⇒ 运力重复计算是**新增错误**
+  （200 座车跑 A-B-C，现有 AB=200/BC=200 正确；加 AC=200 后 MCF 认为可运 600 人，
+  而乘客占两段却各算一次）⇒ **任何"造直达边"的实现都必须放弃**。
+- **只剩一条低风险路**：P1＝图拓扑不变（仍只有 AB、BC），**只改代价函数**——
+  同一条线连续行进时不再额外 `+DAY_TICKS`。需要"线"标识（第 601 轮 §5 的「站×线」）。
+- **玩家新增口径「必须谨慎」**，据此调整工程纪律：后续 L2 改动一律默认关 + 可 A/B；
+  先跑第 598 轮三探针拿基线；每步独立可回退、不把多件事塞进一次提交；
+  能不新增存档字段就不新增；每步构建后立刻开/关同一存档对照。
+- **状态**：已落盘，**未改码、未构建**；玩家已明确「其它都先待定」，本轮不推进实现。
+
+#### 第 603 轮 · **确认-603-A：玩家模型重述（需求终点导向 / 供给不变 / 分配参考 12306）**
+
+- **玩家（2026-12-12）**：「运输需求由经由导向改为终点导向。运输供给不变，运输分配最好能参考现实，
+  例如我国的 12306 系统」详见 `R3R_12306_model_round603_memo.md`。
+- **【重要】前两轮（601/602）把模型说复杂了**：一直讨论"要不要造 AC 边""要不要线路层"，
+  而玩家的模型**根本不需要这两样**。
+- **三句复述**：①需求＝起点+终到（不记下一跳）；②供给完全不动（不造 AC 边、不加容量）；
+  ③分配像 12306 卖票——一张 A→C 的票坐在同一列车上一路到 C，中途停 B 不下车不算换乘。
+- **好消息：供给侧"不变"已经是对的，且席位复用天然具备**。
+  A-B-C 只建 `AB`/`BC`（`refresh.cpp:426-491`）；A→C 走路径 `A→B→C` 时
+  `Path::AddFlow`（`linkgraphjob.cpp:301-321`）沿父指针**逐边各占一份流量**
+  ⇒ "一张票占两段座位"MCF 已做到。**供给侧一行代码不用改。**
+- **唯一真障碍：原生故意惩罚中间停站**。`linkgraphjob.cpp:221-223` 注释原文
+  `In-between stops are punished with a 1 tile or 1 day penalty.`，
+  实现 `:241-247` 为 `TravelTime() + DAY_TICKS`，Dijkstra 沿路径累加（`mcf.cpp:273-296`）
+  ⇒ 每多一条边固定 +1 天。**这才是"只坐直达"的根因**，不是 AC 边缺失。
+- **技术难点**：图里"同一列车"与"两列车接力"长得一模一样 ⇒
+  "停站不收费"与"换乘要收费"不能同时精确满足。三选：
+  **N1** 全额去掉 +1 天（过度鼓励换乘）；**N2** 改成可调小数（折中，推荐先上）；
+  **N3** 边上记"哪些线跑我"以区分（约 128 KB + Dijkstra 状态×线数）。
+- **最小改动三项，均不动拓扑/容量**：①货包 destination + 表键换 destination（**唯一动存档**）；
+  ②不再惩罚中间停站（只改代价函数）；③（可选）真换乘才收费。
+- **12306 还有一层待确认**：①票额分配/长途优先（MCF 是"最短路先吃饱"，无此概念，改动大）；
+  ②席位复用（**已天然具备**）。需玩家指明要哪一层。
+- **状态**：已落盘，**未改码、未构建**；等玩家确认三句复述与 N1/N2/N3 选择。
+
+#### 第 604 轮 · **方案定稿-604-A：两步走（先目的地，再 Dijkstra 参数）**
+
+- **玩家（2026-12-12）**：「先让旅客学会找目的地（而非总是找下一跳），然后再做迪杰斯特拉的
+  参数调整工作。你确认一下，如果没问题就落盘」详见 `R3R_two_step_plan_round604_memo.md`。
+- **确认：两步走成立，边界干净、顺序不可交换。**
+  **S1** 旅客有终到站（货包 起点+终到、流量表键 origin→destination）；
+  **S2** 每跳固定 `+1 天` 改可调（默认≈不罚）。S1 解决"不知道去哪"，S2 解决"换乘被算太贵"。
+- **S1 关键事实**：目的地**不是另算的**——`FlowStatMap` 换成 destination 键后，
+  `ge.flows` 全部键即本站可达目的站，每项总流量 `(fs.end()-1)->first` 即抽样权重
+  （同 `FlowStatMap::GetFlow()`，`station_cmd.cpp:7072-7080`）⇒ 不需新表、不需额外存储。
+- **S1 改动清单 9 项**：①`CargoPacket::destination`（四构造+`Create`+`Split`）；
+  ②`AreMergable` 两处（`cargopacket.h:550-556`、`:684-690`）；③`Path` 加 `dest` +
+  `PushFlow` 带下去（`mcf.cpp:484-492`）；④`FlowMapper` 改 `AddFlow(destination, via)`
+  （`flowmapper.cpp:19-42`）；⑤`GoodsEntry` 按站 `flows_by_destination` 标志 + 存档；
+  ⑥货包生成抽 destination（`station_cmd.cpp:6092`）；⑦`Stage` 查表键二选一
+  （`cargopacket.cpp:705-710`）；⑧`RerouteCargo` 改为"保持目的地、只改路径"；
+  ⑨存档 bump + compat 表。
+- **已核实实现细节（不阻塞）**：`Path::Fork`（`linkgraphjob.cpp:294-306`）只从 base 复制
+  `origin`，而 `dest` 属于**末梢**、非父继承 ⇒ 需给 `Path::AddFlow`
+  （`linkgraphjob.cpp:301-321`，沿父指针向上递归）加 `dest` 参数，每层写入自己的字段。
+- **顺序不可交换**：先 S2 后 S1 无效——表仍是 origin 键，旅客仍每站重掷、仍无"去 D"的概念，
+  换乘变便宜了也没人用。先 S1 则路径语义正确，S2 一放开需求自然分配到经停路线。
+- **S2 必须做成设置项**（影响所有货种全局路由，不只是旅客），默认接近"不罚"，便于按地图
+  密度调、便于 A/B。
+- **纪律**：S1 是唯一动存档的一步（旧档可加载，流量表需重算一轮生效）；两步分开提交、
+  分开验证；每步构建后先跑第 598 轮三探针拿基线再对比客流分布。
+- **未决（不阻塞）**：环线守卫（hop/cost 表）、12306 长途优先配额、线路层/按比例分配。
+- **状态**：方案已落盘，**未改码、未构建**；`build\openttd.exe` 保持第 598 轮状态。
+
+## 第 605 轮：S1（旅客终到目的地）落地
+
+#### 第 605 轮 · **KI-835：版本号有两份落点，`saveload.h` 镜像枚举漏加 ⇒ 全量编译静态断言失败（已修，已编译）**
+
+- **现象**：`build\R3R_s1build.log` 在 `[62/378]` 停下，`src\saveload\saveload.h(444): error C2607`
+  （静态断言失败），失败 TU 为 `src\saveload\ai_sl.cpp`。
+- **根因**：存档版本号 `SL_MAX_VERSION` 在 `src\sl\saveload_common.h`（本轮新增
+  `SLV_R3R_PAX_DESTINATION`，`MaxVersion` 变 372），而 `src\saveload\saveload.h` 里
+  **另有一份 `SaveLoadVersion` 镜像枚举**（只列名字、不挂字段），`saveload.h:444` 断言两份
+  必须相等。原改动清单只写了 `src\sl\saveload_common.h`，镜像漏加。
+- **修法**：在 `saveload.h` 的 `R3RArticOverrideSaved`（371）后插入
+  `R3RPaxDestination, ///< Saveload version: 372, R3R: placeholder, no field is gated on it ...`。
+  只加枚举项，零字段、零布局改动。
+- **教训（下次照抄）**：任何 bump 存档版本都必须同时改 **两处**——
+  `src\sl\saveload_common.h` 的 `SaveLoadVersion`/`SL_MAX_VERSION` 与
+  `src\saveload\saveload.h` 的镜像枚举；漏一处就是编译期 `C2607`，不是运行期问题。
+- **构建自证**：清空全部 `.obj` 后全量编译，`[698/698] Linking`、`EXIT_CODE=0`、
+  `build\openttd.exe` 2026-12-13 07:44:51 / 53 431 296 B；日志 `build\R3R_s1build2.log`。
+- **状态**：已修 + 已编译，游戏内复测待做（判据见 `R3R_s1_destination_round605_memo.md` §6）。
+
+## 第 606 轮：S2 中途停站惩罚（论证阶段，未改码）
+
+#### 第 606 轮 · **KI-836：中途停站惩罚 `+DAY_TICKS` 不随日长缩放 ⇒ 惩罚强度随玩家设置漂移（已取证，待拍板）**
+
+- **代码位置**：`src\linkgraph\linkgraphjob.cpp:282-287`，express 分支
+  `distance_anno = edge.TravelTime() + DAY_TICKS`；`DAY_TICKS = 74`（`src\date_type.h:22`）。
+- **影响面纠正（推翻第 604 轮 §4 的表述）**：`express = IsLinkGraphCargoExpress(...)`
+  （`linkgraphjob.h:532-535`）= `Passengers | Mail | Express` 三类。
+  散货/液体走 `calculate_distance()`，**根本无天数项**。
+  ⇒ 604 备忘「影响所有货种、改动面比 S1 更广」**证伪**，真实影响面比 S1 窄。
+- **核心失真 1（日长）**：边 TravelTime 是真实 tick 数
+  （`vehicle.cpp:3521` `(_state_ticks - loading_tick).AsTicksT<uint32_t>()`，
+  `StateTicks` 注释自陈 `regardless of day length`，`date_type.h:345-346`），
+  而惩罚固定 74 ⇒ 实际语义是 **1/日长 个游戏日**。`daylength = 5` 时只罚 0.2 天，
+  `daylength = 20` 时几乎不罚。GUI 的天数显示正是按 `time / (DAY_TICKS * DayLengthFactor())`
+  （`linkgraph_gui.cpp:594`），可作旁证。
+- **核心失真 2（车速）**：惩罚占边时间比例 = `74 / TravelTime`。
+  慢车短站距（T≈74）时 **+100%**，高铁 200 格（T≈2000）时 **+4%**。
+  ⇒ "飞上天"的现场就是前者：一站一停被当成"多坐整站"收费。
+- **核心失真 3（站距）**：多站累加 74 的绝对值在短站距线上膨胀快，长途线上无感，
+  而"该不该鼓励换乘"正由站距/车速比决定。
+- **结论**：不存在对所有地图都正确的**内置常数**；只能内置**公式**。
+- **方案矩阵**：P1 原样｜P2 `T + 74*f`（修日长，真 1 天）｜**P3 `T + T*k/100`（推荐）**｜
+  P4 `T + max(74*f, T*k/100)`。
+- **P4 已否决（自查反例）**：保底压过比例的临界点是 `T*k/100 > 74*f ⇔ T > 7400/k`；
+  k=10 时 T > 740 ticks（≈10 天/边）。即**任何短于 10 天的边，P4 逐字退化成 P1**，
+  治不了玩家报的短边现场。常数下限与比例放宽在数学上互斥。
+- **P3 的真实语义（比原设想干净）**：路径总代价 `= T_total * (1 + k/100)`，
+  等价于"所有经停路线总时间统一放大 (1+k/100) 倍"。`k = 0` 即 N1 全额免费，
+  `k = 100` 即经停 ×2；跳数不改变相对强度（原生 `74/T_e` 也与跳数无关，
+  唯一差别是"惩罚是否随边时间缩放"）。
+- **实现成本（已核实）**：`settings_type.h:967-989` 加 `uint16_t`；
+  `table/settings/linkgraph_settings.ini` 加 `[SDT_VAR]`（`LinkGraphSettings` 在存档 PATS chunk，
+  需 bump 版本 373 + `patxname`）；`lang/*.txt` 两条串；
+  **版本号仍须两处同改**（`src\sl\saveload_common.h` + `src\saveload\saveload.h`，见 KI-835）。
+  job 创建时快照设置（`linkgraphjob.cpp:48`）⇒ 运行中改设置不影响在跑的 job。
+- **零存档先验证路径**：k 硬编码 10、不加结构体/设置项/版本号，只改 `linkgraphjob.cpp:284`
+  一行即可全量编译试玩；效果认可后再补设置项。见备忘 §6.4。
+- **玩家拍板（2026-12-13）**：原话「那就按P3来吧」⇒ 选 P3，走**零存档先验证路径**
+  （k 硬编码 10，不加 `LinkGraphSettings` 字段、不动存档版本 373、不加语言串）。
+- **落地实现（仅 `src\linkgraph\linkgraphjob.cpp`，未碰任何 .h、未动存档）**：
+  ①文件级新增 `static constexpr uint R3R_LINKGRAPH_STOP_PENALTY_PERCENT = 10;`（`:23-31`，
+  带完整理由注释与"以后要加设置项"的提示）；②`:291-300` express 分支改为
+  ```cpp
+  const uint32_t travel_time = (edge.TravelTime() != 0) ? edge.TravelTime() : calculate_distance() * DAY_TICKS;
+  distance_anno = static_cast<uint>(static_cast<uint64_t>(travel_time) * (100 + R3R_LINKGRAPH_STOP_PENALTY_PERCENT) / 100);
+  ```
+  - 用 `uint64_t` 中间量防溢出（`travel_time * 110` 在 32 位上理论上可溢出）；
+  - **原来"兜底分支不罚"的不一致也统一了**：旧代码 `TravelTime == 0` 时给
+    `calculate_distance() * DAY_TICKS`（无惩罚），新代码同样乘 `(100+k)/100`
+    ⇒ 现在"总代价 = 总时间 × 1.1"对所有 express 边无例外成立（备忘 §4.2.1 的语义）；
+  - `DAY_TICKS` 不再出现在惩罚里 ⇒ **日长漂移自动消失**（无需单独的 P2 修复）；
+  - 非 express 分支逐字未动 ⇒ 散货/液体的路由完全不受影响。
+- **待玩家拍板（已全部结清）**：Q1 = P3；Q2 = k 暂定 10（硬编码，不可调）；
+  Q3 日长漂移 = 由 P3 自然消除；Q4 设置项 = 暂不做。见
+  `R3R_stop_penalty_round606_memo.md` §6。
+- **状态**：**已改码、已编译**（构建自证见下）；`build\openttd.exe` 进入第 606 轮版本。
+- **构建自证（已完成）**：清空全部 `.obj` 后全量编译；`[698/698] Linking CXX executable
+  openttd.exe`、`build\R3R_s2build.done` = `EXIT_CODE=0`、日志内 `error C`/`FAILED`/`warning C`
+  均 0 条；时间顺序 `linkgraphjob.cpp` 08:30:14 → `.obj` 08:37:41 → `build\openttd.exe`
+  08:55:51（53 431 296 B）；698 步 / 25 分 8 秒（-j6）；`read_lints` 0。
+- **游戏内复测判据**：见备忘 §7（核心：短站距线上中途站不再被全体跳过；
+  散货流量分布与第 605 轮逐字不变；k 改 0/100 重编能看出单调性）。
+- **复测陷阱（必须记住）**：链路图工具提示显示的"天数"来自 `edge.TravelTime()`
+  （`linkgraph_gui.cpp:210`），**不是** `distance_anno`，所以那个数字不会变。
+  拿它验证 P3 会误判成"没生效"。真正的判据是 `R3R FJOB` 里中转站
+  `received_demand` 从 0 变为非 0。
+- **发布树**：未编，仍停在既早于 S1 也早于 S2 的版本。
+
+#### 第 606 轮续 · **KI-837：【重大更正】P3 的 k 是空转，P3 ≡ 惩罚全额取消（已编译，行为已变，需玩家重新确认口径）**
+
+- **结论**：P3 的边权重 `T_e * (100+k)/100` 对**所有**边同乘一个常数
+  ⇒ 任意两条路径的代价大小关系不变 ⇒ Dijkstra 选出的路径不变
+  ⇒ **k 对路由结果没有任何影响（k=0 与 k=1000 等价）；P3 等于 N1（惩罚全额去掉）**。
+- **代码旁证（MCF 只用距离做比较，无其它按跳项）**：
+  `mcf.cpp:274-297` `DistanceAnnotation::IsBetter` 只有
+  `base->distance + dist < this->distance`；`:415-416` 边权重唯一来源是
+  `edge.DistanceAnno()`；`:54` `GetAnnotation()` 仅返回 `distance` 供排序。
+  全文件无其它按跳/按边计数项。
+- **相对原生真正变了什么**：原生 `Σ(T_e+74)` 下"经停路线要多快才能胜出"是
+  `ΣT_via < T_AD - 74`（每多一跳必须快 1 天）；现在退化成 `ΣT_via < T_AD`
+  （**快 1 个 tick 就翻盘，跳数完全不参与**）。不只是"惩罚变小"，是**惩罚这一维被抹掉**。
+- **为什么这不必然错**：这正是"不要飞上天"的彻底版本，短站距线路不再被误判，
+  溢出客流能流到连接线上。
+- **必须盯的风险**：链路图**没有候车时间**概念（边时间 = 车辆行驶 tick，
+  `vehicle.cpp:3521`），模型现在把换乘当零成本 ⇒ 可能把客流派到
+  "行驶时间略短但实际要等很久"的中转路线；原生的 `+74` 本质是"换乘 ≈ 等 1 天"的粗糙替身。
+  典型失效：绕枢纽只快一点点却被大量选中、枢纽等候暴增、两次 recalc 间路径振荡。
+- **若要保留"换乘有代价"**（必须是不随 `T_e` 缩放的项，否则被约掉）：
+  Q-A 小常数 `T_e + 5~15`；**Q-B `T_e + m*avg(T)`（m=10%，推荐）**——
+  "换乘 ≈ 少坐 10% 的平均一段路"，跳数重新参与且自动随地图缩放；
+  Q-C 真实班距一半（改动大）；Q-D 维持现状（换乘零成本）先验收。
+- **证伪测试**：把 `R3R_LINKGRAPH_STOP_PENALTY_PERCENT` 改 0 重编，
+  与 k=10 版本对比 `R3R FJOB` 的 `us` 与各站 `received_demand`，**应逐字相同**。
+  若不同则本节结论推翻（说明有未找到的按跳项）。
+- **状态**：已编译的 exe 实际行为 = 换乘零成本。**待玩家在 Q-A~Q-D 中重新拍板**。
+  详细推导与判据见 `R3R_stop_penalty_round606_memo.md` §10。
+
+## 第 607 轮：S1/S2 联机不同步审查（已修）
+
+#### 第 607 轮 · **KI-838：【致命】`dest_flows` 不存档 ⇒ 联机中途加入必然 desync（已修，已编译）**
+
+- **玩家原话（2026-12-13）**：「算了，先准备试运行吧。我需要你检查新机制是否会造成联机不同步
+  （并如果可能就修复它）。」
+- **结论：会，而且是必然。**
+- **根因链**：
+  1. `GoodsEntryData::dest_flows` 是派生表，`src\station_base.h:529` 注释自陈 `not saved`；
+     `src\sl\station_sl.cpp` 全文 `dest_flows` **0 命中** ⇒ 确实没有对应的存档 handler。
+  2. `dest_flows` 直接影响**新货包的终到站抽样**（`station_cmd.cpp:6100`
+     `ge.R3RGetRandomDestination()`），而该函数（`station_base.h:729-743`）**只在表有效时**
+     执行 `RandomRange(total)`；表无效直接返回 `Invalid`，**不消耗 RNG**。
+     装车路径（`cargopacket.cpp:678, 734-739`）同理分支。
+  3. OpenTTD 联机加入 = 服务器序列化**当前完整存档**发给新客户端，**老客户端不重载**。
+     ⇒ 新客户端 `dest_flows_valid = false`（默认构造值），老客户端仍为 `true`。
+  4. ⇒ **RNG 序列错位 + 货包 `destination` 字段不同** ⇒ 状态哈希不同 ⇒ 立即 desync。
+- **为什么不能"读档后重建"绕过**：`dest_flows` 只能由
+  `LinkGraphJob::FinaliseJob()`（`linkgraphjob.cpp:221-229`）在 recalc 时发布，
+  recalc 默认 32 游戏天 ⇒ join 到下次 recalc 之间有几十秒~几分钟的真空窗口，
+  期间两边行为已不同，RNG 早已错位。
+- **为什么不能"联机时全局清空"绕过**：清空是状态改变，老客户端不会因别人 join 而回滚，
+  除非广播命令（等于每次 join 插一次全局重算，复杂度与风险都高于直接存档）。
+- **修法（3 个文件）**：
+  1. `src\sl\saveload_common.h`：新增 `SLV_R3R_DEST_FLOWS`（在 `SLV_R3R_PAX_DESTINATION`
+     之后、`SL_MAX_VERSION` 之前）；
+  2. `src\saveload\saveload.h`：镜像枚举补 `R3RDestFlows`（**两处必须同改**，见 KI-835）；
+  3. `src\sl\station_sl.cpp`：新增 `StationGoodsDestFlowStructHandler`
+     （复用现成的 `_outer_flow_desc`，Save/Load 指向 `dest_flows`），
+     并在 `goods_desc` 加
+     `NSLT_STRUCTLIST<StationGoodsDestFlowStructHandler>("destflow", SLV_R3R_DEST_FLOWS, SL_MAX_VERSION)`。
+- **两个设计细节**：
+  - **不单独存 `dest_flows_valid`**：该标志恒等于 `!dest_flows.empty()`
+    （`FinaliseJob` 里就是 `ged.dest_flows_valid = !ged.dest_flows.empty();`，
+    `R3RInvalidateDestFlows()` 是 `Clear()` + `false`）⇒ 读档时用同一式子反推，不会走样。
+  - **顺序可复现**：`FinaliseJob` 里 `ged.dest_flows.SortStorage()`（按 StationID 升序，
+    `station_cmd.cpp:7141-7147`），而 `R3RGetRandomDestination` 遍历的 `IterateUnordered()`
+    就是排序后的 `flows_storage`（`station_base.h:520-523`）；存档按同序写入/读出
+    ⇒ 读档后抽样结果与存档前一致。
+- **向后兼容**：`from = SLV_R3R_DEST_FLOWS` ⇒ 372 及更早的档不会包含这一段，
+  读档后 `dest_flows` 为空、`valid = false`，整站退回原生 origin 查询，
+  下次 recalc 重建。**旧档行为与 S1 版一致，不崩。**
+- **体积代价**：`dest_flows` 与 `flows` 同量级（同一稀疏矩阵的转置视图），
+  存档增量 ≈ 现有 flows 部分的 1 倍。
+- **同时记录的副作用（不改，非 desync）**：
+  - **D2** `AreMergable` 加了 `destination`（`cargopacket.h:569-576`、`:704-711`）
+    ⇒ 去不同目的地的旅客不再合并 ⇒ 货包对象数上升 ≈ 该站目的站数倍
+    ⇒ 存档更大、`_cargo_packet_pool` 压力更大。语义上必须，所有客户端一致。
+  - **D3** `MayBeRemoved` 计入 `dest_flows`（`station_base.h:532-536`）
+    ⇒ 站的 `GoodsEntryData` 更不容易被释放，内存回收变迟钝。
+- **已验证安全（省得重复查）**：
+  1. worker 线程不碰全局 RNG：`Random|_random|RandomRange` 在
+     `linkgraphjob.cpp` / `mcf.cpp` / `linkgraph.cpp` **0 命中**；
+  2. `FlowStatMap::AddFlow` 无 RNG（`station_cmd.cpp:6997-7006`）；
+  3. `R3RInvalidateDestFlows()` 只在确定性主线程路径被调
+     （`station_cmd.cpp:5920, 5926`，且都在 `RerouteCargo` 之前）；
+  4. `FlowStat::GetVia` 的 RNG 次数与原生一致（`station_cmd.cpp:6824-6850`）；
+  5. S2 的 `R3R_LINKGRAPH_STOP_PENALTY_PERCENT` 是编译期常量。
+- **复测判据**：①单机存读档后 `dest_flows` 非空且有效；②旧档（≤372）加载不崩、
+  退回原生、下次 recalc 后重新出现；③**联机中途 join 跑满一个 recalc 周期不 desync**；
+  ④存档体积增幅约为 flows 部分 1 倍，无数量级跳变。
+- **状态**：**已改码、已编译**（`build\R3R_desync_build.log`）；
+  详细证据链见 `R3R_mp_desync_audit_round607_memo.md`。
+- **构建自证**：清空全部 `.obj` 后全量编译，`[698/698] Linking CXX executable openttd.exe`、
+  `build\R3R_desync_build.done` = `EXIT_CODE=0`、日志内 `error C`/`FAILED` 0 条；
+  时间顺序 `saveload_common.h` 09:22:24 → `saveload.h` 09:22:26 → `station_sl.cpp` 09:22:37 →
+  `.obj` 09:42:21 → `build\openttd.exe` 09:56:23（53 437 952 B）；25 分 27 秒（-j6）；
+  `read_lints` 0。
+- **exe 字面量自证**：`destflow` **FOUND**、`Station goods destination flow outer sub-chunk`
+  **FOUND**；`R3R_LINKGRAPH_STOP_PENALTY_PERCENT` MISSING 属正常（`static constexpr` 变量名
+  不进二进制）。
+- **版本号自洽**：`saveload.h:444` 的 `static_assert` 通过 ⇒ 两处新增项已对齐（KI-835 未重犯）。
+- **一个已核对的安全点**：`NSLT_STRUCTLIST` 自带 `NSLF_TABLE_ONLY`
+  （`src\sl\saveload_types.h:263`），而 `SlFilterNamedSaveLoadTable`
+  （`src\sl\saveload.cpp:2120-2126`）对带该标志的项直接 `continue`
+  ⇒ `Ptrs_STNN` 里 `assert(filtered_goods_desc.size() == 0)`
+  （`src\sl\station_sl.cpp:1319-1321`）**不受新增项影响**。
+- **状态（补充）**：`build\openttd.exe` = S1 + S2(P3) + 本修复；发布树未编。

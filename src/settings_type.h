@@ -821,6 +821,7 @@ struct OrderSettings {
 	uint8_t  old_timetable_separation_rate;  ///< moved to company settings: percentage of timetable separation change to apply
 
 	uint16_t r3r_dispatch_pool_capacity;     ///< R3R: max number of dispatch pool entries per station yard
+	bool   r3r_multi_stop_boarding;          ///< R3R: let a loading vehicle take cargo for any of its upcoming stops, not just the next one
 };
 
 /** Enumeration of the driving sides of a road vehicle. */

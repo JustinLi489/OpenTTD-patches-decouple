@@ -849,9 +849,25 @@ const Order *OrderList::GetNextDecisionNode(const Order *next, uint hops, CargoT
 CargoMaskedStationIDVector OrderList::GetNextStoppingStation(const Vehicle *v, CargoTypes cargo_mask, const Order *first, uint hops) const
 {
 	static std::vector<bool> seen_orders_container;
+
+	/* R3R (第 598 轮): stations collected by the outermost call when multi-stop
+	 * boarding is enabled. See the tail of this function. */
+	static StationIDVector r3r_stops_container;
+
+	/* R3R (第 598 轮): how many upcoming stops to advertise. Six is enough for the
+	 * "ride through intermediate stops" case while keeping both the per-tick walk
+	 * and the amount of cargo a single vehicle may reserve bounded. */
+	static constexpr uint R3R_MAX_STOPS = 6;
+
+	/* R3R (第 598 轮): only the outermost call collects; the recursive calls made
+	 * for conditional branches keep their native "union of both branches"
+	 * semantics and must not touch the shared container. */
+	const bool r3r_multi_stop = (hops == 0) && _settings_game.order.r3r_multi_stop_boarding;
+
 	if (hops == 0) {
 		if (this->GetNumOrders() == 0) return CargoMaskedStationIDVector(cargo_mask); // No orders at all
 		seen_orders_container.assign(this->GetNumOrders(), false);
+		r3r_stops_container.clear();
 	}
 
 	const Order *next = first;
@@ -872,12 +888,17 @@ CargoMaskedStationIDVector OrderList::GetNextStoppingStation(const Vehicle *v, C
 	const std::span<Order> order_span = v->GetEffectiveOrders()->GetOrderVector();
 	auto seen_order = [&](const Order *o) -> std::vector<bool>::reference { return seen_orders_container[o - order_span.data()]; };
 
-	do {
-		if (seen_order(next)) return CargoMaskedStationIDVector(cargo_mask); // Already handled
+	/* R3R (第 598 轮): was a do { ... } while (skip-type) loop ending in a single
+	 * `return single station`. It is now an unconditional loop whose "skip type"
+	 * case reproduces the old behaviour exactly (the body re-runs, sees that the
+	 * node was already handled, and bails out), while the "real stop" case either
+	 * returns that one station (native) or records it and walks on (multi-stop). */
+	for (;;) {
+		if (seen_order(next)) break; // Already handled
 
 		const Order *decision_node = this->GetNextDecisionNode(next, ++hops, cargo_mask);
 
-		if (decision_node == nullptr || seen_order(decision_node)) return CargoMaskedStationIDVector(cargo_mask); // Invalid or already handled
+		if (decision_node == nullptr || seen_order(decision_node)) break; // Invalid or already handled
 
 		seen_order(next) = true;
 		seen_order(decision_node) = true;
@@ -919,12 +940,36 @@ CargoMaskedStationIDVector OrderList::GetNextStoppingStation(const Vehicle *v, C
 				const OrderUnloadType unload_type = next->GetCargoUnloadType(cargo);
 				return unload_type == OrderUnloadType::Transfer || unload_type == OrderUnloadType::Unload;
 			});
-			if (invalid) return CargoMaskedStationIDVector(cargo_mask);
+			if (invalid) break;
 		}
-	} while (next->IsType(OT_GOTO_DEPOT) || next->IsSlotCounterOrder() || next->IsType(OT_DUMMY) || next->IsType(OT_LABEL) || next->IsType(OT_DECOUPLE)
-			|| (next->IsBaseStationOrder() && next->GetDestination() == v->last_station_visited));
 
-	return CargoMaskedStationIDVector(cargo_mask, { next->GetDestination().ToStationID() });
+		/* Not a place the vehicle really stops at: same as repeating the old
+		 * do-while body, which then bails out on the "already handled" check. */
+		if (next->IsType(OT_GOTO_DEPOT) || next->IsSlotCounterOrder() || next->IsType(OT_DUMMY) || next->IsType(OT_LABEL) || next->IsType(OT_DECOUPLE)
+				|| (next->IsBaseStationOrder() && next->GetDestination() == v->last_station_visited)) {
+			continue;
+		}
+
+		const StationID station = next->GetDestination().ToStationID();
+		if (!r3r_multi_stop) return CargoMaskedStationIDVector(cargo_mask, { station });
+
+		/* R3R (第 598 轮): record the stop and keep walking the order cycle, so the
+		 * loading vehicle may also take cargo whose next hop is one of its later
+		 * stops. "Getting off" is still decided per station in Stage(). */
+		bool already = false;
+		for (StationID st : r3r_stops_container) {
+			if (st == station) { already = true; break; }
+		}
+		if (!already) r3r_stops_container.push_back(station);
+		if (r3r_stops_container.size() >= R3R_MAX_STOPS) break;
+
+		next = this->GetNext(next);
+	}
+
+	if (r3r_multi_stop && !r3r_stops_container.empty()) {
+		return CargoMaskedStationIDVector(cargo_mask, r3r_stops_container);
+	}
+	return CargoMaskedStationIDVector(cargo_mask);
 }
 
 /* ===================== R3R (第 581 轮): 提前配对锚点 =====================

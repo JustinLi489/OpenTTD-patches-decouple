@@ -461,6 +461,13 @@ public:
 		return this->flows_storage.empty();
 	}
 
+	/** R3R: drop every entry at once. */
+	void Clear()
+	{
+		this->flows_storage.clear();
+		this->flows_index.clear();
+	}
+
 	size_t size() const
 	{
 		return this->flows_storage.size();
@@ -519,10 +526,13 @@ public:
 struct GoodsEntryData {
 	StationCargoList cargo{}; ///< The cargo packets of cargo waiting in this station
 	FlowStatMap flows{};      ///< Planned flows through this station.
+	FlowStatMap dest_flows{};       ///< R3R: planned flows keyed by final destination. Derived from the link graph job, not saved.
+	bool dest_flows_valid = false;  ///< R3R: whether dest_flows holds a complete table. Cleared whenever the flows above are invalidated.
 
 	bool MayBeRemoved() const
 	{
-		return this->cargo.Packets()->MapSize() == 0 && this->cargo.ReservedCount() == 0 && this->flows.empty();
+		return this->cargo.Packets()->MapSize() == 0 && this->cargo.ReservedCount() == 0 &&
+				this->flows.empty() && this->dest_flows.empty();
 	}
 };
 
@@ -681,6 +691,67 @@ struct GoodsEntry {
 
 		FlowStatMap::const_iterator flow_it(this->data->flows.find(source));
 		return flow_it != this->data->flows.end() ? flow_it->GetVia(excluded, excluded2) : StationID::Invalid();
+	}
+
+	/**
+	 * R3R: get the planned next hop for cargo heading for \a destination.
+	 * @param destination Final station the cargo is heading for.
+	 * @return The flow entries for that destination, or nullptr when there is no
+	 *         destination-keyed table (older savegame, job still running, or the
+	 *         table was invalidated after an edge was removed).
+	 */
+	inline const FlowStat *R3RGetDestFlowStat(StationID destination) const
+	{
+		if (this->data == nullptr || !this->data->dest_flows_valid) return nullptr;
+		if (destination == StationID::Invalid()) return nullptr;
+		FlowStatMap::const_iterator flow_it(this->data->dest_flows.find(destination));
+		return flow_it != this->data->dest_flows.end() ? &(*flow_it) : nullptr;
+	}
+
+	/**
+	 * R3R: get the planned next hop for cargo heading for \a destination.
+	 * @param destination Final station the cargo is heading for.
+	 * @param excluded If this station would be chosen choose another one instead.
+	 * @param excluded2 Second station to be excluded, if != StationID::Invalid().
+	 * @return The chosen next hop or StationID::Invalid() if none was found.
+	 */
+	inline StationID R3RGetVia(StationID destination, StationID excluded, StationID excluded2 = StationID::Invalid()) const
+	{
+		const FlowStat *fs = this->R3RGetDestFlowStat(destination);
+		return fs != nullptr ? fs->GetVia(excluded, excluded2) : StationID::Invalid();
+	}
+
+	/**
+	 * R3R: draw a final destination for newly generated cargo, weighted by the planned
+	 * amount of cargo going there.
+	 * @return A destination station, or StationID::Invalid() if no table is available.
+	 */
+	StationID R3RGetRandomDestination() const
+	{
+		if (this->data == nullptr || !this->data->dest_flows_valid) return StationID::Invalid();
+		const uint total = this->data->dest_flows.GetFlow();
+		if (total == 0) return StationID::Invalid();
+
+		uint rand = RandomRange(total);
+		uint sum = 0;
+		for (const FlowStat &fs : this->data->dest_flows.IterateUnordered()) {
+			if (fs.IsInvalid()) continue;
+			sum += (fs.end() - 1)->first;
+			if (rand < sum) return fs.GetOrigin();
+		}
+		return StationID::Invalid();
+	}
+
+	/**
+	 * R3R: drop the destination-keyed table because the flows it was derived from are
+	 * no longer valid. Stations fall back to the origin-based lookup until the next
+	 * link graph recalculation rebuilds it.
+	 */
+	void R3RInvalidateDestFlows()
+	{
+		if (this->data == nullptr) return;
+		this->data->dest_flows.Clear();
+		this->data->dest_flows_valid = false;
 	}
 
 	GoodsEntryData &CreateData()

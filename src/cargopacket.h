@@ -70,6 +70,7 @@ private:
 	uint8_t flags = 0;                              ///< NOSAVE: temporary flags
 	StationID first_station = StationID::Invalid(); ///< The station where the cargo came from first.
 	StationID next_hop = StationID::Invalid();      ///< Station where the cargo wants to go next.
+	StationID destination = StationID::Invalid();   ///< R3R: final station this cargo is heading for. Empty when unknown (older savegames, or cargo generated before the destination table exists).
 
 	/** Cargo packet flag bits in CargoPacket::flags. */
 	enum CargoPacketFlags {
@@ -106,6 +107,24 @@ public:
 	void SetNextHop(StationID next_hop)
 	{
 		this->next_hop = next_hop;
+	}
+
+	/**
+	 * R3R: get the final station this packet is heading for.
+	 * @return Final station, or StationID::Invalid() if it is unknown.
+	 */
+	inline StationID GetDestination() const
+	{
+		return this->destination;
+	}
+
+	/**
+	 * R3R: set the final station this packet is heading for.
+	 * @param destination Final station, or StationID::Invalid() to clear it.
+	 */
+	void SetDestination(StationID destination)
+	{
+		this->destination = destination;
 	}
 
 	/**
@@ -552,6 +571,7 @@ public:
 		return cp1->source_xy           == cp2->source_xy &&
 				cp1->periods_in_transit == cp2->periods_in_transit &&
 				cp1->first_station      == cp2->first_station &&
+				cp1->destination        == cp2->destination && // R3R: never merge two different destinations.
 				cp1->source             == cp2->source;
 	}
 };
@@ -686,6 +706,7 @@ public:
 		return cp1->source_xy           == cp2->source_xy &&
 				cp1->periods_in_transit == cp2->periods_in_transit &&
 				cp1->first_station      == cp2->first_station &&
+				cp1->destination        == cp2->destination && // R3R: never merge two different destinations.
 				cp1->source             == cp2->source;
 	}
 };

@@ -5915,11 +5915,15 @@ void DeleteStaleLinks(Station *from)
 					/* If it's still considered dead remove it. */
 					result = LinkGraph::EdgeIterationResult::EraseEdge;
 					if (ge.data != nullptr) ge.data->flows.DeleteFlows(to->index);
+					/* R3R: the destination-keyed table cannot express a removed edge,
+					 * so drop it. It is rebuilt at the next recalculation. */
+					ge.R3RInvalidateDestFlows();
 					RerouteCargo(from, cargo, to->index, from->index);
 				}
 			} else if (edge.LastUnrestrictedUpdate() != EconTime::INVALID_DATE && (EconTime::CurDate() - edge.LastUnrestrictedUpdate()) > timeout) {
 				edge.Restrict();
 				if (ge.data != nullptr) ge.data->flows.RestrictFlows(to->index);
+				ge.R3RInvalidateDestFlows(); // R3R: same as above.
 				RerouteCargo(from, cargo, to->index, from->index);
 			} else if (edge.LastRestrictedUpdate() != EconTime::INVALID_DATE && (EconTime::CurDate() - edge.LastRestrictedUpdate()) > timeout) {
 				edge.Release();
@@ -6089,8 +6093,21 @@ static uint UpdateStationWaiting(Station *st, CargoType cargo, uint amount, Sour
 	/* No new "real" cargo item yet. */
 	if (amount == 0) return 0;
 
-	StationID next = ge.GetVia(st->index);
-	ge.CreateData().cargo.Append(CargoPacket::Create(st->index, amount, source), next);
+	/* R3R: draw a final destination first (weighted by the planned amount of cargo
+	 * going there), then the next hop towards that destination. When no
+	 * destination-keyed table exists yet this falls back to the native behaviour:
+	 * destination stays empty and the next hop comes from the origin-keyed table. */
+	const StationID destination = ge.R3RGetRandomDestination();
+	StationID next;
+	if (destination != StationID::Invalid()) {
+		next = ge.R3RGetVia(destination, StationID::Invalid());
+		if (next == StationID::Invalid()) next = ge.GetVia(st->index);
+	} else {
+		next = ge.GetVia(st->index);
+	}
+	CargoPacket *cp = CargoPacket::Create(st->index, amount, source);
+	cp->SetDestination(destination);
+	ge.CreateData().cargo.Append(cp, next);
 	LinkGraph *lg = nullptr;
 	if (ge.link_graph == LinkGraphID::Invalid()) {
 		if (LinkGraph::CanAllocateItem()) {

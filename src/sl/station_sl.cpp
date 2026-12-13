@@ -420,6 +420,104 @@ struct StationGoodsCargoStructHandler final : public TypedSaveLoadStructHandler<
 };
 
 /**
+ * R3R: save/load the destination-keyed flow table of a goods entry.
+ *
+ * This table has to be in the savegame. It drives cargo generation (the final destination of a
+ * new packet is drawn from it) and therefore consumes RNG draws. A client joining a running
+ * multiplayer game loads a savegame while the other clients keep their live state; if the table
+ * were not saved, the joining client would start with an empty table and draw a different RNG
+ * sequence from the very first packet, which desyncs immediately.
+ *
+ * The representation is identical to the origin-keyed table handled by
+ * StationGoodsFlowStructHandler above, so the same description (_outer_flow_desc) is reused.
+ * dest_flows_valid is not stored separately: it always equals !dest_flows.empty()
+ * (see LinkGraphJob::FinaliseJob and R3RInvalidateDestFlows).
+ */
+struct StationGoodsDestFlowStructHandler final : public TypedSaveLoadStructHandler<StationGoodsDestFlowStructHandler, GoodsEntry> {
+	NamedSaveLoadTable GetDescription() const override
+	{
+		return _outer_flow_desc;
+	}
+
+	void Save(GoodsEntry *ge) const override
+	{
+		const GoodsEntryData *ged = ge->data.get();
+		if (ged == nullptr || !ged->dest_flows_valid) {
+			SlSetStructListLength(0);
+			return;
+		}
+
+		MemoryDumper *dumper = MemoryDumper::GetCurrent();
+
+		SlSetStructListLength(ged->dest_flows.size());
+
+		for (const FlowStat &stat : ged->dest_flows) {
+			uint32_t sum_shares = 0;
+
+			RawMemoryDumper dump = dumper->BorrowRawWriteBytes(2 + 2 + SlGetMaxGammaLength());
+			dump.RawWriteUint16(stat.GetOrigin().base());
+			dump.RawWriteUint16(stat.GetRawFlags());
+			dump.RawWriteSimpleGamma(stat.size());
+			dumper->ReturnRawWriteBytes(dump);
+
+			for (const auto &it : stat) {
+				StationID via = it.second;
+				uint32_t share = it.first - sum_shares;
+				bool restricted = it.first > stat.GetUnrestricted();
+				sum_shares = it.first;
+				dbg_assert(share > 0);
+
+				dump = dumper->RawWriteBytes(2 + 4 + 1);
+				dump.RawWriteUint16(via.base());
+				dump.RawWriteUint32(share);
+				dump.RawWriteByte(restricted ? 1 : 0);
+			}
+		}
+	}
+
+	void Load(GoodsEntry *ge) const override
+	{
+		ReadBuffer *reader = ReadBuffer::GetCurrent();
+
+		uint num_flows = static_cast<uint>(SlGetStructListLength(UINT32_MAX));
+
+		GoodsEntryData &ged = ge->CreateData();
+		ged.dest_flows.reserve(num_flows);
+		for (uint32_t j = 0; j < num_flows; ++j) {
+			RawReadBuffer buf = reader->ReadRawBytes(2 + 2);
+			StationID source = StationID(buf.RawReadUint16());
+			uint16_t flags = buf.RawReadUint16();
+			uint32_t flow_count = SlReadSimpleGamma();
+
+			buf = reader->ReadRawBytes(2 + 4 + 1);
+			StationID via = StationID(buf.RawReadUint16());
+			uint32_t share = buf.RawReadUint32();
+			bool restricted = (buf.RawReadByte() != 0);
+			FlowStat &fs = *(ged.dest_flows.insert(ged.dest_flows.end(), FlowStat(source, via, share, restricted)));
+			fs.SetRawFlags(flags);
+			for (uint32_t k = 1; k < flow_count; ++k) {
+				buf = reader->ReadRawBytes(2 + 4 + 1);
+				via = StationID(buf.RawReadUint16());
+				share = buf.RawReadUint32();
+				restricted = (buf.RawReadByte() != 0);
+				fs.AppendShare(via, share, restricted);
+			}
+		}
+
+		/* The flag is not stored; it is by definition "the table is non-empty". */
+		ged.dest_flows_valid = !ged.dest_flows.empty();
+	}
+
+	void LoadedTableDescription() override
+	{
+		SaveLoadTable slt = this->GetLoadDescription();
+		if (slt.size() != 3 || slt[0].label_tag != SLTAG_CUSTOM_0 || slt[1].label_tag != SLTAG_CUSTOM_1 || slt[2].label_tag != SLTAG_CUSTOM_2) {
+			SlErrorCorrupt("Station goods destination flow outer sub-chunk fields not as expected");
+		}
+	}
+};
+
+/**
  * Wrapper function to get the GoodsEntry's internal structure while
  * some of the variables itself are private.
  * @return the saveload description for GoodsEntry.
@@ -453,6 +551,7 @@ NamedSaveLoadTable GetGoodsDesc()
 		NSL("last_vehicle_type",        SLE_CONDVAR_X(GoodsEntry, last_vehicle_type,     SLE_UINT8,                  SL_MIN_VERSION, SL_MAX_VERSION, SlXvFeatureTest(XSLFTO_AND, XSLFI_ST_LAST_VEH_TYPE, 1))),
 
 		NSLT_STRUCTLIST<StationGoodsFlowStructHandler>("flow"),
+		NSLT_STRUCTLIST<StationGoodsDestFlowStructHandler>("destflow", SLV_R3R_DEST_FLOWS, SL_MAX_VERSION),
 		NSLT_STRUCTLIST<StationGoodsCargoStructHandler>("cargo"),
 	};
 
