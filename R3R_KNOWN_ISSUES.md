@@ -34290,6 +34290,18 @@ tick 探针不会触发；要么用 `R3R_UNPAUSE` 这类开关，要么让玩家
   `destflow` FOUND（联机修复进了发行版）。
 - **注意**：709 步里先跑 `src\settingsgen` 重生成设置表（`game_settings.ini` 新增了
   `order.r3r_multi_stop_boarding`），这是预期的。
-- **未做**：未打包 zip（玩家只要求编译）；未运行 exe 冒烟（GUI 需人工启动）；
+- **发布包（随后已打）**：`R3R-v1.1.2beta-win64-2026-12-13.zip`，**16 396 414 B（16 MiB）**。
+  - 顶层目录 `OpenTTD-R3R-v1.1.2beta/`，**136 files / 12 folders**，未压缩 46 870 371 B；
+  - 构成 = 发布版 `openttd.exe` + `build-release\{ai,baseset,game,lang,scripts}`
+    + 根目录 `changelog.md`/`COPYING.md`/`jgrpp-changelog.md`/`README.md` + `R3R教程.pptx`；
+  - `R3R教程.pptx`（466 224 B）工作区已无，从 `R3R-v1.1.2-win64-2026-12-11.zip` 提取复用；
+  - 工具：`7z a -tzip -mx=9`（本机无 `zip`），输出标准 zip，与历史包同规格；
+  - **校验**：`7z l` = 136 files/12 folders；包内 exe 的 md5
+    `282cbaa57b376f2e551e096d3d0bd930` 与 `build-release\openttd.exe` **完全一致**；
+    包内 exe `R3R-v1.1.2beta` FOUND / `R3R-v1.1.2alpha` MISSING；
+    包内 `lang\english.lng`（260 530 B）含 `Board passengers for later stops`
+    ⇒ 语言文件是本次构建产物，不是旧档；
+  - 临时目录 `_pkg_v112beta\`、`_pkg_verify\` 已清理；zip 命中 `.gitignore:29` 的 `/*.zip` 不入库。
+- **未做**：未运行 exe 冒烟（GUI 需人工启动）；
   内测树 `build\openttd.exe`（探针 ON）仍停在 09:56:23。
-- **详见** `R3R_mp_desync_audit_round607_memo.md` §9。
+- **详见** `R3R_mp_desync_audit_round607_memo.md` §9（含 §9.7 打包记录）。
