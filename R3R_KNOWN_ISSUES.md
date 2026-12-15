@@ -34512,7 +34512,7 @@ tick 探针不会触发；要么用 `R3R_UNPAUSE` 这类开关，要么让玩家
 - **提交**：分支 `feature/decouple`，commit **`e72626617e`**
   「R3R: ownerless schedule editor parity, map menu entries, dispatch pool selection, global previews」
   （13 个文件、+696 / −45，含 `R3R_KNOWN_ISSUES.md`）；此前 KI-839 修复为 `db26f29b01`。
-  `R3R_*_memo.md` 按既有约定命��� `.gitignore` 未入库；`$null` 保持未跟踪。
+  `R3R_*_memo.md` 按既有约定命中 `.gitignore` 未入库；`$null` 保持未跟踪。
 - **版本号**：打附注标签 `git tag -a R3R-v1.1.2delta -m "R3R v1.1.2delta"` 于 `e72626617e`；
   `git describe --tags --abbrev=9 --dirty=-m` 返回 `R3R-v1.1.2delta`（干净）。
   构建日志 `-- Version string: R3R-v1.1.2delta, Release: 0.73.5`；
