@@ -26,4 +26,11 @@ enum CoupleGroupWidgets : WidgetID {
 	WID_CG_CROSS_COMPANY,       ///< R3R (D6-1+D6-3): open the selected group for other companies (join + cross-company coupling).
 };
 
+/** Widgets of the #CoupleGroupGlobalWindow class (round 610: read-only preview of all companies' groups). */
+enum CoupleGroupGlobalWidgets : WidgetID {
+	WID_CGG_CAPTION,   ///< Caption of the window.
+	WID_CGG_LIST,      ///< List of all couple groups of all companies.
+	WID_CGG_SCROLLBAR, ///< Scrollbar of the list.
+};
+
 #endif /* WIDGETS_COUPLE_GROUP_WIDGET_H */

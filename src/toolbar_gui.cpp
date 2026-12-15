@@ -12,6 +12,8 @@
 #include "gui.h"
 #include "spritecache.h"
 #include "window_gui.h"
+#include "couple_group_gui.h"
+#include "r3r_schedule_gui.h"
 #include "window_func.h"
 #include "viewport_func.h"
 #include "command_func.h"
@@ -472,6 +474,9 @@ enum class MapMenuEntries : uint8_t {
 	ShowTownDirectory, ///< Open window with list of towns.
 	ShowIndustryDirectory, ///< Open window with list of industries.
 	ShowPlans, ///< Open plan window.
+	ShowR3RManageSchedules, ///< R3R: open the schedule pool (management) window.
+	ShowR3RManageCoupleGroups, ///< R3R: open the couple group management window.
+	ShowR3RGlobalPreview, ///< R3R: open the global preview chooser window.
 };
 
 static CallBackFunction ToolbarMapClick(Window *w)
@@ -482,6 +487,10 @@ static CallBackFunction ToolbarMapClick(Window *w)
 	list.push_back(MakeDropDownListStringItem(STR_MAP_MENU_LINGRAPH_LEGEND,         MapMenuEntries::ShowLinkGraph,         false));
 	list.push_back(MakeDropDownListStringItem(STR_MAP_MENU_SIGN_LIST,               MapMenuEntries::ShowSignList,          false));
 	list.push_back(MakeDropDownListStringItem(STR_MAP_MENU_PLAN_LIST,               MapMenuEntries::ShowPlans,             false));
+	list.push_back(MakeDropDownListDividerItem());
+	list.push_back(MakeDropDownListStringItem(STR_MAP_MENU_R3R_MANAGE_SCHEDULES,    MapMenuEntries::ShowR3RManageSchedules,    false));
+	list.push_back(MakeDropDownListStringItem(STR_MAP_MENU_R3R_MANAGE_COUPLE_GROUPS, MapMenuEntries::ShowR3RManageCoupleGroups, false));
+	list.push_back(MakeDropDownListStringItem(STR_MAP_MENU_R3R_GLOBAL_PREVIEW,       MapMenuEntries::ShowR3RGlobalPreview,      false));
 	PopupMainToolbarMenu(w, WID_TN_SMALL_MAP, std::move(list), 0);
 	return CallBackFunction::None;
 }
@@ -515,6 +524,9 @@ static CallBackFunction MenuClickMap(int index)
 		case MapMenuEntries::ShowTownDirectory:     ShowTownDirectory(); break;
 		case MapMenuEntries::ShowIndustryDirectory: ShowIndustryDirectory(); break;
 		case MapMenuEntries::ShowPlans:             ShowPlansWindow(); break;
+		case MapMenuEntries::ShowR3RManageSchedules:    ShowR3RScheduleWindow(_local_company, VehicleID::Invalid()); break;
+		case MapMenuEntries::ShowR3RManageCoupleGroups: ShowCoupleGroupWindow(_local_company); break;
+		case MapMenuEntries::ShowR3RGlobalPreview:      ShowR3RGlobalPreviewWindow(); break;
 	}
 	return CallBackFunction::None;
 }

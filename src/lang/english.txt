@@ -479,6 +479,9 @@ STR_MAP_MENU_MAP_OF_WORLD                                       :Map of world
 STR_MAP_MENU_EXTRA_VIEWPORT                                     :Extra viewport
 STR_MAP_MENU_LINGRAPH_LEGEND                                    :Cargo flow legend
 STR_MAP_MENU_SIGN_LIST                                          :Sign list
+STR_MAP_MENU_R3R_MANAGE_SCHEDULES                               :Manage schedules
+STR_MAP_MENU_R3R_MANAGE_COUPLE_GROUPS                           :Manage couple groups
+STR_MAP_MENU_R3R_GLOBAL_PREVIEW                                 :Global preview
 
 # Town menu
 STR_TOWN_MENU_TOWN_DIRECTORY                                    :Town directory
@@ -4183,11 +4186,11 @@ STR_R3R_SCHEDULE_DELETE_CONFIRM                                 :{BLACK}Delete t
 STR_R3R_SCHEDULE_DELETE_IN_USE                                  :{WHITE}This schedule is used by vehicles and cannot be deleted
 
 # R3R (第 421 轮, C-8 / E-2): editor for an ownerless schedule
-STR_R3R_SCHEDULE_EDITOR_CAPTION                                 :{WHITE}Schedule editor
+STR_R3R_SCHEDULE_EDITOR_CAPTION                                 :{WHITE}{RAW_STRING} (Orders)
 STR_R3R_SCHEDULE_EDITOR_LIST_TOOLTIP                            :{BLACK}Orders of this schedule. Click an order to select it
 STR_R3R_SCHEDULE_EDITOR_EMPTY                                   :{BLACK}This schedule has no orders yet. Use "Add" to insert one
 STR_R3R_SCHEDULE_EDITOR_ADD                                     :Add
-STR_R3R_SCHEDULE_EDITOR_ADD_TOOLTIP                             :{BLACK}Add an order behind the selected one
+STR_R3R_SCHEDULE_EDITOR_ADD_TOOLTIP                             :{BLACK}Add an order before the selected one
 STR_R3R_SCHEDULE_EDITOR_DELETE                                  :Delete
 STR_R3R_SCHEDULE_EDITOR_DELETE_TOOLTIP                          :{BLACK}Delete the selected order
 STR_R3R_SCHEDULE_EDITOR_DUPLICATE                               :Copy
@@ -4196,6 +4199,11 @@ STR_R3R_SCHEDULE_EDITOR_MOVE_UP                                 :Up
 STR_R3R_SCHEDULE_EDITOR_MOVE_UP_TOOLTIP                         :{BLACK}Move the selected order one position towards the front
 STR_R3R_SCHEDULE_EDITOR_MOVE_DOWN                               :Down
 STR_R3R_SCHEDULE_EDITOR_MOVE_DOWN_TOOLTIP                       :{BLACK}Move the selected order one position towards the back
+STR_R3R_GLOBAL_PREVIEW_CAPTION                                  :{BLACK}Global preview
+STR_R3R_GLOBAL_PREVIEW_COUPLE_GROUPS                            :{BLACK}Preview all companies' couple groups
+STR_R3R_GLOBAL_PREVIEW_SCHEDULES                                :{BLACK}Preview all companies' schedules
+STR_R3R_GLOBAL_COUPLE_GROUPS_CAPTION                            :{BLACK}All companies' couple groups
+STR_R3R_GLOBAL_SCHEDULES_CAPTION                                :{BLACK}All companies' schedules
 STR_R3R_SCHEDULE_RENAME                                         :Rename
 STR_R3R_SCHEDULE_RENAME_TOOLTIP                                 :{BLACK}Give the selected schedule a name of your own
 STR_R3R_SCHEDULE_EDIT                                           :Edit schedule

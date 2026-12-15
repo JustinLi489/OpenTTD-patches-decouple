@@ -5730,6 +5730,12 @@ private:
 	 *  now waits for the player to pick the anchor order from the list. */
 	VehicleOrderID couple_prep_armed = INVALID_VEH_ORDER_ID;
 
+	/* R3R (第 610 轮): drag-and-drop reordering of the order list, copied from OrdersWindow. */
+	VehicleOrderID order_over = INVALID_VEH_ORDER_ID; ///< Order the dragged order is hovering over.
+	bool drag_selected = false;    ///< Order being dragged was the selected order.
+	Point drag_start_pt{};         ///< Start point for order drags.
+	uint64_t drag_start_time_us{}; ///< Start time for order drags, from MicrosecondsRealtimeTicks().
+
 	/** Numeric entry ids used by ShowQueryString() in this window; negative so they never clash
 	 *  with a widget number. */
 	static constexpr int QUERY_DECOUPLE_TAIL = -10;
@@ -5760,6 +5766,39 @@ private:
 		const OrderList *ol = this->GetSchedule();
 		if (ol == nullptr || this->selected < 0 || this->selected >= ol->GetNumOrders()) return nullptr;
 		return ol->GetOrderAt(this->selected);
+	}
+
+	/** R3R (第 610 轮): the caption text of the editor, formatted like the native orders window. */
+	std::string GetScheduleCaptionLabel() const
+	{
+		const OrderList *const ol = this->GetSchedule();
+		if (ol == nullptr) return {};
+		if (!ol->GetR3RScheduleName().empty()) return ol->GetR3RScheduleName();
+		const Vehicle *const first = ol->GetFirstSharedVehicle();
+		if (first != nullptr) return GetString(STR_VEHICLE_NAME, first->index.base());
+		return GetString(STR_R3R_SCHEDULE_UNNAMED);
+	}
+
+	/**
+	 * R3R (第 610 轮): memorised selection in the native semantics -- the selected order,
+	 * or the number of orders (the "End of orders" row / append position).
+	 */
+	VehicleOrderID OrderGetSel() const
+	{
+		const int num = this->selected;
+		return (num >= 0 && num < this->GetNumOrders()) ? static_cast<VehicleOrderID>(num) : this->GetNumOrders();
+	}
+
+	/**
+	 * R3R (第 610 轮): row under \a y (window-relative), exactly like the native orders window.
+	 * @return The order index, the number of orders for the "End of orders" row, or #INVALID_VEH_ORDER_ID.
+	 */
+	VehicleOrderID GetOrderFromPt(int y) const
+	{
+		const int32_t sel = this->vscroll->GetScrolledRowFromWidget(y, this, WID_O_ORDER_LIST, WidgetDimensions::scaled.framerect.top);
+		if (sel == INT32_MAX) return INVALID_VEH_ORDER_ID;
+		if (sel > this->GetNumOrders()) return INVALID_VEH_ORDER_ID;
+		return static_cast<VehicleOrderID>(sel);
 	}
 
 	/** Apply a modification to the selected order of this ownerless schedule. */
@@ -5955,10 +5994,13 @@ private:
 		this->SetWidgetLoweredState(WID_O_MGMT_BTN, this->placing_conditional_retarget);
 	}
 
-	/** Position an order is inserted at: behind the selection, or at the end when nothing is selected. */
+	/**
+	 * R3R (第 610 轮): insertion position, identical to the native orders window:
+	 * before the selected order, or at the end when nothing (or the End-of-orders row) is selected.
+	 */
 	VehicleOrderID GetInsertPosition() const
 	{
-		return (this->selected >= 0 && this->selected < this->GetNumOrders()) ? this->selected + 1 : INVALID_VEH_ORDER_ID;
+		return (this->selected >= 0 && this->selected < this->GetNumOrders()) ? static_cast<VehicleOrderID>(this->selected) : INVALID_VEH_ORDER_ID;
 	}
 
 	/** Stop picking a destination on the map, if any mode is active. */
@@ -6098,13 +6140,22 @@ public:
 		this->UpdateButtonStates();
 	}
 
+	void OnInit() override
+	{
+		/* R3R (第 610 轮): Window::InitializeData() resets owner to INVALID_OWNER after the
+		 * constructor body, so set it here: the caption bar then gets the company colour
+		 * frame, exactly like the native orders window. */
+		const CompanyID company = this->GetCompany();
+		this->owner = Company::IsValidID(company) ? company : _local_company;
+	}
+
 	/**
 	 * R3R (第 425 轮, REG-424-B): the reused orders widget tree holds no caption string (the
 	 * orders window fills it from the vehicle it belongs to), so this window names itself.
 	 */
 	std::string GetWidgetString(WidgetID widget, StringID stringid) const override
 	{
-		if (widget == WID_O_CAPTION) return GetString(STR_R3R_SCHEDULE_EDITOR_CAPTION);
+		if (widget == WID_O_CAPTION) return GetString(STR_R3R_SCHEDULE_EDITOR_CAPTION, this->GetScheduleCaptionLabel());
 		/* R3R (第 455 轮, KI-650): the reused widget tree only carries the orders window's static
 		 * widget strings, so a schedule without a vehicle (no owner, no current order) showed the
 		 * "none" caption in the temporary couple group dropdown whatever the selected order
@@ -6121,14 +6172,9 @@ public:
 	{
 		if (widget != WID_O_ORDER_LIST) return;
 
-		resize.width = 1;
-		/* R3R (第 426 轮, REG-426-A / R-2): the row height of the list. Window::GetScrolledRowFromWidget()
-		 * uses the widget's resize_y as the hit-test row height, so it must be the height the rows are
-		 * drawn with. While this was 1 every click was converted into a row number far beyond the end
-		 * of the schedule, which is why no existing order could be selected. */
-		resize.height = GetCharacterHeight(FontSize::Normal) + WidgetDimensions::scaled.vsep_normal;
-		size.height = std::max<uint>(size.height, resize.height * 6);
-		fill.height = 1;
+		/* R3R (第 610 轮): identical to OrdersWindow::UpdateWidgetSize() for the order list. */
+		resize.height = GetCharacterHeight(FontSize::Normal);
+		size.height = 6 * resize.height + padding.height;
 	}
 
 	void OnResize() override
@@ -6138,7 +6184,10 @@ public:
 
 	void OnPaint() override
 	{
-		this->vscroll->SetCount(this->GetNumOrders());
+		/* R3R (第 610 轮): keep the caption owner in sync with the schedule owner. */
+		const CompanyID company = this->GetCompany();
+		this->owner = Company::IsValidID(company) ? company : _local_company;
+		this->vscroll->SetCount(this->GetNumOrders() + 1);
 		this->UpdateButtonStates();
 		this->UpdateParameterWidgets();
 		this->DrawWidgets();
@@ -6148,29 +6197,66 @@ public:
 	{
 		if (widget != WID_O_ORDER_LIST) return;
 
-		const OrderList *ol = this->GetSchedule();
-		const Rect ir = r.Shrink(WidgetDimensions::scaled.framerect);
-
-		if (ol == nullptr || ol->GetNumOrders() == 0) {
-			DrawString(ir, STR_R3R_SCHEDULE_EDITOR_EMPTY, TextColour::FromString, AlignmentH::Centre);
-			return;
-		}
-
-		const int index_width = GetStringBoundingBox(GetString(STR_ORDER_INDEX, 999)).width;
-		const int middle = ir.left + index_width + WidgetDimensions::scaled.hsep_normal;
-		/* R3R (第 426 轮, REG-426-A / R-2): draw with the same row height the hit test uses, so the
-		 * row under the mouse is the row which gets selected. */
-		const int line_height = std::max<int>(1, this->GetWidget<NWidgetBase>(WID_O_ORDER_LIST)->resize_y);
+		/* R3R (第 610 轮): copy of OrdersWindow::DrawOrderListWidget() (minus the vehicle
+		 * arrows and occupancy column): orders, drag highlight and the End-of-orders row. */
+		const OrderList *const ol = this->GetSchedule();
+		const int num_orders = (ol != nullptr) ? static_cast<int>(ol->GetNumOrders()) : 0;
+		Rect ir = r.Shrink(WidgetDimensions::scaled.frametext, WidgetDimensions::scaled.framerect);
+		const bool rtl = _current_text_dir == TD_RTL;
+		uint64_t max_value = GetParamMaxValue(num_orders, 2);
+		int index_column_width = GetStringBoundingBox(GetString(STR_ORDER_INDEX, max_value)).width + 2 * GetSpriteSize(rtl ? SPR_ARROW_RIGHT : SPR_ARROW_LEFT).width + WidgetDimensions::scaled.hsep_normal;
+		int middle = rtl ? ir.right - index_column_width : ir.left + index_column_width;
 
 		int y = ir.top;
-		for (int i = this->vscroll->GetPosition(); i < ol->GetNumOrders() && y + line_height <= ir.bottom; i++) {
-			const Order *order = ol->GetOrderAt(i);
-			if (order == nullptr) break;
+		int line_height = std::max<int>(1, this->GetWidget<NWidgetBase>(WID_O_ORDER_LIST)->resize_y);
+
+		int i = this->vscroll->GetPosition();
+		auto order_at = [&](int idx) -> const Order * {
+			return (ol != nullptr && idx >= 0 && idx < num_orders) ? ol->GetOrderAt(idx) : nullptr;
+		};
+		const Order *order = order_at(i);
+		/* First draw the highlighting underground if it exists. */
+		if (this->order_over != INVALID_VEH_ORDER_ID) {
+			while (order != nullptr) {
+				/* Don't draw anything if it extends past the end of the window. */
+				if (!this->vscroll->IsVisible(i)) break;
+
+				if (i != this->selected && i == this->order_over) {
+					/* Highlight dragged order destination. */
+					int top = (this->order_over < this->selected ? y : y + line_height) - WidgetDimensions::scaled.framerect.top;
+					int bottom = std::min(top + 2, ir.bottom);
+					top = std::max(top - 3, ir.top);
+					GfxFillRect(ir.left, top, ir.right, bottom, GetColourGradient(Colours::Grey, Shade::Lightest));
+					break;
+				}
+				y += line_height;
+				i++;
+				order = order_at(i);
+			}
+
+			/* Reset counters for drawing the orders. */
+			y = ir.top;
+			i = this->vscroll->GetPosition();
+			order = order_at(i);
+		}
+
+		/* Draw the orders. */
+		while (order != nullptr) {
+			/* Don't draw anything if it extends past the end of the window. */
+			if (!this->vscroll->IsVisible(i)) break;
+
 			/* R3R (第 581 轮): same as the orders window -- the schedule is the list to search
 			 * for the "提前配对" anchor. */
 			DrawOrderString(nullptr, order, i, y, i == this->selected, false, ir.left, middle, ir.right, this->vtype,
 					this->GetSchedule(), this->GetCompany());
 			y += line_height;
+
+			i++;
+			order = order_at(i);
+		}
+
+		if (this->vscroll->IsVisible(i)) {
+			DrawString(rtl ? ir.left : middle, rtl ? middle : ir.right, y, STR_ORDERS_END_OF_ORDERS, (i == this->selected) ? TextColour::White : TextColour::Black);
 		}
 	}
 
@@ -6178,18 +6264,19 @@ public:
 	{
 		switch (widget) {
 			case WID_O_ORDER_LIST: {
-				const int row = this->vscroll->GetScrolledRowFromWidget(pt.y, this, WID_O_ORDER_LIST, WidgetDimensions::scaled.framerect.top);
-				const bool valid_row = (row != INT_MAX && row < this->GetNumOrders());
+				const VehicleOrderID row = this->GetOrderFromPt(pt.y);
+				const int num_orders = this->GetNumOrders();
+				const bool valid_row = (row != INVALID_VEH_ORDER_ID && row < num_orders);
 
 				/* R3R (第 427 轮, KI-615): the click which follows "条件式跳过" names the order the
 				 * new conditional order jumps to. It is handled before the selection moves, so the
 				 * selection (which decides the insertion point) is still the one from before. */
 				if (this->placing_conditional) {
 					if (valid_row) {
-						/* The new order is inserted behind the selection, so every row at or after
+						/* The new order is inserted before the selection, so every row at or after
 						 * the insertion point shifts one down and the target index follows. */
 						const VehicleOrderID insert_pos = this->GetInsertPosition();
-						const VehicleOrderID target = (insert_pos != INVALID_VEH_ORDER_ID && row >= insert_pos) ? row + 1 : row;
+						const VehicleOrderID target = (insert_pos != INVALID_VEH_ORDER_ID && row >= insert_pos) ? static_cast<VehicleOrderID>(row + 1) : row;
 						Order order;
 						order.MakeConditional(target);
 						this->InsertFixedOrder(order);
@@ -6221,9 +6308,73 @@ public:
 					break;
 				}
 
-				this->selected = valid_row ? row : -1;
-				this->UpdateButtonStates();
-				this->SetDirty();
+				/* R3R (第 610 轮): Ctrl+click scrolls to the order's destination, like the native
+				 * orders window (an ownerless schedule has no vehicle: GetLocation(nullptr)). */
+				if (_ctrl_pressed && valid_row) {
+					const Order *const order = this->GetSchedule()->GetOrderAt(row);
+					if (order != nullptr) {
+						TileIndex xy = order->GetLocation(nullptr);
+						if (xy == INVALID_TILE) xy = order->GetAuxiliaryLocation(_shift_pressed);
+						if (xy != INVALID_TILE) {
+							ScrollMainWindowToTile(xy);
+							return;
+						}
+					}
+				}
+
+				/* This order won't be selected any more, close all child windows and dropdowns */
+				this->CloseChildWindows();
+				HideDropDownMenu(this);
+
+				const bool can_edit = (this->GetCompany() == _local_company);
+				const bool was_selected = (row == this->selected);
+
+				if (row == INVALID_VEH_ORDER_ID || !can_edit) {
+					/* Deselect clicked order */
+					this->selected = -1;
+					this->UpdateButtonStates();
+					this->SetDirty();
+					return;
+				} else if (row == this->selected) {
+					if (row >= num_orders) {
+						this->UpdateButtonStates();
+						this->SetDirty();
+						return;
+					}
+
+					const Order *order = (this->GetSchedule() != nullptr) ? this->GetSchedule()->GetOrderAt(row) : nullptr;
+					if (order == nullptr) {
+						this->UpdateButtonStates();
+						this->SetDirty();
+						return;
+					}
+
+					if (order->IsType(OT_LABEL) && order->GetLabelSubType() == OLST_TEXT && click_count > 1) {
+						if (this->IsWidgetActiveInLayout(WID_O_TEXT_LABEL)) this->OnClick({}, WID_O_TEXT_LABEL, click_count);
+						return;
+					}
+					if (order->IsType(OT_GOTO_STATION) && click_count > 1) {
+						OrderStopLocation osl = static_cast<OrderStopLocation>((to_underlying(order->GetStopLocation()) + 1) % to_underlying(OrderStopLocation::End));
+						if (osl == OrderStopLocation::Through && !_settings_client.gui.show_adv_load_mode_features) {
+							osl = OrderStopLocation::NearEnd;
+						}
+						this->ModifySelectedOrder(MOF_STOP_LOCATION, to_underlying(osl));
+						return;
+					}
+				} else {
+					/* Select clicked order (the End-of-orders row is selectable, like native). */
+					this->selected = row;
+					this->UpdateButtonStates();
+					this->SetDirty();
+				}
+
+				if (can_edit) {
+					/* Activate drag and drop */
+					this->drag_selected = was_selected;
+					this->drag_start_pt = pt;
+					this->drag_start_time_us = MicrosecondsRealtimeTicks();
+					SetObjectToPlaceWnd(SPR_CURSOR_MOUSE, PAL_NONE, HT_DRAG, this);
+				}
 				break;
 			}
 
@@ -6381,8 +6532,13 @@ public:
 				break;
 
 			case WID_O_DELETE:
-				if (this->selected >= 0) {
-					Command<Commands::DeleteR3RLooseOrder>::Post(STR_ERROR_CAN_T_DO_THIS, this->schedule.base(), static_cast<uint16_t>(this->selected));
+				if (this->selected >= 0 && this->selected < this->GetNumOrders()) {
+					const int selected = this->selected + (int)_networking;
+					if (Command<Commands::DeleteR3RLooseOrder>::Post(STR_ERROR_CAN_T_DO_THIS, this->schedule.base(), static_cast<uint16_t>(this->selected))) {
+						this->selected = (selected >= this->GetNumOrders()) ? -1 : selected;
+						this->UpdateButtonStates();
+						this->SetDirty();
+					}
 				}
 				break;
 
@@ -6793,6 +6949,69 @@ public:
 		if (this->placing_goto_couple || !_settings_client.gui.quick_goto) ResetObjectToPlace();
 	}
 
+	/* R3R (第 610 轮): order list drag-and-drop / double-click interactions, copied from
+	 * OrdersWindow so the ownerless schedule editor behaves exactly like the native window. */
+	void OnMouseDrag(Point pt, WidgetID widget) override
+	{
+		if (this->selected != -1 && widget == WID_O_ORDER_LIST) {
+			/* An order is dragged.. */
+			const VehicleOrderID from_order = this->OrderGetSel();
+			const VehicleOrderID to_order = this->GetOrderFromPt(pt.y);
+			const uint num_orders = this->GetNumOrders();
+
+			if (from_order != INVALID_VEH_ORDER_ID && from_order <= num_orders) {
+				if (to_order != INVALID_VEH_ORDER_ID && to_order <= num_orders) { // ..over an existing order.
+					this->order_over = to_order;
+					this->SetWidgetDirty(widget);
+				} else if (from_order != to_order && this->order_over != INVALID_VEH_ORDER_ID) { // ..outside of the order list.
+					this->order_over = INVALID_VEH_ORDER_ID;
+					this->SetWidgetDirty(widget);
+				}
+			}
+		}
+	}
+
+	void OnDragDrop(Point pt, WidgetID widget) override
+	{
+		switch (widget) {
+			case WID_O_ORDER_LIST: {
+				const VehicleOrderID from_order = this->OrderGetSel();
+				const VehicleOrderID to_order = this->GetOrderFromPt(pt.y);
+				const VehicleOrderID num_orders = this->GetNumOrders();
+
+				if (this->GetCompany() != _local_company) break;
+				if (!(from_order == to_order || from_order == INVALID_VEH_ORDER_ID || from_order > num_orders || to_order == INVALID_VEH_ORDER_ID || to_order > num_orders) &&
+						Command<Commands::MoveR3RLooseOrder>::Post(STR_ERROR_CAN_T_MOVE_THIS_ORDER, this->schedule.base(), from_order, to_order, 1)) {
+					this->selected = -1;
+					this->UpdateButtonStates();
+					this->SetDirty();
+				}
+				if (this->drag_selected && from_order == to_order && from_order < num_orders &&
+						EuclideanDistanceSquared(pt, this->drag_start_pt) <= 40 && (MicrosecondsRealtimeTicks() - this->drag_start_time_us) < 250000) {
+					const Order *const order = (this->GetSchedule() != nullptr) ? this->GetSchedule()->GetOrderAt(from_order) : nullptr;
+					if (order != nullptr && order->IsType(OT_LABEL) && order->GetLabelSubType() == OLST_TEXT) {
+						if (this->IsWidgetActiveInLayout(WID_O_TEXT_LABEL)) this->OnClick({}, WID_O_TEXT_LABEL, 1);
+					}
+				}
+				break;
+			}
+
+			case WID_O_DELETE:
+				if (this->selected >= 0 && this->selected < this->GetNumOrders() && this->GetCompany() == _local_company) {
+					Command<Commands::DeleteR3RLooseOrder>::Post(STR_ERROR_CAN_T_DO_THIS, this->schedule.base(), static_cast<uint16_t>(this->selected));
+				}
+				break;
+		}
+
+		ResetObjectToPlace();
+
+		if (this->order_over != INVALID_VEH_ORDER_ID) {
+			/* End of drag-and-drop, hide dragged order destination highlight. */
+			this->order_over = INVALID_VEH_ORDER_ID;
+			this->SetWidgetDirty(WID_O_ORDER_LIST);
+		}
+	}
+
 	void OnPlaceObjectAbort() override
 	{
 		this->placing_goto = false;
@@ -6803,20 +7022,28 @@ public:
 		/* All modes are also usable without a map placement, so refresh the buttons. */
 		this->SetWidgetDirty(WID_O_GOTO);
 		this->SetWidgetDirty(WID_O_MGMT_BTN);
+		/* Remove drag highlighting if it exists. */
+		if (this->order_over != INVALID_VEH_ORDER_ID) {
+			this->order_over = INVALID_VEH_ORDER_ID;
+			this->SetWidgetDirty(WID_O_ORDER_LIST);
+		}
 	}
 
 	void OnInvalidateData(int data = 0, bool gui_scope = true) override
 	{
 		if (!gui_scope) return;
+		const CompanyID company = this->GetCompany();
+		this->owner = Company::IsValidID(company) ? company : _local_company;
 		const int count = this->GetNumOrders();
-		if (this->selected >= count) this->selected = count - 1;
+		/* R3R (第 610 轮): `selected == count` is the selectable End-of-orders row. */
+		if (this->selected > count) this->selected = count;
 		this->UpdateButtonStates();
 		this->SetDirty();
 	}
 };
 
 static WindowDesc _r3r_schedule_editor_desc(__FILE__, __LINE__,
-	WindowPosition::Automatic, "r3r_schedule_editor", 384, 160,
+	WindowPosition::Automatic, "r3r_schedule_editor", 384, 100,
 	WindowClass::R3RScheduleEditor, WindowClass::None,
 	WindowDefaultFlag::Construction,
 	_nested_orders_train_widgets

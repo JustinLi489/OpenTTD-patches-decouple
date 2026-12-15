@@ -20,6 +20,12 @@
 void ShowCoupleGroupWindow(Owner company);
 
 /**
+ * R3R (round 610): Show the read-only preview of every company's couple groups.
+ * Every row carries a company colour block in front of the group name.
+ */
+void ShowCoupleGroupGlobalWindow();
+
+/**
  * R3R: Enter "pick a segment" mode for \a group. While this mode is active,
  * clicking a vehicle in a depot assigns the segment of that vehicle to \a group.
  * @param group The group to add the picked segment to.

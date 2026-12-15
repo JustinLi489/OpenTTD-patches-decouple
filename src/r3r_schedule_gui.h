@@ -33,4 +33,16 @@ struct OrderList;
  */
 void ShowR3RScheduleEditor(OrderList *ol);
 
+/**
+ * R3R (round 610): open the small chooser window which leads to the global previews
+ * of all companies' couple groups and schedules.
+ */
+void ShowR3RGlobalPreviewWindow();
+
+/**
+ * R3R (round 610): open the read-only preview of every company's schedules.
+ * Every row carries a company colour block in front of the schedule name.
+ */
+void ShowR3RScheduleGlobalWindow();
+
 #endif /* R3R_SCHEDULE_GUI_H */

@@ -40,6 +40,7 @@
 #include "vehicle_gui.h"
 #include "window_func.h"
 #include "window_gui.h"
+#include "couple_group_gui.h"
 #include "zoom_func.h"
 #include "widgets/r3r_schedule_widget.h"
 
@@ -695,4 +696,179 @@ static void ShowR3RScheduleAssignWindow(CompanyID company, OrderListID schedule)
 	}
 	w->SetSchedule(schedule);
 	BringWindowToFrontById(WindowClass::R3RSchedule, 1);
+}
+
+/* R3R (第 610 轮): read-only preview of all companies' schedules, plus the small chooser
+ * window opened from the map menu which leads to the two global previews. */
+static constexpr NWidgetPart _nested_r3r_schedule_global_widgets[] = {
+	NWidget(NWID_HORIZONTAL),
+		NWidget(WWT_CLOSEBOX, Colours::Grey),
+		NWidget(WWT_CAPTION, Colours::Grey, WID_SCHED_G_CAPTION), SetStringTip(STR_R3R_GLOBAL_SCHEDULES_CAPTION, STR_TOOLTIP_WINDOW_TITLE_DRAG_THIS),
+		NWidget(WWT_SHADEBOX, Colours::Grey),
+		NWidget(WWT_DEFSIZEBOX, Colours::Grey),
+		NWidget(WWT_STICKYBOX, Colours::Grey),
+	EndContainer(),
+
+	NWidget(NWID_HORIZONTAL),
+		NWidget(WWT_PANEL, Colours::Grey, WID_SCHED_G_LIST), SetMinimalSize(340, 150), SetResize(1, 10), SetScrollbar(WID_SCHED_G_SCROLLBAR), EndContainer(),
+		NWidget(NWID_VSCROLLBAR, Colours::Grey, WID_SCHED_G_SCROLLBAR),
+	EndContainer(),
+};
+
+static WindowDesc _r3r_schedule_global_desc(__FILE__, __LINE__,
+	WindowPosition::Automatic, "r3r_schedule_global", 380, 220,
+	WindowClass::R3RScheduleGlobalPreview, WindowClass::None,
+	WindowDefaultFlag::Construction,
+	_nested_r3r_schedule_global_widgets
+);
+
+/** R3R (第 610 轮): 所有公司的排程全局预览窗口（只读）。每一行前面画所属公司的色块。 */
+struct R3RScheduleGlobalWindow : Window {
+private:
+	Scrollbar *scroll = nullptr;
+	std::vector<OrderListID> rows;
+
+	void Rebuild()
+	{
+		this->rows.clear();
+		for (const OrderList *ol : OrderList::Iterate()) this->rows.push_back(ol->index);
+		std::sort(this->rows.begin(), this->rows.end(), [](OrderListID a, OrderListID b) {
+			const OrderList *oa = OrderList::GetIfValid(a);
+			const OrderList *ob = OrderList::GetIfValid(b);
+			const CompanyID ca = (oa != nullptr) ? oa->GetR3RScheduleOwner() : CompanyID::Invalid();
+			const CompanyID cb = (ob != nullptr) ? ob->GetR3RScheduleOwner() : CompanyID::Invalid();
+			const int va = Company::IsValidID(ca) ? static_cast<int>(ca.base()) : -1;
+			const int vb = Company::IsValidID(cb) ? static_cast<int>(cb.base()) : -1;
+			if (va != vb) return va < vb;
+			return a < b;
+		});
+		this->scroll->SetCount(this->rows.size());
+	}
+
+public:
+	R3RScheduleGlobalWindow(WindowDesc &desc) : Window(desc)
+	{
+		this->CreateNestedTree();
+		this->scroll = this->GetScrollbar(WID_SCHED_G_SCROLLBAR);
+		this->FinishInitNested(0);
+	}
+
+	void UpdateWidgetSize(WidgetID widget, Dimension &size, const Dimension &padding, Dimension &fill, Dimension &resize) override
+	{
+		if (widget == WID_SCHED_G_LIST) {
+			resize.height = GetCharacterHeight(FontSize::Normal) + 2;
+			size.height = resize.height * 10 + WidgetDimensions::scaled.framerect.Vertical();
+		}
+	}
+
+	void DrawWidget(const Rect &r, WidgetID widget) const override
+	{
+		if (widget != WID_SCHED_G_LIST) return;
+
+		const Rect ir = r.Shrink(WidgetDimensions::scaled.framerect);
+		if (this->rows.empty()) {
+			DrawString(ir.left, ir.right, ir.top, STR_R3R_SCHEDULE_EMPTY);
+			return;
+		}
+		const NWidgetBase *const list_widget = this->GetWidget<NWidgetBase>(WID_SCHED_G_LIST);
+		const int step = (list_widget != nullptr && list_widget->resize_y > 0) ? static_cast<int>(list_widget->resize_y) : (GetCharacterHeight(FontSize::Normal) + 2);
+
+		int y = ir.top;
+		for (int i = this->scroll->GetPosition(); i < static_cast<int>(this->rows.size()) && this->scroll->IsVisible(i); i++, y += step) {
+			const OrderList *const ol = OrderList::GetIfValid(this->rows[i]);
+			if (ol == nullptr) continue;
+
+			int left = ir.left;
+			const CompanyID owner = ol->GetR3RScheduleOwner();
+			const Colours colour = Company::IsValidID(owner) ? Company::Get(owner)->colour : Colours::Grey;
+			GfxFillRect(left, y + 2, left + 3, y + step - 3, GetColourGradient(colour, Shade::Dark));
+			left += 7;
+
+			std::string text;
+			const Vehicle *const first = ol->GetFirstSharedVehicle();
+			if (first == nullptr && ol->GetR3RScheduleName().empty()) {
+				text = GetString(STR_R3R_SCHEDULE_ROW_LOOSE, static_cast<uint>(ol->GetNumOrders()));
+			} else {
+				const std::string name = R3RScheduleLabelOf(ol);
+				if (first != nullptr && ol->GetNumVehicles() > 1) {
+					text = GetString(STR_R3R_SCHEDULE_ROW_OWNED_SHARED, name, static_cast<uint>(ol->GetNumOrders()), static_cast<uint>(ol->GetNumVehicles()));
+				} else {
+					text = GetString(STR_R3R_SCHEDULE_ROW_OWNED, name, static_cast<uint>(ol->GetNumOrders()));
+				}
+			}
+			DrawString(left, ir.right, y, text, TextColour::White);
+		}
+	}
+
+	void OnResize() override
+	{
+		this->scroll->SetCapacityFromWidget(this, WID_SCHED_G_LIST, WidgetDimensions::scaled.framerect.Vertical());
+	}
+
+	void OnPaint() override
+	{
+		this->Rebuild();
+		this->DrawWidgets();
+	}
+};
+
+void ShowR3RScheduleGlobalWindow()
+{
+	if (BringWindowToFrontById(WindowClass::R3RScheduleGlobalPreview, 0) != nullptr) return;
+	new R3RScheduleGlobalWindow(_r3r_schedule_global_desc);
+}
+
+/* R3R (第 610 轮): 全局预览入口窗口（两个按钮分别打开挂接分组 / 排程的全局预览）。 */
+static constexpr NWidgetPart _nested_r3r_global_preview_widgets[] = {
+	NWidget(NWID_HORIZONTAL),
+		NWidget(WWT_CLOSEBOX, Colours::Grey),
+		NWidget(WWT_CAPTION, Colours::Grey, WID_GP_CAPTION), SetStringTip(STR_R3R_GLOBAL_PREVIEW_CAPTION, STR_TOOLTIP_WINDOW_TITLE_DRAG_THIS),
+		NWidget(WWT_SHADEBOX, Colours::Grey),
+		NWidget(WWT_STICKYBOX, Colours::Grey),
+	EndContainer(),
+
+	NWidget(NWID_VERTICAL),
+		NWidget(WWT_PUSHTXTBTN, Colours::Grey, WID_GP_COUPLE_GROUPS), SetMinimalSize(260, 14), SetFill(1, 0), SetResize(1, 0), SetStringTip(STR_R3R_GLOBAL_PREVIEW_COUPLE_GROUPS, STR_R3R_GLOBAL_PREVIEW_COUPLE_GROUPS),
+		NWidget(WWT_PUSHTXTBTN, Colours::Grey, WID_GP_SCHEDULES), SetMinimalSize(260, 14), SetFill(1, 0), SetResize(1, 0), SetStringTip(STR_R3R_GLOBAL_PREVIEW_SCHEDULES, STR_R3R_GLOBAL_PREVIEW_SCHEDULES),
+	EndContainer(),
+};
+
+static WindowDesc _r3r_global_preview_desc(__FILE__, __LINE__,
+	WindowPosition::Automatic, "r3r_global_preview", 280, 70,
+	WindowClass::R3RGlobalPreview, WindowClass::None,
+	WindowDefaultFlag::Construction,
+	_nested_r3r_global_preview_widgets
+);
+
+struct R3RGlobalPreviewWindow : Window {
+	R3RGlobalPreviewWindow(WindowDesc &desc) : Window(desc)
+	{
+		this->CreateNestedTree();
+		this->FinishInitNested(0);
+	}
+
+	void OnClick(Point pt, WidgetID widget, int click_count) override
+	{
+		switch (widget) {
+			case WID_GP_COUPLE_GROUPS:
+				ShowCoupleGroupGlobalWindow();
+				break;
+			case WID_GP_SCHEDULES:
+				ShowR3RScheduleGlobalWindow();
+				break;
+			default:
+				break;
+		}
+	}
+
+	void OnPaint() override
+	{
+		this->DrawWidgets();
+	}
+};
+
+void ShowR3RGlobalPreviewWindow()
+{
+	if (BringWindowToFrontById(WindowClass::R3RGlobalPreview, 0) != nullptr) return;
+	new R3RGlobalPreviewWindow(_r3r_global_preview_desc);
 }

@@ -990,3 +990,115 @@ void ShowCoupleGroupWindow(Owner company)
 	}
 	new CoupleGroupWindow(_couple_group_desc, company);
 }
+
+/* R3R (第 610 轮): read-only preview of all companies' couple groups. */
+static constexpr NWidgetPart _nested_couple_group_global_widgets[] = {
+	NWidget(NWID_HORIZONTAL),
+		NWidget(WWT_CLOSEBOX, Colours::Grey),
+		NWidget(WWT_CAPTION, Colours::Grey, WID_CGG_CAPTION), SetStringTip(STR_R3R_GLOBAL_COUPLE_GROUPS_CAPTION, STR_TOOLTIP_WINDOW_TITLE_DRAG_THIS),
+		NWidget(WWT_SHADEBOX, Colours::Grey),
+		NWidget(WWT_DEFSIZEBOX, Colours::Grey),
+		NWidget(WWT_STICKYBOX, Colours::Grey),
+	EndContainer(),
+
+	NWidget(NWID_HORIZONTAL),
+		NWidget(WWT_PANEL, Colours::Grey, WID_CGG_LIST), SetMinimalSize(300, 150), SetResize(1, 10), SetScrollbar(WID_CGG_SCROLLBAR), EndContainer(),
+		NWidget(NWID_VSCROLLBAR, Colours::Grey, WID_CGG_SCROLLBAR),
+	EndContainer(),
+};
+
+static WindowDesc _couple_group_global_desc(__FILE__, __LINE__,
+	WindowPosition::Automatic, "couple_group_global", 340, 220,
+	WindowClass::CoupleGroupGlobalPreview, WindowClass::None,
+	WindowDefaultFlag::Construction,
+	_nested_couple_group_global_widgets
+);
+
+/**
+ * R3R (第 610 轮): 所有公司的挂接分组全局预览窗口（只读）。
+ * 每一行前面画所属公司的色块，按公司分组、组内按父组树缩进显示。
+ */
+struct CoupleGroupGlobalWindow : Window {
+private:
+	Scrollbar *scroll = nullptr;
+	std::vector<CoupleGroupID> rows;
+
+	void Rebuild()
+	{
+		this->rows.clear();
+		for (const CoupleGroup *cg : CoupleGroup::Iterate()) this->rows.push_back(cg->index);
+		std::sort(this->rows.begin(), this->rows.end(), [](CoupleGroupID a, CoupleGroupID b) {
+			const CoupleGroup *ca = CoupleGroup::GetIfValid(a);
+			const CoupleGroup *cb = CoupleGroup::GetIfValid(b);
+			const int oa = (ca != nullptr && Company::IsValidID(ca->owner)) ? static_cast<int>(ca->owner.base()) : -1;
+			const int ob = (cb != nullptr && Company::IsValidID(cb->owner)) ? static_cast<int>(cb->owner.base()) : -1;
+			if (oa != ob) return oa < ob;
+			return a < b;
+		});
+		this->scroll->SetCount(this->rows.size());
+	}
+
+public:
+	CoupleGroupGlobalWindow(WindowDesc &desc) : Window(desc)
+	{
+		this->CreateNestedTree();
+		this->scroll = this->GetScrollbar(WID_CGG_SCROLLBAR);
+		this->FinishInitNested(0);
+	}
+
+	void UpdateWidgetSize(WidgetID widget, Dimension &size, const Dimension &padding, Dimension &fill, Dimension &resize) override
+	{
+		if (widget == WID_CGG_LIST) {
+			resize.height = GetCharacterHeight(FontSize::Normal) + 2;
+			size.height = resize.height * 10 + WidgetDimensions::scaled.framerect.Vertical();
+		}
+	}
+
+	void DrawWidget(const Rect &r, WidgetID widget) const override
+	{
+		if (widget != WID_CGG_LIST) return;
+
+		const Rect ir = r.Shrink(WidgetDimensions::scaled.framerect);
+		if (this->rows.empty()) {
+			DrawString(ir.left, ir.right, ir.top, STR_COUPLE_GROUP_NONE);
+			return;
+		}
+		const NWidgetBase *const list_widget = this->GetWidget<NWidgetBase>(WID_CGG_LIST);
+		const int step = (list_widget != nullptr && list_widget->resize_y > 0) ? static_cast<int>(list_widget->resize_y) : (GetCharacterHeight(FontSize::Normal) + 2);
+
+		int y = ir.top;
+		for (int i = this->scroll->GetPosition(); i < static_cast<int>(this->rows.size()) && this->scroll->IsVisible(i); i++, y += step) {
+			const CoupleGroup *const cg = CoupleGroup::GetIfValid(this->rows[i]);
+			if (cg == nullptr) continue;
+
+			int left = ir.left;
+			/* Company colour block in front of every group. */
+			const Colours colour = Company::IsValidID(cg->owner) ? Company::Get(cg->owner)->colour : Colours::Grey;
+			GfxFillRect(left, y + 2, left + 3, y + step - 3, GetColourGradient(colour, Shade::Dark));
+			left += 7;
+
+			const uint depth = std::min<uint>(R3RGetCoupleGroupDepth(cg->index), 8);
+			left += static_cast<int>(depth) * 8;
+
+			const std::string text = GetString(STR_COUPLE_GROUP_LIST_ITEM, cg->name, R3RCountSegmentsInCoupleGroup(cg->index));
+			DrawString(left, ir.right, y, text, TextColour::White);
+		}
+	}
+
+	void OnResize() override
+	{
+		this->scroll->SetCapacityFromWidget(this, WID_CGG_LIST, WidgetDimensions::scaled.framerect.Vertical());
+	}
+
+	void OnPaint() override
+	{
+		this->Rebuild();
+		this->DrawWidgets();
+	}
+};
+
+void ShowCoupleGroupGlobalWindow()
+{
+	if (BringWindowToFrontById(WindowClass::CoupleGroupGlobalPreview, 0) != nullptr) return;
+	new CoupleGroupGlobalWindow(_couple_group_global_desc);
+}

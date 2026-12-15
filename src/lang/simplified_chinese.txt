@@ -479,6 +479,9 @@ STR_MAP_MENU_MAP_OF_WORLD                                       :缩略地图
 STR_MAP_MENU_EXTRA_VIEWPORT                                     :额外视点
 STR_MAP_MENU_LINGRAPH_LEGEND                                    :客货流图标
 STR_MAP_MENU_SIGN_LIST                                          :标志列表
+STR_MAP_MENU_R3R_MANAGE_SCHEDULES                               :管理排程
+STR_MAP_MENU_R3R_MANAGE_COUPLE_GROUPS                           :管理挂接分组
+STR_MAP_MENU_R3R_GLOBAL_PREVIEW                                 :全局预览
 
 # Town menu
 STR_TOWN_MENU_TOWN_DIRECTORY                                    :城镇列表
@@ -4187,11 +4190,11 @@ STR_R3R_SCHEDULE_PUBLIC_TOOLTIP                                 :{BLACK}允许�
 STR_R3R_SCHEDULE_UNNAMED                                        :未命名排程
 STR_R3R_SCHEDULE_RENAME_TITLE                                   :{BLACK}重命名排程
 STR_R3R_SCHEDULE_DELETE_IN_USE                                  :{WHITE}这份排程正被列车使用，无法删除
-STR_R3R_SCHEDULE_EDITOR_CAPTION                                 :{WHITE}排程编辑器
+STR_R3R_SCHEDULE_EDITOR_CAPTION                                 :{WHITE}{RAW_STRING} (调度计划)
 STR_R3R_SCHEDULE_EDITOR_LIST_TOOLTIP                            :{BLACK}这份排程的命令。点一条命令即可选中它
 STR_R3R_SCHEDULE_EDITOR_EMPTY                                   :{BLACK}这份排程还没有命令。用「添加」插入一条
 STR_R3R_SCHEDULE_EDITOR_ADD                                     :添加
-STR_R3R_SCHEDULE_EDITOR_ADD_TOOLTIP                             :{BLACK}在选中的命令后面添加一条命令
+STR_R3R_SCHEDULE_EDITOR_ADD_TOOLTIP                             :{BLACK}在选中的命令前面插入一条命令
 STR_R3R_SCHEDULE_EDITOR_DELETE                                  :删除
 STR_R3R_SCHEDULE_EDITOR_DELETE_TOOLTIP                          :{BLACK}删除选中的命令
 STR_R3R_SCHEDULE_EDITOR_DUPLICATE                               :复制
@@ -4200,6 +4203,11 @@ STR_R3R_SCHEDULE_EDITOR_MOVE_UP                                 :上移
 STR_R3R_SCHEDULE_EDITOR_MOVE_UP_TOOLTIP                         :{BLACK}把选中的命令向前移动一位
 STR_R3R_SCHEDULE_EDITOR_MOVE_DOWN                               :下移
 STR_R3R_SCHEDULE_EDITOR_MOVE_DOWN_TOOLTIP                       :{BLACK}把选中的命令向后移动一位
+STR_R3R_GLOBAL_PREVIEW_CAPTION                                  :{BLACK}全局预览
+STR_R3R_GLOBAL_PREVIEW_COUPLE_GROUPS                            :{BLACK}预览所有公司的挂接分组
+STR_R3R_GLOBAL_PREVIEW_SCHEDULES                                :{BLACK}预览所有公司的排程
+STR_R3R_GLOBAL_COUPLE_GROUPS_CAPTION                            :{BLACK}所有公司的挂接分组
+STR_R3R_GLOBAL_SCHEDULES_CAPTION                                :{BLACK}所有公司的排程
 STR_ERROR_R3R_SCHEDULE_NAME_TAKEN                               :{WHITE}本存档里已有另一份排程使用这个名字
 
 STR_STATION_VIEW_EDIT_STATION_SIGN                              :{WHITE}编辑车站标志

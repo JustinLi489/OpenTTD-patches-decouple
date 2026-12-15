@@ -32,4 +32,18 @@ enum R3RScheduleAssignWidgets : WidgetID {
 	WID_SCHED_AS_SCROLLBAR,   ///< Scrollbar of the train list.
 };
 
+/** Widgets of the #R3RScheduleGlobalWindow class (round 610: preview of all companies' schedules). */
+enum R3RScheduleGlobalWidgets : WidgetID {
+	WID_SCHED_G_CAPTION,   ///< Caption of the window.
+	WID_SCHED_G_LIST,      ///< List of all schedules of all companies.
+	WID_SCHED_G_SCROLLBAR, ///< Scrollbar of the list.
+};
+
+/** Widgets of the #R3RGlobalPreviewWindow class (round 610: chooser for the global previews). */
+enum R3RGlobalPreviewWidgets : WidgetID {
+	WID_GP_CAPTION,       ///< Caption of the window.
+	WID_GP_COUPLE_GROUPS, ///< Open the preview of all companies' couple groups.
+	WID_GP_SCHEDULES,     ///< Open the preview of all companies' schedules.
+};
+
 #endif /* WIDGETS_R3R_SCHEDULE_WIDGET_H */

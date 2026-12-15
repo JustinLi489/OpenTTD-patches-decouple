@@ -3758,9 +3758,12 @@ private:
 		return st->R3RDispatchPoolRef(this->yard);
 	}
 
-	/** Rebuild #rows from the station. */
-	void Rebuild()
+	/** Rebuild #rows from the station, keeping the selected pool entry when possible. */
+	void Rebuild(bool keep_selection = true)
 	{
+		const int prev_selected = this->selected;
+		const uint16_t prev_pool_index = (keep_selection && prev_selected >= 0 && prev_selected < static_cast<int>(this->rows.size()))
+				? this->rows[prev_selected] : static_cast<uint16_t>(UINT16_MAX);
 		this->rows.clear();
 		this->selected = -1;
 
@@ -3782,7 +3785,18 @@ private:
 		}
 
 		this->scroll->SetCount(this->rows.size());
-		if (!this->rows.empty()) this->selected = 0;
+		/* R3R (第 610 轮): 增减坑位/增删条目只改变池内容，行的身份是池下标，选中项必须保持；
+		 * 旧实现每次 Rebuild 都把 selected 重置为 0（"选中 2，增加坑位之后跳回 1"）。
+		 * 切换场时调用方传 keep_selection=false，仍从第一项开始。 */
+		if (prev_pool_index != static_cast<uint16_t>(UINT16_MAX)) {
+			for (size_t i = 0; i < this->rows.size(); i++) {
+				if (this->rows[i] == prev_pool_index) {
+					this->selected = static_cast<int>(i);
+					break;
+				}
+			}
+		}
+		if (this->selected < 0 && !this->rows.empty()) this->selected = 0;
 	}
 
 	/** The selected pool entry, or nullptr. */
@@ -4029,7 +4043,7 @@ public:
 	{
 		if (widget == WID_SD_YARD_SEL && index >= 0 && index <= Station::R3R_MAX_YARDS) {
 			this->yard = static_cast<uint16_t>(index);
-			this->Rebuild();
+			this->Rebuild(false);
 			this->SetDirty();
 		} else if (widget == WID_SD_ADD && index >= 0 && this->yard <= Station::R3R_MAX_YARDS) {
 			Command<Commands::AddR3RDispatchPoolEntry>::Post(STR_ERROR_CAN_T_DO_THIS, this->station_id, this->yard,

@@ -893,6 +893,24 @@ enum class WindowClass : uint16_t {
 	 */
 	R3RScheduleEditor,
 
+	/**
+	 * R3R (round 610) global preview chooser; %Window numbers:
+	 *   - 0 = #R3RGlobalPreviewWidgets
+	 */
+	R3RGlobalPreview,
+
+	/**
+	 * R3R (round 610) read-only preview of all companies' couple groups; %Window numbers:
+	 *   - 0 = #CoupleGroupGlobalWidgets
+	 */
+	CoupleGroupGlobalPreview,
+
+	/**
+	 * R3R (round 610) read-only preview of all companies' schedules; %Window numbers:
+	 *   - 0 = #R3RScheduleGlobalWidgets
+	 */
+	R3RScheduleGlobalPreview,
+
 	End,              ///< End sentinel.
 	Invalid = 0xFFFF, ///< Invalid window.
 };

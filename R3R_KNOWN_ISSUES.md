@@ -34468,3 +34468,40 @@ tick 探针不会触发；要么用 `R3R_UNPAUSE` 这类开关，要么让玩家
 - **已改文件**：`src\couple_group.cpp`、`src\order_cmd.cpp`、`src\vehicle_gui.cpp`
   （未碰 `src\*.h`）；发行树 `build-release\` 与 `R3R-v1.1.2beta` 发行包**尚未重编/重打**。
 - 详见 `R3R_temp_couple_group_pair_round609_memo.md` §7（修法）与 §8（实测收口）。
+
+## 第 610 轮：提交 KI-839 + 四项 GUI/交互需求
+
+#### 第 610 轮 · **KI-840：无主排程编辑器照抄原生订单窗口（已实现，待编译/实测）**
+
+- 玩家原话：「无主排程编辑器的图像显示界面包括用户的交互，要完全照抄原生的。比如说，编辑窗口的头顶要有公司颜色的色框，比如说，选中命令A之后再插入命令，应当为在命令A前面插入。」
+- 根因：`Window::InitializeData()` 把 `Window::owner` 重置为 `INVALID_OWNER`，
+  `R3RScheduleEditorWindow` 从未设置它 ⇒ `DrawCaption` 不画公司色框；原生
+  `OrdersWindow::OrderGetSel()` 返回选中索引作插入位置（`InsertOrderAt` ⇒ 之前插入），
+  无主编辑器 `GetInsertPosition()` 返回 `selected + 1`；列表缺 End-of-orders 行、
+  拖拽重排/高亮、双击停车位置/文本标签、Ctrl+点击滚动等交互。
+- 修法（仅 `src\order_gui.cpp` 的 `R3RScheduleEditorWindow`）：`OnInit/OnPaint/OnInvalidateData`
+  设 `owner` 为排程公司；标题串改为 `{RAW_STRING} (调度计划)`（参数=排程名）；
+  `GetInsertPosition()` 返回 `selected`；新增 `OrderGetSel/GetOrderFromPt` 并照抄原生
+  `UpdateWidgetSize/DrawOrderListWidget`（行高、边距、序号列宽、拖拽线、End-of-orders 行）；
+  `OnClick` 列表/停止位置/文本标签/Ctrl+点击/拖拽逻辑照抄原生；`OnMouseDrag/OnDragDrop`
+  接入 `MoveR3RLooseOrder` 与拖到删除；窗口默认高 160→100。
+- 详见 `R3R_round610_gui_entries_memo.md` §2。
+
+#### 第 610 轮 · **KI-841：缩略地图下拉框新增管理排程/管理挂接分组/全局预览入口（已实现，待编译/实测）**
+
+- `toolbar_gui.cpp` 的 `MapMenuEntries` / `ToolbarMapClick` / `MenuClickMap` 追加三项，
+  分别打开 `ShowR3RScheduleWindow(_local_company, Invalid)`、`ShowCoupleGroupWindow(_local_company)`、
+  `ShowR3RGlobalPreviewWindow()`；新串 `STR_MAP_MENU_R3R_MANAGE_SCHEDULES/_MANAGE_COUPLE_GROUPS/_GLOBAL_PREVIEW`。
+
+#### 第 610 轮 · **KI-842：车站站场调度池增减坑位后选中跳回第一项（已修，待编译/实测）**
+
+- 根因：`StationDispatchWindow::Rebuild()` 每次清零 `selected` 并无条件设 0；限位命令
+  完成后窗口 invalidate → Rebuild ⇒ 跳回第一项。
+- 修法：`Rebuild(bool keep_selection=true)` 先记录旧选中行的池下标，重建后按池下标恢复；
+  切换场时传 `false` 仍从第一项开始。
+
+#### 第 610 轮 · **KI-843：全局预览入口窗口 + 所有公司挂接分组/排程全局预览（公司色块）（已实现，待编译/实测）**
+
+- 新窗口类 `R3RGlobalPreview` / `CoupleGroupGlobalPreview` / `R3RScheduleGlobalPreview`；
+  全局预览窗口列出所有公司的挂接分组/排程，每行前画所属公司色块；入口窗口提供两个按钮。
+- 详见 `R3R_round610_gui_entries_memo.md` §2。
