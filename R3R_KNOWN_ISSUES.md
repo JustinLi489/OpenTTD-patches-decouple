@@ -34505,3 +34505,32 @@ tick 探针不会触发；要么用 `R3R_UNPAUSE` 这类开关，要么让玩家
 - 新窗口类 `R3RGlobalPreview` / `CoupleGroupGlobalPreview` / `R3RScheduleGlobalPreview`；
   全局预览窗口列出所有公司的挂接分组/排程，每行前画所属公司色块；入口窗口提供两个按钮。
 - 详见 `R3R_round610_gui_entries_memo.md` §2。
+
+## 第 610 轮续：提交 + 发行版 R3R-v1.1.2delta（2026-12-15）
+
+- **玩家原话**：「不错，修改符合预期。我希望你编译发行版，提交变更并且确保版本号为R3R-v1.1.2delta」。
+- **提交**：分支 `feature/decouple`，commit **`e72626617e`**
+  「R3R: ownerless schedule editor parity, map menu entries, dispatch pool selection, global previews」
+  （13 个文件、+696 / −45，含 `R3R_KNOWN_ISSUES.md`）；此前 KI-839 修复为 `db26f29b01`。
+  `R3R_*_memo.md` 按既有约定命��� `.gitignore` 未入库；`$null` 保持未跟踪。
+- **版本号**：打附注标签 `git tag -a R3R-v1.1.2delta -m "R3R v1.1.2delta"` 于 `e72626617e`；
+  `git describe --tags --abbrev=9 --dirty=-m` 返回 `R3R-v1.1.2delta`（干净）。
+  构建日志 `-- Version string: R3R-v1.1.2delta, Release: 0.73.5`；
+  `build-release/generated/rev.cpp`：`_openttd_revision[] = "R3R-v1.1.2delta"`、
+  hash `e72626617ec5d52c7ff14d33ed374f9252f9cc76`、modified 0。
+- **发行版构建**：`build-release`（RelWithDebInfo，`build.ninja` 内
+  `R3R_PROBES_DEFAULT=0` 631 处）；先删除 626 个 `.obj` 全量重编（手补 MSVC 14.51.36231 +
+  Windows Kits 10.0.26100.0 的 INCLUDE/LIB/PATH）；`ninja -C build-release -j2 openttd.exe`。
+  结果：`build-release/R3R_v112delta_build.log`，`[714/714] Linking CXX executable openttd.exe`；
+  `build-release/R3R_v112delta.done` = `NINJA_EXIT=0`；error/warning 0；耗时 39 分 38 秒；
+  `build-release/openttd.exe` 24 055 296 B，2026-12-15 12:10:12；md5
+  `9feab858997961cbba5b5ea60c563d53`。
+  exe 字面量：`R3R-v1.1.2delta` FOUND、`R3R-v1.1.2beta` MISSING。
+- **发布包**：`R3R-v1.1.2delta-win64-2026-12-15.zip`（16 415 933 B），顶层目录
+  `OpenTTD-R3R-v1.1.2delta/`，136 files / 12 folders；含发布版 `openttd.exe` +
+  `build-release/{ai,baseset,game,lang,scripts}` + 根目录 `changelog.md`/`COPYING.md`/
+  `jgrpp-changelog.md`/`README.md` + 从上一发行包提取复用的 `R3R教程.pptx`（466 224 B）。
+  校验：包内 exe md5 与 `build-release/openttd.exe` 一致；包内 `simplified_chinese.lng`
+  含「管理排程」「管理挂接分组」「全局预览」；临时目录 `_pkg_v112delta`、`_pkg_verify` 已清理。
+- **未做**：未运行 exe 冒烟（GUI 需人工启动）；内测树 `build\openttd.exe` 仍为
+  2026-12-15 10:27:18 那版（探针 ON，含本轮四项改动）。
