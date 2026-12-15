@@ -3504,10 +3504,51 @@ struct VehicleDetailsWindow : Window {
 	}
 
 	/**
+	 * R3R (第 609 轮, KI-839): temporary couple group of the segment shown in the
+	 * details window (INVALID_COUPLE_GROUP when none).
+	 *
+	 * The temporary group is derived from the coupling / waiting order and is never
+	 * written into the segment mask, so the stored-group reader alone would hide it.
+	 * Read it from the effective order list first (authoritative) and fall back to
+	 * the current_order copy. Only the segment carrying the order (the chain head)
+	 * holds the temporary identity -- same carrier rule as R3RGetTempCoupleGroup().
+	 */
+	static CoupleGroupID R3RDetailsTempCoupleGroupID(const Vehicle *v)
+	{
+		if (v == nullptr || v->type != VehicleType::Train) return INVALID_COUPLE_GROUP;
+		const Train *head = Train::From(v->First());
+		if (head == nullptr) return INVALID_COUPLE_GROUP;
+
+		/* Same carrier lookup as R3RGetCoupleGroupCarrier(): walk back to the
+		 * segment front marker, defaulting to the chain head. */
+		const Train *self_carrier = head;
+		for (const Vehicle *p = v; p != nullptr; p = p->Previous()) {
+			const Train *tp = Train::From(p);
+			if (tp->IsSegmentFront()) { self_carrier = tp; break; }
+		}
+		if (self_carrier != head) return INVALID_COUPLE_GROUP;
+
+		auto read_order = [](const Order *o) -> CoupleGroupID {
+			if (o == nullptr) return INVALID_COUPLE_GROUP;
+			if (!o->IsType(OT_GOTO_COUPLE) && !o->IsType(OT_WAIT_COUPLE)) return INVALID_COUPLE_GROUP;
+			const CoupleGroupID g = o->GetCoupleTempGroup();
+			return R3RIsValidCoupleGroup(g) ? g : INVALID_COUPLE_GROUP;
+		};
+
+		const OrderList *const ol = head->GetEffectiveOrders();
+		if (ol != nullptr) {
+			const CoupleGroupID g = read_order(ol->GetOrderAt(head->cur_real_order_index));
+			if (g != INVALID_COUPLE_GROUP) return g;
+		}
+		return read_order(&head->current_order);
+	}
+
+	/**
 	 * R3R: the couple group line is shown for trains whose segment is assigned to
-	 * a group, and for any chain which is made up of more than one segment. For a
-	 * plain single-segment chain without a group nothing is shown, so a game which
-	 * does not use couple groups keeps its usual vehicle window.
+	 * a group, for any chain which is made up of more than one segment, and for a
+	 * chain which currently holds a temporary couple group on its running order.
+	 * For a plain single-segment chain without a group nothing is shown, so a game
+	 * which does not use couple groups keeps its usual vehicle window.
 	 */
 	bool ShouldShowCoupleGroupLine(const Vehicle *v) const
 	{
@@ -3515,6 +3556,8 @@ struct VehicleDetailsWindow : Window {
 		const Train *t = Train::From(v);
 		/* R3R (第 146 轮 / 需求叁改): 有效集合 —— 属于子组的分段也算"有分组"。 */
 		if (R3RGetEffectiveCoupleGroupsOfSegment(t) != COUPLE_GROUP_MASK_NONE) return true;
+		/* R3R (第 609 轮, KI-839): 只有临时挂接分组时也要显示这一行。 */
+		if (R3RDetailsTempCoupleGroupID(v) != INVALID_COUPLE_GROUP) return true;
 
 		uint total = 0;
 		return R3RGetChainScheduleOwner(t, nullptr, nullptr, &total) && total > 1;
@@ -3568,7 +3611,20 @@ struct VehicleDetailsWindow : Window {
 	 */
 	static std::string GetCoupleGroupDisplayName(const Vehicle *v)
 	{
-		const std::string names = R3RGetCoupleGroupsNameList(R3RGetEffectiveCoupleGroupsOfSegment(Train::From(v)));
+		std::string names = R3RGetCoupleGroupsNameList(R3RGetEffectiveCoupleGroupsOfSegment(Train::From(v)));
+		/* R3R (第 609 轮, KI-839): 临时挂接分组同样是列车"当前处于的挂接分组"，一并显示。 */
+		const CoupleGroupID temp_group = R3RDetailsTempCoupleGroupID(v);
+		if (temp_group != INVALID_COUPLE_GROUP) {
+			const char *const temp_name = R3RGetCoupleGroupName(temp_group);
+			if (temp_name != nullptr && *temp_name != '\0') {
+				if (names.empty()) {
+					names = temp_name;
+				} else if (names.find(temp_name) == std::string::npos) {
+					names += '+';
+					names += temp_name;
+				}
+			}
+		}
 		return !names.empty() ? names : std::string(GetString(STR_DEPOT_CHAIN_NO_GROUP));
 	}
 

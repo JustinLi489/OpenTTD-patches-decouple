@@ -34305,3 +34305,166 @@ tick 探针不会触发；要么用 `R3R_UNPAUSE` 这类开关，要么让玩家
 - **未做**：未运行 exe 冒烟（GUI 需人工启动）；
   内测树 `build\openttd.exe`（探针 ON）仍停在 09:56:23。
 - **详见** `R3R_mp_desync_audit_round607_memo.md` §9（含 §9.7 打包记录）。
+
+## 第 609 轮：临时挂接分组配对失效（根因已定位并修复，已编译，游戏内复测待做）
+
+#### 第 609 轮 · **KI-839：两列车同时进入同一临时挂接分组却不被配对（已修，已编译，玩家实测通过，已关闭）**
+
+- **玩家原话（2026-12-15）**：「Openttd R3R版本有列车连挂与解挂功能。它的最新发行版为R3R-v1.1.2beta。
+  在此版本里面，我注意到了一些问题：在两列车都同时进入同一临时挂接分组时，它们并不会被成功配对。
+  大白话就是，出于各种原因，临时挂接分组有问题（后面的其它问题都设计更改GUI，因此暂不描述）」
+- **版本**：`R3R-v1.1.2beta`（commit `93b907c80e`，与当前 HEAD 源码同源）。
+- **现象**：两列车（主动 GOTO_COUPLE / 被动 WAIT_COUPLE）都设置了同一个「临时挂接分组」时，
+  仍无法成功配对。
+- **初查锚点（详见 `R3R_temp_couple_group_pair_round609_memo.md`）**：
+  - 白名单 `src\couple_group.cpp:325` `R3RCoupleAllowedIgnoringPairOrder()`：
+    主动方 `:402-408` 从 `OT_GOTO_COUPLE` 订单取临时分组；被动方 `:416-425` 仅从
+    `wait_head->current_order.IsType(OT_WAIT_COUPLE)` 取临时分组（库内/未执行订单时
+    `current_order == OT_NOTHING` ⇒ 读不到）。
+  - 配对扫描 `src\train_cmd.cpp:13274` `R3REnsureCouplePair()` 候选过滤 `:13401-13468`。
+  - 候选资格 `src\train_cmd.cpp:2897` `R3RIsCoupleTarget()`、`:2861` `R3RIsWaitingForCouple()`。
+  - 到点闸门 `src\train_cmd.cpp:13137` `R3RCanCoupleNow()` :13160。
+- **候选根因（待验证）**：H1 被动方临时分组只读 `current_order`（与 KI-699 的库内口径不对称）；
+  H2 `R3RGetTempCoupleGroup()` 的 carrier 判据与白名单直读口径不一致；H3 双方都是
+  GOTO_COUPLE 无 WAIT_COUPLE（设计）；H4 提前配对窗口/到点闸门使用了错误订单对象；
+  H5 目的地/分组预筛次序吞掉候选。
+- **根因（已实证，读码）**：
+  1. 临时分组的读取点全部读 `current_order` 副本（`couple_group.cpp:403/419/673`），
+     而 `current_order` 只在订单切换时由 `order_cmd.cpp:6051/6180` 拷贝；
+     `ProcessOrders()` 对 `OT_WAIT_COUPLE`（`:6087-6090`）和 `OT_GOTO_COUPLE`
+     （`:6092-6102`）都直接 `return false`，执行期间不再从订单表刷新。
+  2. `CmdModifyOrder()` 的持有者同步循环（`order_cmd.cpp:3792-3850`）只同步了
+     装卸位 / RV 方向 / `MOF_R3R_YARD`，**缺 `MOF_COUPLE_TEMP_GROUP` 分支**
+     ⇒ 列车已进入挂接/等待挂接命令后再改临时分组，只改订单表、不改执行副本；
+     两车都这样设同一临时组时，白名单拿到的仍是旧值（0=none）⇒ 判不相容 ⇒ 不配对。
+  3. 次要缺口：等待方临时分组只在 `wait_head->current_order.IsType(OT_WAIT_COUPLE)`
+     时读取（`:418`）；库内停放态 `current_order == OT_NOTHING`（KI-699），此时读不到。
+- **修法（已落地，仅两个 .cpp，未碰 `src\*.h`）**：
+  1. `src\order_cmd.cpp`：同步循环对 `sel_ord == u->cur_real_order_index` 且
+     `u->current_order` 为 `OT_GOTO_COUPLE`/`OT_WAIT_COUPLE` 的车，在
+     `MOF_COUPLE_TEMP_GROUP` 时把新的临时分组写入 `u->current_order`
+     （并同步 `MOF_COUPLE_SIDE`）。
+  2. `src\couple_group.cpp`：`R3RCoupleAllowedIgnoringPairOrder()` 等待方临时分组
+     在 `current_order` 非 `OT_WAIT_COUPLE` 时回落到有效表当前条（若为 OT_WAIT_COUPLE）。
+- **构建自证**：内测树 `build\`（探针 ON）增量；
+  `build\_r609_build.log` = `[6/6] Linking CXX executable openttd.exe`、`NINJA_EXIT=0`、
+  error/warning 0；`src\order_cmd.cpp` 07:49:39 → obj 07:50:49，
+  `src\couple_group.cpp` 07:49:39 → obj 07:50:45，
+  `build\openttd.exe` 2026-12-15 07:52:59；`read_lints` 0。发布树未编。
+- **复测判据**：①列车已在挂接/等待挂接命令上时再改两边临时分组为同一组 ⇒ 能配对并挂接；
+  ②进入命令前预设同组 ⇒ 行为不变；③仅一边设临时组且真实分组不同 ⇒ 仍被拒；
+  ④库内等待车底的 WAIT_COUPLE 临时分组能被读到 ⇒ 依赖该组的挂接可配对。
+- **状态**：已修 + 已编译（内测树）+ **玩家实测通过（2026-12-15「我实测通过，列车能够成功配对」）**；
+  `R3R-v1.1.2beta` 发行包未重打（发行树仍是不含修复的旧版）。
+- 详见 `R3R_temp_couple_group_pair_round609_memo.md` §3。
+
+#### 第 609 轮续 · **KI-839 追记：玩家回报「配对依然失败」（待玩家回填信息）**
+
+- **玩家原话（2026-12-15）**：「我注意到配对依然失败」。
+- **版本核对**：本轮修复只编入内测树 `build\openttd.exe`
+  （2026-12-15 07:52:59，版本串 `R3R-v1.1.2beta-2-g4d367568a-m`，已在 exe 内确认）；
+  发行树 `build-release\` 与 `R3R-v1.1.2beta-win64-2026-12-13.zip` 仍是旧版
+  （版本串 `R3R-v1.1.2beta`，无 `-m`）。若玩家仍用旧 exe 复测则失败属预期。
+- **若已用新内测 exe 仍失败，候选根因（均未实证，读码推演）**：
+  - H6 与临时组无关的前置闸门：等待方须为 ★ 段头、非真铰接、`cur_speed == 0`、
+    非 `VehState::Stopped`、订单为 `OT_WAIT_COUPLE`；主动方须执行 `OT_GOTO_COUPLE`
+    且未停止；目的地（站/库）一致。
+  - H7 白名单语义：临时组只是给本方掩码并入一个真实分组位；仅一方声明、
+    另一方无任何组 ⇒ 不相交被拒。双方都声明同一组时按代码必通过。
+  - H8 提前配对窗口的 2 参 `R3RCoupleAllowedIgnoringPair` 读非 GOTO_COUPLE 订单
+    ⇒ 主动方临时组不并入（推演目前不构成失败点，属口径不一致）。
+  - H9 `train_cmd.cpp:14600` 在「无几何候选 ∧ 已到订单目的地」时拆锁，
+    可能导致已配对/未配对抖动。
+  - H10 等待方无 ★ / 被停止 / 含真铰接部件 ⇒ 不可为目标。
+- **待玩家回答（C-1~C-6，详见备忘 §4）**：用的哪个 exe（版本串是否含 `-m`）；
+  两车订单类型与目的地、两边临时组是否同组；两车真实分组；状态文字；
+  等待车底是否设为段/是否停止/在站台还是车库；临时组是在进入命令前还是后设的；
+  能否提供存档。
+- **状态**：等待玩家答复；本轮未改码（避免盲改）。
+
+#### 第 609 轮续二 · **KI-839 代码考古：最近与临时挂接分组有关的提交**
+
+- 玩家要求：「我的观察只能得出结论"假如游戏机制正常那么一定能配对"。我需要你查找最近更改了什么和临时挂接分组有关的代码」。
+- **`83ac85b76b`（2026-12-11，在 v1.1.2 / v1.1.2beta）**「提前配对」是自 v1.0.9 起
+  唯一直接改动临时分组运行路径的提交：`R3RCoupleAllowedIgnoringPair()` 拆为
+  `R3RCoupleAllowedIgnoringPairOrder(coupler, target, const Order &order)`，
+  主动方临时分组改从传入 `order` 读取；`R3REnsureCouplePair()` 在提前配对窗口内
+  改传"未来那条挂接命令"（`train_cmd.cpp:13284-13286`）；2 参重载的调用点
+  （`R3RCanCoupleNow` / `yapf_destrail` 快照）未跟进。临时分组合入/比较逻辑未改。
+- **`0ab9374217`（2026-12-10，在 v1.1.2 / v1.1.2beta）**第 578-580 轮：恢复候选扫描
+  `continue`（KI-816，因 `f41dd84fa2` 探针剥离误删）；`CheckTrainCollision` 退回只认
+  配对锁（KI-821）；新增快照字段（KI-818/819）。白名单恢复严格后，临时分组数据读不到
+  的既有问题由"配对了但走不通"变成"不配对"。
+- **`18c74b7c63`（2026-11-30，v1.0.8 起）**：KI-699 让库内等待车底成为配对目标
+  （`R3RIsWaitingForCouple` 回落有效表），但白名单等待方临时分组仍只读
+  `current_order`（库内为 `OT_NOTHING`）⇒ 库内等待方临时组读不到（第 609 轮
+  工作区改动 2 已补）。
+- **`fbbc12d1de`（2026-10-16，第 224 轮）**后同公司白名单无条件比较与"临时组 = 并入
+  一个真实分组位"语义未再改动；`acc2a4fb6a`（2026-10-03）加 WAIT_COUPLE 临时分组；
+  `3ce0c55699`（2026-11-19）仅 UI 后缀。
+- **结论**："双方同临时组必相容"这条规则未被最近提交改坏；v1.1.2beta 中使其表现为
+  "不配对"的是恢复 `continue`；两份读不到临时组的既有缺口已在工作区修复并编入内测树。
+- 详见 `R3R_temp_couple_group_pair_round609_memo.md` §5。
+
+#### 第 609 轮续三 · **KI-839 核查 83ac85b76b：临时分组读取参数化，正常路径等价**
+
+- 玩家怀疑 83ac85b76b 更改了临时挂接分组读取。核查结果：
+  - 该提交在 `couple_group.cpp:325` 把 `R3RCoupleAllowedIgnoringPair()` 改为内部
+    `static R3RCoupleAllowedIgnoringPairOrder(coupler, target, const Order &order)`，
+    删除内部 `const Order &order = coupler->current_order;`；新增 2 参重载
+    （传 `coupler->current_order`，与旧版逐字等价，`:494-497`）与 3 参重载
+    （传 `*couple_order`，`:500-503`）。
+  - 3 参重载仅 `R3REnsureCouplePair()` 两处调用（`train_cmd.cpp:13361` 稳态、
+    `:13440` 候选扫描），传入 `coupling_order = current_order.IsType(OT_GOTO_COUPLE)
+    ? &current_order : R3RCouplePrepWindowOrder(...)`（`:13284-13286`）。
+    ⇒ 正常执行挂接命令时读取源仍是 `coupler->current_order`，与旧版相同。
+  - 唯一读取源变化 = 提前配对窗口（该提交新增功能）：当前订单不是 GOTO_COUPLE 时
+    改读订单表里未来挂接命令的临时分组；窗口内旧版不扫描，非回归。
+  - 2 参路径（`R3RCanCoupleNow` `train_cmd.cpp:13160`、`R3RCoupleAllowed`
+    `couple_group.cpp:670` → `yapf_destrail.hpp:469`）未跟进 3 参、仍读
+    `current_order`；但两处都只在 `current_order.IsType(OT_GOTO_COUPLE)` 时可达，
+    窗口内按代码不可达。
+  - 该提交未改 `GetCoupleTempGroup/SetCoupleTempGroup`、`R3RGetTempCoupleGroup`、
+    等待方读取与分组比较。
+- **结论**：83ac85b76b 不是"两车同临时组不配对"的成因；详见备忘 §6。本轮无源码改动。
+
+#### 第 609 轮续四 · **KI-839：对照组暴露的两处问题 —— 临时组读取不对称（白名单）与详情页不显示临时组（已修，已编译）**
+
+- **玩家原话**：「我提供对照组：两列车都在固定挂接分组时，列车详情页会现实列车
+  处于的挂接分组，并且成功配对，但两列车都只有临时挂接分组时，列车详情页就不会
+  显示列车临时处于的挂接分组」。
+- **关键推论**：`R3RCoupleGroupMasksCompatible` 对 `(NONE, NONE)` 返回 true
+  （隐式同组），双方都读到同一位 G 也返回 true；**唯一被拒的组合是 (G, NONE)**
+  ⇒ 现场必然是两侧临时分组读取不对称。`current_order` 副本在 `OT_GOTO_COUPLE` /
+  `OT_WAIT_COUPLE` 执行期间不再刷新（`ProcessOrders` 直接 return false），旧版编辑
+  不同步、旧档带出陈旧副本、库内 `OT_NOTHING` 等都会留下单边 G / 单边 0。
+- **详情页**：`ShouldShowCoupleGroupLine()` / `GetCoupleGroupDisplayName()`
+  （`vehicle_gui.cpp:3512-3573`）只读 `R3RGetEffectiveCoupleGroupsOfSegment`
+  （存储掩码），临时组从不入掩码 ⇒ 只有临时组时该行被隐藏/不显示临时组名（显示层遗漏）。
+- **修法（已落地，仅 `couple_group.cpp` + `vehicle_gui.cpp`，未碰 `src\*.h`）**：
+  1. `R3RCoupleAllowedIgnoringPairOrder()`：主动方除传入 `order` 外再读
+     `coupler->GetEffectiveOrders()` 当前条（若为 `OT_GOTO_COUPLE`）；
+     等待方同时读 `current_order` 与有效订单表当前条（若为 `OT_WAIT_COUPLE`）；
+     任一给出有效临时组即并入对应掩码。订单表成为权威来源，副本陈旧不再造成不对称。
+  2. `R3RGetTempCoupleGroup()`：优先读有效订单表当前条（挂接/等待命令且组有效），
+     回落 `current_order`（列表/车库角标随之可靠）。
+  3. `vehicle_gui.cpp`：新增 `R3RDetailsTempCoupleGroupID(v)`（按 carrier 规则只认
+     链头段；优先订单表当前条、回落 `current_order`）；`ShouldShowCoupleGroupLine()`
+     对只有临时组者为真；`GetCoupleGroupDisplayName()` 并入临时组名（`+` 拼接、去重）。
+- **构建自证**：内测树增量 `build\_r609b_build.log`：`[4/4] Linking CXX executable
+  openttd.exe`、`NINJA_EXIT=0`、error/warning 0；`src\couple_group.cpp` 09:02:19 →
+  obj 09:03:06，`src\vehicle_gui.cpp` 09:02:26 → obj 09:03:07，
+  `build\openttd.exe` 2026-12-15 09:04:47（版本串仍含 `-m`）；`read_lints` 0。发布树未编。
+- **复测判据**：①只有同一临时组（含旧档/先后设置/库内）⇒ 详情页显示该组名且能配对；
+  ②固定组行为不变；③单边临时组且真实组不同 ⇒ 仍拒；④提前配对窗口语义不变。
+- **玩家实测（2026-12-15）**：「我实测通过，列车能够成功配对」⇒ **KI-839 关闭（已修 +
+  已编译 + 实测通过）**。实测 exe = 内测树 `build\openttd.exe` 2026-12-15 09:04:47
+  （版本串 `R3R-v1.1.2beta-2-g4d367568a-m`）。
+- **最终根因链**：①临时挂接分组（订单 `xdata` 高 16 位）读取依赖 `current_order` 副本，
+  命令执行期间不再刷新（`ProcessOrders` 对 GOTO/WAIT_COUPLE 直接返回）且
+  `CmdModifyOrder` 缺 `MOF_COUPLE_TEMP_GROUP` 同步、库内副本为 `OT_NOTHING`；
+  ②白名单只对 `(NONE,NONE)` 或同位相交放行 ⇒ 单边读到 G ⇒ `(G,NONE)` 判不相容；
+  ③详情页「挂接分组」行只读段存储掩码，未含订单派生临时组。
+- **已改文件**：`src\couple_group.cpp`、`src\order_cmd.cpp`、`src\vehicle_gui.cpp`
+  （未碰 `src\*.h`）；发行树 `build-release\` 与 `R3R-v1.1.2beta` 发行包**尚未重编/重打**。
+- 详见 `R3R_temp_couple_group_pair_round609_memo.md` §7（修法）与 §8（实测收口）。

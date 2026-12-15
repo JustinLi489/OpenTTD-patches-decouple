@@ -3842,6 +3842,23 @@ static CommandCost R3RModifyOrderHost(DoCommandFlags flags, R3ROrderHost &host, 
 					u->current_order.IsType(OT_GOTO_STATION)) {
 				u->current_order.SetR3RYard(data);
 			}
+			/* R3R (第 609 轮, KI-839): keep the active (copied) couple order in
+			 * sync as well. OT_GOTO_COUPLE / OT_WAIT_COUPLE never re-copy the
+			 * order list into current_order while they run -- ProcessOrders()
+			 * returns false for both types (order_cmd.cpp:6087-6102) -- so
+			 * without this branch editing the temporary couple group of the
+			 * order a train is already executing updates only the list; the
+			 * whitelist, pair scan and pathfinder keep reading the stale copy
+			 * (usually 0 = none) and refuse a pairing that both trains meant
+			 * to allow. */
+			if (sel_ord == u->cur_real_order_index &&
+					(u->current_order.IsType(OT_GOTO_COUPLE) || u->current_order.IsType(OT_WAIT_COUPLE))) {
+				if (mof == MOF_COUPLE_TEMP_GROUP) {
+					u->current_order.SetCoupleTempGroup(order->GetCoupleTempGroup());
+				} else if (mof == MOF_COUPLE_SIDE && u->current_order.IsType(OT_GOTO_COUPLE)) {
+					u->current_order.SetCoupleSide(order->GetCoupleSide());
+				}
+			}
 
 			/* Unbunching data is no longer valid. */
 			u->ResetDepotUnbunching();

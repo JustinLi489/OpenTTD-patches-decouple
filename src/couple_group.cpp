@@ -399,12 +399,27 @@ static bool R3RCoupleAllowedIgnoringPairOrder(const Train *coupler, const Train 
 	CoupleGroupMask target_groups = R3RGetCoupleGroupsOfSegment(target);
 	bool coupler_declared_temp = false;
 	bool target_declared_temp = false;
-	if (order.IsType(OT_GOTO_COUPLE)) {
-		const CoupleGroupID temp_group = order.GetCoupleTempGroup();
+	/* R3R (第 609 轮, KI-839): 读临时分组时把「执行副本 current_order」与
+	 * 「有效订单表当前条」**都**算上（任一给出有效分组即并入）。
+	 *
+	 * 原因：临时分组是订单属性（xdata），current_order 只是它在进入该命令那一刻的
+	 * 拷贝；GOTO_COUPLE / WAIT_COUPLE 在执行期间不会重新拷贝（ProcessOrders 对两者
+	 * 都直接 return false）。旧版在命令已执行后再改临时分组，副本就停在旧值 0；
+	 * 两侧若一侧先设完才进命令（副本=G）、另一侧后改（副本=0），掩码就成了
+	 * (G, 0) 而不相交，配对被拒。另外库内等待方 current_order 恒为 OT_NOTHING
+	 * （KI-699）。改从订单表当前条取，副本新旧/是否进过 ProcessOrders 都不再影响判据。 */
+	auto r3r_add_coupler_temp = [&](const Order *o) {
+		if (o == nullptr || !o->IsType(OT_GOTO_COUPLE)) return;
+		const CoupleGroupID temp_group = o->GetCoupleTempGroup();
 		if (R3RIsValidCoupleGroup(temp_group)) {
 			coupler_groups |= R3RCoupleGroupBit(temp_group);
 			coupler_declared_temp = true;
 		}
+	};
+	r3r_add_coupler_temp(&order);
+	if (coupler != nullptr) {
+		const OrderList *const r3r_coupler_ol = coupler->GetEffectiveOrders();
+		if (r3r_coupler_ol != nullptr) r3r_add_coupler_temp(r3r_coupler_ol->GetOrderAt(coupler->cur_real_order_index));
 	}
 	/* R3R (第 143 轮, KI-225): 等待挂接的车底也能在它的 WAIT_COUPLE 命令上声明一个
 	 * 临时分组，语义与机车侧的 GOTO_COUPLE 对称——"我在等人按这个分组来接我"。
@@ -415,12 +430,18 @@ static bool R3RCoupleAllowedIgnoringPairOrder(const Train *coupler, const Train 
 	 * 命令里的分组被删掉时按"不指定"处理（R3RIsValidCoupleGroup()）。 */
 	if (target != nullptr) {
 		const Train *wait_head = Train::From(target->First());
-		if (wait_head != nullptr && wait_head->current_order.IsType(OT_WAIT_COUPLE)) {
-			const CoupleGroupID wait_group = wait_head->current_order.GetCoupleTempGroup();
-			if (R3RIsValidCoupleGroup(wait_group)) {
-				target_groups |= R3RCoupleGroupBit(wait_group);
-				target_declared_temp = true;
-			}
+		if (wait_head != nullptr) {
+			auto r3r_add_wait_temp = [&](const Order *o) {
+				if (o == nullptr || !o->IsType(OT_WAIT_COUPLE)) return;
+				const CoupleGroupID wait_group = o->GetCoupleTempGroup();
+				if (R3RIsValidCoupleGroup(wait_group)) {
+					target_groups |= R3RCoupleGroupBit(wait_group);
+					target_declared_temp = true;
+				}
+			};
+			r3r_add_wait_temp(&wait_head->current_order);
+			const OrderList *const wait_ol = wait_head->GetEffectiveOrders();
+			if (wait_ol != nullptr) r3r_add_wait_temp(wait_ol->GetOrderAt(wait_head->cur_real_order_index));
 		}
 	}
 
@@ -663,14 +684,31 @@ CoupleGroupID R3RGetTempCoupleGroup(const Train *v)
 	 * of the same handshake. */
 	const Train *head = Train::From(v->First());
 	if (head == nullptr) return INVALID_COUPLE_GROUP;
-	if (!head->current_order.IsType(OT_GOTO_COUPLE) && !head->current_order.IsType(OT_WAIT_COUPLE)) return INVALID_COUPLE_GROUP;
 
 	/* Only the segment which carries the order gets the group; the segments
 	 * coupled on further back keep the groups they really have. */
 	if (R3RGetCoupleGroupCarrier(v) != head) return INVALID_COUPLE_GROUP;
 
+	/* R3R (第 609 轮, KI-839): current_order 副本可能落后于订单表（命令执行期间
+	 * 改过临时分组、库内停放时副本为 OT_NOTHING 等），所以先看有效订单表的当前条，
+	 * 它不是挂接/等待命令或没写分组时再看 current_order 副本。 */
+	const Order *couple_order = nullptr;
+	const OrderList *const ol = head->GetEffectiveOrders();
+	if (ol != nullptr) {
+		const Order *const list_order = ol->GetOrderAt(head->cur_real_order_index);
+		if (list_order != nullptr &&
+				(list_order->IsType(OT_GOTO_COUPLE) || list_order->IsType(OT_WAIT_COUPLE)) &&
+				R3RIsValidCoupleGroup(list_order->GetCoupleTempGroup())) {
+			couple_order = list_order;
+		}
+	}
+	if (couple_order == nullptr && (head->current_order.IsType(OT_GOTO_COUPLE) || head->current_order.IsType(OT_WAIT_COUPLE))) {
+		couple_order = &head->current_order;
+	}
+	if (couple_order == nullptr) return INVALID_COUPLE_GROUP;
+
 	/* A group the order names but which no longer exists counts as "none". */
-	const CoupleGroupID group = head->current_order.GetCoupleTempGroup();
+	const CoupleGroupID group = couple_order->GetCoupleTempGroup();
 	return R3RIsValidCoupleGroup(group) ? group : INVALID_COUPLE_GROUP;
 }
 
