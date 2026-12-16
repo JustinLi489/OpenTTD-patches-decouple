@@ -34698,7 +34698,8 @@ tick 探针不会触发；要么用 `R3R_UNPAUSE` 这类开关，要么让玩家
   `STR_ORDERS_END_NAMED_SHARED`、`_NOT_SHARED`、`_OWN_SCHEDULE`、`_ASSIGNED_SCHEDULE`。
 - 状态：已实现 + 已编译（内测树全量，守护栏删 626 obj 后手补 `INCLUDE/LIB/PATH` 直调
   `ninja -C build -j 4 openttd.exe`：`[713/713] Linking`、`RC=0`、0 错、`build\openttd.exe`
-  2026-12-17 00:40 / 53 492 736 B）；游戏内复测待做；发布树未编。
+  2026-12-17 00:40 / 53 492 736 B）；游戏内图像复测未发现问题（玩家 2026-12-17 确认）；
+  发布版 `R3R-v1.1.2epsilon` 已全量编成（`[714/714] Linking`、0 错）。
   备忘 `R3R_order_end_named_and_skip_back_round612_memo.md`。
 - 复测判据：①命名排程显示 `调度计划（名称）（共享/不共享）结束 此为列车自有排程`（借用/分配时
   为「列车分配得排程」）②无名排程显示保持不变 ③共享标记跟随实际显示的排程。
@@ -34715,7 +34716,8 @@ tick 探针不会触发；要么用 `R3R_UNPAUSE` 这类开关，要么让玩家
     `R3RScheduleEditorWindow::UpdateParameterWidgets()` 将新按钮与 `WID_O_SKIP` 一并置灰。
   - 语言串：`STR_ORDERS_SKIP_BACK_BUTTON`（往回跳过 / Skip back）、`STR_ORDERS_SKIP_BACK_TOOLTIP`。
 - 已知边界：第二按钮行新增一个等宽槽位，订单窗口最小宽度约增 100px；未加 Ctrl 变体/独立热键。
-- 状态：已实现 + 已编译（与 KI-847 同一内测树全量构建）；游戏内复测待做；发布树未编。
+- 状态：已实现 + 已编译（与 KI-847 同一内测树全量构建）；游戏内图像复测未发现问题；
+  发布版 `R3R-v1.1.2epsilon` 已全量编成。
   备忘 `R3R_order_end_named_and_skip_back_round612_memo.md`。
 - 复测判据：①新按钮位于「跳过」旁 ②订单数 <= 1 置灰 ③点击退至上一条，首条回绕末条，连续点击可逆序循环
   ④无主排程编辑器中该按钮置灰。
@@ -34731,3 +34733,31 @@ tick 探针不会触发；要么用 `R3R_UNPAUSE` 这类开关，要么让玩家
   索引用服务器同步的 `cur_implicit_order_index`/订单数计算；⑥`WID_O_SKIP_BACK` 与 lang 新串
   引起的编译期枚举/StringID 数值偏移不进存档/网络包/校验和，且内测树与发布版均为全量重编。
 - 结论：联机行为与改动前逐字一致。备忘 `R3R_order_end_named_and_skip_back_round612_memo.md` §5。
+
+## 第 612 轮续二：提交 + 发行版 R3R-v1.1.2epsilon（2026-12-17）
+
+- **玩家原话**：「目前图像未发现问题。请确认新增改动是否会造成联机不同步。如有请修复。如没有或修复完成之后请你：提交变更，编译版本号为R3R-v1.1.2epsilon，然后打包压缩包」。
+- **联机不同步评估**：仅 GUI 只读绘制 `GetOrders()->GetR3RScheduleName()` / `IsShared()` /
+  `IsR3RFollower()`，新按钮只 Post 既有同步命令 `Commands::SkipToOrder`；无新增存档字段、
+  无状态写入、无校验和改动、无随机/设置修改、无新 NOSAVE 状态；控件/字符串编译期 ID 偏移
+  不进存档/网络包/校验和。结论：不会造成联机不同步，无需修复。详见备忘 §5。
+- **提交**：分支 `feature/decouple`，commit **`74f29e22d1`**
+  「R3R: show named schedule state on orders end row and add skip-back button」
+  （5 个文件、+103 / −2，含 `R3R_KNOWN_ISSUES.md`）；`R3R_*_memo.md` 按既有约定被 `.gitignore` 忽略。
+- **版本号**：在 `74f29e22d1` 上打附注标签 `git tag -a R3R-v1.1.2epsilon -m "R3R v1.1.2epsilon"`；
+  `git describe --tags --abbrev=9 --dirty=-m` 返回 `R3R-v1.1.2epsilon`（干净）；
+  `build-release/generated/rev.cpp` 为 `_openttd_revision[] = "R3R-v1.1.2epsilon"`、hash `74f29e22d1...`、modified 0；
+  exe 字面量 `R3R-v1.1.2epsilon` 命中 1 次，旧版本串 0 次。
+- **发行版构建**：删除 `build-release` 全部 `.obj` 全量重编；手工补 MSVC 14.51.36231 +
+  Windows Kits 10.0.26100.0 的 `INCLUDE`/`LIB`/`PATH` 后 `ninja -C build-release -j 2 openttd.exe`；
+  日志 `build-release/R3R_v112epsilon_build.log`，`build-release/R3R_v112epsilon.done` = `NINJA_EXIT=0`，
+  `[714/714] Linking CXX executable openttd.exe`，错误 0；耗时约 39m46s；
+  `build-release/openttd.exe` 24 059 392 B（2026-12-17 01:31），md5
+  `ad0b98da82f970d1a9e5a195aeccfbaa`；探针串 `R3RProbe` / `R3R_debug.log` /
+  `R3RRESV-EXT-EXIT` 均 0；新串已在 `simplified_chinese.lng`（「往回跳过」）与 `english.lng`（`Skip back`）。
+- **发布包**：`R3R-v1.1.2epsilon-win64-2026-12-17.zip`（16 966 783 B，md5
+  `c770a650e922eed379070747b226b33e`），顶层目录 `OpenTTD-R3R-v1.1.2epsilon/`，
+  148 条目（136 文件 + 12 目录）；由 delta 包重命名顶层并替换 `openttd.exe` 与 `lang/*.lng`；
+  `zipfile.testzip()` OK、反斜杠 0 条、包内 exe md5 与 `build-release/openttd.exe` 一致；
+  临时目录 `_pkg_v112epsilon` 已清理；发行记录 `R3R_release_v1.1.2epsilon_memo.md`（本地、gitignored）。
+- **未做**：未推送 `origin`；未运行 exe 冒烟（GUI 需人工启动）。
