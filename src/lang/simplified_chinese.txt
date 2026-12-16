@@ -4961,6 +4961,11 @@ STR_ORDER_INDEX                                                 :{COMMA}:{NBSP}
 
 STR_ORDERS_END_OF_ORDERS                                        :-- 调度计划结束 --
 STR_ORDERS_END_OF_SHARED_ORDERS                                 :- - 共享调度计划结束 - -
+STR_ORDERS_END_OF_NAMED_ORDERS                                  :调度计划（{RAW_STRING}）（{RAW_STRING}）结束 此为{RAW_STRING}
+STR_ORDERS_END_NAMED_SHARED                                     :共享
+STR_ORDERS_END_NAMED_NOT_SHARED                                 :不共享
+STR_ORDERS_END_NAMED_OWN_SCHEDULE                               :列车自有排程
+STR_ORDERS_END_NAMED_ASSIGNED_SCHEDULE                          :列车分配得排程
 
 # 挂接/解挂命令字符串 (解挂特性)
 STR_ORDER_DECOUPLE                                              :{BLACK}解挂
@@ -5069,6 +5074,8 @@ STR_ORDER_CONDITIONAL_VALUE_CAPT                                :{WHITE}请输�
 
 STR_ORDERS_SKIP_BUTTON                                          :{BLACK}跳过
 STR_ORDERS_SKIP_TOOLTIP                                         :{BLACK}跳过当前命令并执行下一条命令。按 <Ctrl> 键操作以直接跳至选定的命令
+STR_ORDERS_SKIP_BACK_BUTTON                                     :{BLACK}往回跳过
+STR_ORDERS_SKIP_BACK_TOOLTIP                                    :{BLACK}往回跳过：跳至上一条命令
 
 STR_ORDERS_DELETE_BUTTON                                        :{BLACK}删除
 STR_ORDERS_DELETE_ALL_BUTTON                                    :{BLACK}全部刪除

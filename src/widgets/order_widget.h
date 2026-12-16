@@ -19,6 +19,7 @@ enum OrderWidgets : WidgetID {
 	WID_O_ORDER_LIST,                ///< Order list panel.
 	WID_O_SCROLLBAR,                 ///< Order list scrollbar.
 	WID_O_SKIP,                      ///< Skip current order.
+	WID_O_SKIP_BACK,                 ///< R3R: skip back to the previous order.
 	WID_O_MGMT_BTN,                  ///< Management button.
 	WID_O_MGMT_LIST_BTN,             ///< Management list button.
 	WID_O_DELETE,                    ///< Delete selected order.

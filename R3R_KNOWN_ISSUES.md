@@ -34681,3 +34681,53 @@ tick 探针不会触发；要么用 `R3R_UNPAUSE` 这类开关，要么让玩家
   滚动 9 格放宽、`r3r_couple_stuck_retry` 对在动配对车扩展、KI-772/KI-773 `if (mark_stuck)` 条件化、
   `TrainLocoHandler` Stuck 早退块耦合尝试、`ReverseTrainDirection` 注释恢复。
 - 构建：内测树增量 `[3/3] Linking`，RC=0，`build\openttd.exe` 2026-12-16 13:34。发布树未编。
+
+
+## 第 612 轮（2026-12-17）：命名排程结束行状态提示 + 「往回跳过」按钮（已实现 + 已编译，游戏内复测待做）
+
+### KI-847（低，已实现 + 已编译）：带自定义名称排程的订单窗口结束行显示名称/共享/自有或分配得
+
+- 玩家原话要点：「当列车正执行有自定义名称的排程时，排程编辑界面最下方的“（共享）调度计划结束”应显示“调度计划（自定义排程名）（共享或否）结束 此为列车自有/分配得排程”」，
+  目的是方便玩家识别列车持有排程的状态。
+- 落地（`src\order_gui.cpp` `OrdersWindow::DrawOrderListWidget`）：仅对当前显示的有效排程
+  `GetOrders()` 的自定义名称非空时改用 `STR_ORDERS_END_OF_NAMED_ORDERS`；共享状态取
+  `ol->IsShared()`；自有权/分配得取 `vehicle->IsR3RFollower()`（执行 `r3r_follow_orders`
+  即分配得，否则自有）。无名排程仍显示原 `STR_ORDERS_END_OF_ORDERS` /
+  `STR_ORDERS_END_OF_SHARED_ORDERS`。无主排程编辑器（无列车）不变。
+- 新增语言串（english / simplified_chinese）：`STR_ORDERS_END_OF_NAMED_ORDERS`、
+  `STR_ORDERS_END_NAMED_SHARED`、`_NOT_SHARED`、`_OWN_SCHEDULE`、`_ASSIGNED_SCHEDULE`。
+- 状态：已实现 + 已编译（内测树全量，守护栏删 626 obj 后手补 `INCLUDE/LIB/PATH` 直调
+  `ninja -C build -j 4 openttd.exe`：`[713/713] Linking`、`RC=0`、0 错、`build\openttd.exe`
+  2026-12-17 00:40 / 53 492 736 B）；游戏内复测待做；发布树未编。
+  备忘 `R3R_order_end_named_and_skip_back_round612_memo.md`。
+- 复测判据：①命名排程显示 `调度计划（名称）（共享/不共享）结束 此为列车自有排程`（借用/分配时
+  为「列车分配得排程」）②无名排程显示保持不变 ③共享标记跟随实际显示的排程。
+
+### KI-848（低，已实现 + 已编译）：「往回跳过」按钮（跳至上一条命令）
+
+- 玩家原话要点：「增添一个手动操作为‘往回跳过命令’（顾名思义，跳往上一条命令），按钮添加在‘跳过’旁边」。
+- 落地：
+  - `src\widgets\order_widget.h`：`OrderWidgets` 在 `WID_O_SKIP` 后新增 `WID_O_SKIP_BACK`（纯 ASCII 注释）。
+  - `src\order_gui.cpp`：新增 `OrdersWindow::OrderClick_SkipBack()`（订单数 <= 1 返回；上一条按
+    `cur_implicit_order_index` 取前一条，首条回绕到末条；经 `Commands::SkipToOrder` 执行）；
+    `UpdateButtonState()` 与 `WID_O_SKIP` 一并在订单数 <= 1 时置灰；`OnClick()` 新增分发；
+    两套订单窗口控件树（train / 非 train）在 `WID_O_SKIP` 旁新增按钮；
+    `R3RScheduleEditorWindow::UpdateParameterWidgets()` 将新按钮与 `WID_O_SKIP` 一并置灰。
+  - 语言串：`STR_ORDERS_SKIP_BACK_BUTTON`（往回跳过 / Skip back）、`STR_ORDERS_SKIP_BACK_TOOLTIP`。
+- 已知边界：第二按钮行新增一个等宽槽位，订单窗口最小宽度约增 100px；未加 Ctrl 变体/独立热键。
+- 状态：已实现 + 已编译（与 KI-847 同一内测树全量构建）；游戏内复测待做；发布树未编。
+  备忘 `R3R_order_end_named_and_skip_back_round612_memo.md`。
+- 复测判据：①新按钮位于「跳过」旁 ②订单数 <= 1 置灰 ③点击退至上一条，首条回绕末条，连续点击可逆序循环
+  ④无主排程编辑器中该按钮置灰。
+
+### 第 612 轮续：联机不同步评估（2026-12-17，无风险，无需修复）
+
+- 玩家提问：「请确认新增改动是否会造成联机不同步。如有请修复。」
+- 检查结论：**不会造成联机不同步，零修复**。逐项：①无新增/修改存档字段（未碰 `src\sl\*`
+  与车辆/排程布局，沿用既有 `r3r_name` 等字段）；②无写游戏状态的操作——结束行仅在
+  `DrawOrderListWidget()` 只读绘制，按钮状态仅改本地控件禁用态；③未进/未改校验和
+  （`R3RUpdateStateChecksum()` 未动，GUI 不在校验和内）；④无随机数、无全局/设置修改；
+  ⑤`OrderClick_SkipBack()` 只 Post 既有 `Commands::SkipToOrder`（与前进跳过同一网络命令路径），
+  索引用服务器同步的 `cur_implicit_order_index`/订单数计算；⑥`WID_O_SKIP_BACK` 与 lang 新串
+  引起的编译期枚举/StringID 数值偏移不进存档/网络包/校验和，且内测树与发布版均为全量重编。
+- 结论：联机行为与改动前逐字一致。备忘 `R3R_order_end_named_and_skip_back_round612_memo.md` §5。

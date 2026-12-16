@@ -2559,6 +2559,21 @@ private:
 	}
 
 	/**
+	 * R3R: Handle the click on the skip-back button.
+	 * Skips back to the order before the current one (wrapping around at the first order).
+	 */
+	void OrderClick_SkipBack()
+	{
+		const VehicleOrderID count = this->GetNumOrdersOfHost();
+		if (count <= 1) return;
+		const VehicleOrderID current = this->vehicle->cur_implicit_order_index;
+		const VehicleOrderID previous = (current == 0) ? static_cast<VehicleOrderID>(count - 1)
+			: (current < count ? static_cast<VehicleOrderID>(current - 1) : static_cast<VehicleOrderID>(count - 1));
+
+		Command<Commands::SkipToOrder>::Post(STR_ERROR_CAN_T_SKIP_ORDER, this->vehicle->tile, this->vehicle->index, previous);
+	}
+
+	/**
 	 * Handle the click on the delete button.
 	 */
 	void OrderClick_Delete()
@@ -2892,6 +2907,7 @@ public:
 		/* Second row. */
 		/* skip */
 		this->SetWidgetDisabledState(WID_O_SKIP, this->GetNumOrdersOfHost() <= 1);
+		this->SetWidgetDisabledState(WID_O_SKIP_BACK, this->GetNumOrdersOfHost() <= 1);
 
 		/* delete / stop sharing */
 		NWidgetStacked *delete_sel = this->GetWidget<NWidgetStacked>(WID_O_SEL_BOTTOM_MIDDLE);
@@ -3459,8 +3475,19 @@ public:
 		}
 
 		if (this->vscroll->IsVisible(i)) {
-			StringID str = this->vehicle->IsOrderListShared() ? STR_ORDERS_END_OF_SHARED_ORDERS : STR_ORDERS_END_OF_ORDERS;
-			DrawString(rtl ? ir.left : middle, rtl ? middle : ir.right, y, str, (i == this->selected_order) ? TextColour::White : TextColour::Black);
+			const OrderList *const ol = this->GetOrders();
+			const TextColour colour = (i == this->selected_order) ? TextColour::White : TextColour::Black;
+			if (ol != nullptr && !ol->GetR3RScheduleName().empty()) {
+				/* R3R: a named schedule shows its name, sharing state and whether this train runs
+				 * its own schedule or one assigned to it (borrowed from a consist or dispatch pool). */
+				const std::string shared = GetString(ol->IsShared() ? STR_ORDERS_END_NAMED_SHARED : STR_ORDERS_END_NAMED_NOT_SHARED);
+				const std::string origin = GetString(this->vehicle->IsR3RFollower() ? STR_ORDERS_END_NAMED_ASSIGNED_SCHEDULE : STR_ORDERS_END_NAMED_OWN_SCHEDULE);
+				DrawString(rtl ? ir.left : middle, rtl ? middle : ir.right, y,
+						GetString(STR_ORDERS_END_OF_NAMED_ORDERS, ol->GetR3RScheduleName(), shared, origin), colour);
+			} else {
+				StringID str = this->vehicle->IsOrderListShared() ? STR_ORDERS_END_OF_SHARED_ORDERS : STR_ORDERS_END_OF_ORDERS;
+				DrawString(rtl ? ir.left : middle, rtl ? middle : ir.right, y, str, colour);
+			}
 		}
 	}
 
@@ -3906,6 +3933,10 @@ public:
 
 			case WID_O_SKIP:
 				this->OrderClick_Skip();
+				break;
+
+			case WID_O_SKIP_BACK:
+				this->OrderClick_SkipBack();
 				break;
 
 			case WID_O_MGMT_LIST_BTN: {
@@ -5454,6 +5485,8 @@ static constexpr std::initializer_list<NWidgetPart> _nested_orders_train_widgets
 			EndContainer(),
 			NWidget(WWT_PUSHTXTBTN, Colours::Grey, WID_O_SKIP), SetMinimalSize(100, 12), SetFill(1, 0),
 													SetStringTip(STR_ORDERS_SKIP_BUTTON, STR_ORDERS_SKIP_TOOLTIP), SetResize(1, 0),
+			NWidget(WWT_PUSHTXTBTN, Colours::Grey, WID_O_SKIP_BACK), SetMinimalSize(100, 12), SetFill(1, 0),
+													SetStringTip(STR_ORDERS_SKIP_BACK_BUTTON, STR_ORDERS_SKIP_BACK_TOOLTIP), SetResize(1, 0),
 			NWidget(NWID_SELECTION, Colours::Invalid, WID_O_SEL_BOTTOM_MIDDLE),
 				NWidget(WWT_PUSHTXTBTN, Colours::Grey, WID_O_DELETE), SetMinimalSize(100, 12), SetFill(1, 0),
 														SetStringTip(STR_ORDERS_DELETE_BUTTON, STR_ORDERS_DELETE_TOOLTIP), SetResize(1, 0),
@@ -5618,6 +5651,8 @@ static constexpr std::initializer_list<NWidgetPart> _nested_orders_widgets = {
 		EndContainer(),
 		NWidget(WWT_PUSHTXTBTN, Colours::Grey, WID_O_SKIP), SetMinimalSize(100, 12), SetFill(1, 0),
 												SetStringTip(STR_ORDERS_SKIP_BUTTON, STR_ORDERS_SKIP_TOOLTIP), SetResize(1, 0),
+		NWidget(WWT_PUSHTXTBTN, Colours::Grey, WID_O_SKIP_BACK), SetMinimalSize(100, 12), SetFill(1, 0),
+												SetStringTip(STR_ORDERS_SKIP_BACK_BUTTON, STR_ORDERS_SKIP_BACK_TOOLTIP), SetResize(1, 0),
 		NWidget(NWID_SELECTION, Colours::Invalid, WID_O_SEL_BOTTOM_MIDDLE),
 			NWidget(WWT_PUSHTXTBTN, Colours::Grey, WID_O_DELETE), SetMinimalSize(100, 12), SetFill(1, 0),
 													SetStringTip(STR_ORDERS_DELETE_BUTTON, STR_ORDERS_DELETE_TOOLTIP), SetResize(1, 0),
@@ -5848,6 +5883,7 @@ private:
 		this->SetWidgetDisabledState(WID_O_TIMETABLE_VIEW, true);
 		this->SetWidgetDisabledState(WID_O_OCCUPANCY_TOGGLE, true);
 		this->SetWidgetDisabledState(WID_O_SKIP, true);
+		this->SetWidgetDisabledState(WID_O_SKIP_BACK, true);
 		this->SetWidgetDisabledState(WID_O_SHARED_ORDER_LIST, true);
 
 		/* Everything below starts out greyed out; the branch of the selected order type enables
