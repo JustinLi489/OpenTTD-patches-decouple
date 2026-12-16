@@ -152,6 +152,10 @@ static const NamedSaveLoad _r3r_park_desc[] = {
 	 * （自有 → 调度池 → 耦合方），而耦合会把 follow_orders 覆盖掉，没有这一格
 	 * 池层就整层丢失，归还时还会拿耦合方的表去释放池坑位。表驱动读写，旧档读回 nullptr。 */
 	NSL("pool_orders",          SLE_REF(Vehicle, r3r_pool_orders, REF_ORDERLIST)),
+	/* R3R (第 611 轮): 池表进度单独存放，不再借用自有表的书签。 */
+	NSL("pool_real_index",      SLE_VAR(Vehicle, r3r_pool_real_index, SLE_VEHORDERID)),
+	NSL("pool_implicit_index",  SLE_VAR(Vehicle, r3r_pool_implicit_index, SLE_VEHORDERID)),
+	NSL("pool_timetable_index", SLE_VAR(Vehicle, r3r_pool_timetable_index, SLE_VEHORDERID)),
 	NSL("priority",             SLE_VAR(Vehicle, r3r_priority, SLE_UINT16)),
 	/* R3R (第 538 轮, KI-752): 挂接配对关系。**这是真正会被"看不见"的状态**：
 	 *
@@ -193,6 +197,9 @@ static bool R3RHasParkState(const Vehicle *v)
 	return v->r3r_follow_orders != nullptr ||
 			v->r3r_follow_owner != VehicleID::Invalid() ||
 			v->r3r_pool_orders != nullptr ||
+			v->r3r_pool_real_index != INVALID_VEH_ORDER_ID ||
+			v->r3r_pool_implicit_index != INVALID_VEH_ORDER_ID ||
+			v->r3r_pool_timetable_index != INVALID_VEH_ORDER_ID ||
 			v->orders_backup != nullptr ||
 			v->orders_backup_real_index != INVALID_VEH_ORDER_ID ||
 			v->orders_backup_implicit_index != INVALID_VEH_ORDER_ID ||
@@ -276,7 +283,12 @@ static void Save_R3VP()
 			v->r3r_follow_pool = false;
 			v->r3r_orders_borrowed = false;
 		}
-		if (v->r3r_pool_orders != nullptr && !R3ROrderListIsLive(v->r3r_pool_orders)) v->r3r_pool_orders = nullptr;
+		if (v->r3r_pool_orders != nullptr && !R3ROrderListIsLive(v->r3r_pool_orders)) {
+			v->r3r_pool_orders = nullptr;
+			v->r3r_pool_real_index = INVALID_VEH_ORDER_ID;
+			v->r3r_pool_implicit_index = INVALID_VEH_ORDER_ID;
+			v->r3r_pool_timetable_index = INVALID_VEH_ORDER_ID;
+		}
 		SlSetArrayIndex(v->index);
 		SlObjectSaveFiltered(v, slt);
 	}
@@ -296,6 +308,12 @@ static void Ptrs_R3VP()
 			if (raw != 0 && !OrderList::IsValidID(raw - 1)) *slot = nullptr;
 		}
 		SlObjectPtrOrNullFiltered(v, slt);
+		/* R3R (第 611 轮): 池表指针没了，池表进度也一并归零，避免残留坐标被误用。 */
+		if (v->r3r_pool_orders == nullptr) {
+			v->r3r_pool_real_index = INVALID_VEH_ORDER_ID;
+			v->r3r_pool_implicit_index = INVALID_VEH_ORDER_ID;
+			v->r3r_pool_timetable_index = INVALID_VEH_ORDER_ID;
+		}
 
 		/* R3R (第 144 轮 / 需求伍): 没有哪个段会"把自己借给自己"——备份与当前分组相同时
 		 * 它就是无意义的（旧存档没有这个字段，SLE 读出来是 0 = DEFAULT_GROUP，也走这条

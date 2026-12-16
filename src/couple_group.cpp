@@ -1167,7 +1167,12 @@ void R3RForgetOrderList(const OrderList *ol)
 	 * r3r_pool_orders 与旧存档/旧构建留下的陈旧指针。 */
 	for (Vehicle *v : Vehicle::Iterate()) {
 		if (v->orders_backup == ol) v->orders_backup = nullptr;
-		if (v->r3r_pool_orders == ol) v->r3r_pool_orders = nullptr;
+		if (v->r3r_pool_orders == ol) {
+			v->r3r_pool_orders = nullptr;
+			v->r3r_pool_real_index = INVALID_VEH_ORDER_ID;
+			v->r3r_pool_implicit_index = INVALID_VEH_ORDER_ID;
+			v->r3r_pool_timetable_index = INVALID_VEH_ORDER_ID;
+		}
 		if (v->r3r_follow_orders == ol) {
 			v->r3r_follow_orders = nullptr;
 			v->r3r_follow_owner = VehicleID::Invalid();

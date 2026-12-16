@@ -443,6 +443,14 @@ public:
 	 * SAVED by the R3VP chunk.
 	 */
 	OrderList *r3r_pool_orders = nullptr;
+	/* R3R (第 611 轮): progress of the parked dispatch-pool schedule.
+	 * orders_backup_*_index belongs to the vehicle's OWN table (bookmarked at dispatch claim and
+	 * needed by R3RReturnDispatchPool's D-4 next-order calculation), so the pool position needs
+	 * its own storage: R3RReturnBorrowedOrders() used to restore it from the own-table bookmark,
+	 * which silently rewound / skipped the pool schedule after a couple+decouple. SAVED by R3VP. */
+	VehicleOrderID r3r_pool_real_index = INVALID_VEH_ORDER_ID;
+	VehicleOrderID r3r_pool_implicit_index = INVALID_VEH_ORDER_ID;
+	VehicleOrderID r3r_pool_timetable_index = INVALID_VEH_ORDER_ID;
 	bool r3r_orders_borrowed = false;            ///< R3R: this vehicle runs another segment's schedule (route A). Since KI-465 修法 D this is expressed by r3r_follow_orders; the flag is kept as the legacy/borrow marker and is also set for an old-style borrow where `orders` itself was swapped (patched on load; those saves are migrated away by R3RRebuildCouplePriorities()). A borrowed list is owned by its owner and must never be freed by this vehicle. SAVED by the R3VP chunk.
 	uint16_t r3r_segment_id = R3R_SEGMENT_NONE;  ///< R3R (第 152 轮): the segment this car belongs to, or #R3R_SEGMENT_NONE while its chain holds a single segment (then the chain head's own fields are the only authority and nothing is looked up). Storing it on *every* car is what makes moving the SegmentFront marker free: the identity data stays in the segment table, only the marker moves. SAVED by the R3VP chunk.
 	CoupleGroupMask couple_groups = COUPLE_GROUP_MASK_NONE; ///< R3R: couple groups of the segment which this vehicle heads (only meaningful on a segment head, see couple_group.h). A segment may be in several groups at once (Q5); an empty mask forms one implicit group with every other unassigned segment. SAVED separately by the CGVR chunk, so the vehicle table layout is untouched.

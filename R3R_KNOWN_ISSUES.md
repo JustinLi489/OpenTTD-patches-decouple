@@ -34534,3 +34534,150 @@ tick 探针不会触发；要么用 `R3R_UNPAUSE` 这类开关，要么让玩家
   含「管理排程」「管理挂接分组」「全局预览」；临时目录 `_pkg_v112delta`、`_pkg_verify` 已清理。
 - **未做**：未运行 exe 冒烟（GUI 需人工启动）；内测树 `build\openttd.exe` 仍为
   2026-12-15 10:27:18 那版（探针 ON，含本轮四项改动）。
+
+## 第 611 轮（2026-12-16，基于 R3R-v1.1.2delta 发行版玩家报告）
+
+#### 第 611 轮 · **KI-844：尽头式路点转头挂车，DB 状态（主动方链头朝向被动方）下配对成功却显示"等待空余轨道"（已修，已编译，待实测）**
+
+- 玩家原话（订正后）：「尽头式路点转头挂车，DB 状态不影响配对，它们都能配对成功。但是在DB状态影响下（具体表现为主动方链头朝向被动方时候，也就是预计合链时接触端面为双方链头的时候）会导致主动方虽成功配对但显示“等待空余轨道”，同时注意到此时列车的movingfront为朝向被动方的反方向」。
+- 首轮误判：曾把 9 格触碰扫描改成以 `GetMovingFront()` 为中心；订正后已整段回退（扫描恢复以链头 `v->tile/x_pos/y_pos` 进行、目标取 `w->First()`）。
+- 真根因：①`ReverseTrainDirection()` 末尾对 `TryPathReserve(consist,false,...)` 失败无条件 `MarkTrainAsStuck`，但挂接等待期 `TryPathReserve` 会因 `parked-no-pair` 等 R3R 门故意返回 false（本应不标卡住）⇒ 留下陈旧 Stuck；配对锁一建立，"等待配对车底"状态不再遮盖它，显示成"等待空余轨道"，且 Stuck 早退吞掉停驶分支的 `TrainCoupleHandler()`，贴合双方无法合链。②`ChooseTrainTrack()` 的 KI-772 出口忽略 `mark_stuck`，对非车库型 `OT_GOTO_COUPLE` 无条件 `MarkTrainAsStuck`，与 `R3REnsureCouplePair()` 踢路时 `mark_as_stuck=false`（注释明言失败不标）冲突。
+- 修法（仅 `src\train_cmd.cpp`）：①`ReverseTrainDirection()` 失败分支排除非车库型 `OT_GOTO_COUPLE`；②KI-772 出口改为 `if (mark_stuck) MarkTrainAsStuck(consist);`。
+- 状态：已修 + 已编译（内测树增量 3/3 Linking，RC=0，`build\openttd.exe` 2026-12-16 08:58），游戏内复测待做。备忘 §五。
+
+#### 第 611 轮 · **KI-845：持有调度分配命令的列车作为主动方耦合再解挂后，丢失分配命令进度或丢失分配排程（已修，已编译，待实测）**
+
+- 玩家原话：「当列车持有分配来的命令，然后作为主动方与另一条链耦合再解挂之后，常常会出现
+  返还的分配命令丢失进度或者直接丢失分配命令转而使用自有命令。（丢失进度与丢失排程似乎也和DB有关，
+  因为前者在之前耦合时没有进行逻辑反转，而后者有）」。
+- 初步疑点：`Couple()` 把调度池表挂起到 `r3r_pool_orders`（第 429 轮分层借用），
+  解挂由 `R3RReturnBorrowedOrders()` 池分支恢复；逻辑反转（`R3RFlipChainBySegments`）
+  迁移段/排程归属或书签停位错对象可能造成坐标丢失（进度丢失），池层未挂起/被清 ⇒ 回落自有表（排程丢失）。
+- 根因（已定）：①池表进度未单独保存，解挂时误用自有表书签 `orders_backup_*` 恢复池表进度，且挂起后 `r3r_follow_pool` 未清；②`R3RMoveSegmentOwner()` / `R3RRelocateFrontIdentity()` 漏搬 `r3r_follow_pool` 与 `r3r_pool_orders`，逻辑反转后池层遗留旧链头 ⇒ 解挂跳过池层回落自有表。
+- 修法：`vehicle_base.h` 新增 `r3r_pool_real/implicit/timetable_index`；`Couple()` 挂起时保存并清 `r3r_follow_pool`；归还池分支从专属字段恢复；段头迁移与前端身份迁移补齐池层字段；R3VP/校验和/死引用清理同步。
+- 状态：已修 + 已编译（全量 608/608，`build\openttd.exe` 2026-12-16 08:24），游戏内复测待做。备忘 §4.1/§4.2/§4.4。
+
+
+#### 第 611 轮续（2026-12-16）· **KI-846：无主排程编辑器路点「换向」按钮可按但无反应（已修，已编译，待实测）**
+
+- 玩家原话：「无主排程编辑器的路点“换向”按钮按不下去，不是置灰，就是看着能按但是按了没反应」。
+- 根因：`R3RScheduleEditorWindow::UpdateParameterWidgets()` 在选中 `OT_GOTO_WAYPOINT`
+  时把 `WID_O_REVERSE` 设为可用，但 `R3RScheduleEditorWindow::OnClick()` 缺少
+  `WID_O_REVERSE` 分支，点击落入 default 无任何动作。
+- 修法（仅 `src\order_gui.cpp`）：补 `WID_O_REVERSE` case，调用
+  `ModifySelectedOrder(MOF_WAYPOINT_FLAGS, order->GetWaypointFlags().Flip(OrderWaypointFlag::Reverse).base())`。
+- 状态：已修 + 已编译（内测树增量，`build\openttd.exe` 2026-12-16 09:56，RC=0），游戏内复测待做。备忘 §6.2/§6.3。
+
+#### 第 611 轮续 · **KI-844：DB 状态下主动方链头朝向被动方，配对成功仍显示「等待空余轨道」（再修）**
+
+- 玩家反馈：上一轮修法未生效，列车仍被置 Stuck；补充条件为尽头式路点转头后 DB 状态、
+  主动方链头朝向被动方（预计合链接触端面为双方链头），此时 `movingfront` 朝向被动方反方向。
+- 本轮定位剩余来源：①`ChooseTrainTrack()` KI-773 出口在无预留时忽略 `mark_stuck` 无条件
+  `MarkTrainAsStuck()`（配对踢路传 false）；②`GetCouplePosition()` 只量 `GetMovingFront()`，
+  DB 头对头时量到反向链尾，永远对不上物理贴合端；③`TrainLocoHandler()` 移动分支的无预留门
+  在 `cur_speed>0` 时直接 `MarkTrainAsStuck()`，停在几何判定之前。
+- 修法（仅 `src\train_cmd.cpp`）：①`GetCouplePosition()` 在主动方 First/Last × 目标方
+  First/Last 四条组合中取最近一对判贴合；②KI-773 出口 `MarkTrainAsStuck` 加 `if (mark_stuck)`；
+  ③无预留门在置 Stuck 前，若已有配对锁先调 `TrainCoupleHandler()`，成功则清速返回。
+- 状态：已修 + 已编译（内测树增量，`build\openttd.exe` 2026-12-16 09:56，RC=0），游戏内复测待做。备忘 §6.1/§6.1.1/§6.3。
+
+
+#### 第 611 轮续三 · **KI-844：尽头式路点转头挂车 Stuck 仍复发 —— 路点至挂接过渡 + 已配对车 Stuck 拦截耦合（再修 + 诊断）**
+
+- 玩家反馈：「列车卡住的问题依然存在」。
+- 新定位：
+  1. 死端掉头时 `current_order` 仍可能是 `OT_GOTO_WAYPOINT`/`OT_WAITING`（下一条真实命令是
+     非车库 `OT_GOTO_COUPLE`）；`ReverseTrainDirection()` 的旧排除只认当前订单已是 `OT_GOTO_COUPLE`，
+     于是路点尽头 `TryPathReserve()` 失败（或内部 `cur_speed != 0`）把车置 Stuck，配对后无清零点。
+  2. `TrainLocoHandler()` 的 Stuck 早退块先于停驶/移动分支返回，导致已配对列车的
+     `TrainCoupleHandler()` 永无机会执行。
+  3. `j < adv_spd` 分支的贴合检查只在 `cur_speed == 0` 执行；DB 起步速度很快为 2 而非 0；
+     9 格扫描在 `r3r_rolling` 时跳过。
+- 修法（仅 `src\train_cmd.cpp`）：
+  1. 新增 `R3RIsCoupleApproachOrder()`（当前/下一真实命令为车库外 `GOTO_COUPLE` 的过渡态）；
+     `ReverseTrainDirection()` 失败分支对该形态清除 Stuck 而不是 Mark。
+  2. Stuck 早退块开头：已配对且 `GOTO_COUPLE` 时先跑 `TrainCoupleHandler()`，耦合成功（Stuck 被清）
+     直接返回。
+  3. 已配对时允许 9 格贴合扫描在滚动时执行；`j < adv_spd` 且 `cur_speed != 0` 的 `GOTO_COUPLE`
+     也执行 `CheckTrainCollision || TrainCoupleHandler()`。
+  4. 诊断：`MarkTrainAsStuck` 改为 `MarkTrainAsStuckImpl(consist, __LINE__, ...)`，首次置位时追加
+     `build/R3R_stuck.log`（站点行号/车辆/位置/DB/速度/订单/配对态）。
+- 状态：已实现 + 已编译（内测树增量 `[3/3] Linking`，RC=0，`build\openttd.exe` 2026-12-16 10:42），游戏内复测待做。新增诊断 `build\R3R_stuck.log`（首次置 Stuck 时写调用行号/状态，复发时请提供该文件）。备忘 §七/§7.1。
+
+
+#### 第 611 轮续四（2026-12-16）· **KI-844 回归修复：普通路点换向列车无视预留相撞（已修，已编译）**
+
+- 玩家反馈：「你这次的修复引入了回归，现在普通路点换向的列车会无视预留，导致列车相撞」。
+- 根因：上一轮在 `ReverseTrainDirection()` 中对 `R3RIsCoupleApproachOrder()` 命中者
+  跳过 `MarkTrainAsStuck()` 并清除 Stuck。`MarkTrainAsStuck()` 同时清零 `cur_speed/subspeed`
+  停住列车；跳过它后，路点换向列车在 `TryPathReserve()` 失败（无预留）时仍带残余速度继续行驶，
+  无视预留碰撞。更早对「当前订单已是非车库 GOTO_COUPLE」的同类排除同病。
+- 修法（仅 `src\train_cmd.cpp`）：删除 `R3RIsCoupleApproachOrder()`；`ReverseTrainDirection()`
+  失败分支恢复对所有非 `OT_LOADING` 订单无条件 `MarkTrainAsStuckImpl()`；删除误置在
+  `cur_speed == 0` 分支内的 `cur_speed != 0` 死代码。保留「Stuck 早退块对已配对非车库
+  GOTO_COUPLE 先试 TrainCoupleHandler」与「已配对 9 格扫描允许滚动」。
+- 状态：已修 + 已编译（内测树增量 `[3/3] Linking`，RC=0，`build\openttd.exe` 2026-12-16 11:14），
+  回归复测待做。备忘 §八。
+
+
+#### 第 611 轮续五（2026-12-16）· **KI-844 诊断补强：Stuck 日志按 CWD 失效（仅诊断，待重新取日志）**
+
+- 玩家反馈：「回归已经修复了，但列车挂接时依然stuck，请见build\R3R_stuck.log」。
+- 检查：工作区内不存在 `build\R3R_stuck.log`；11:14 的 exe 已含 `STUCK site=`/`R3R_stuck.log` 字面量。
+  推断是 `fopen("build/R3R_stuck.log")` 相对路径在游戏 CWD 非仓库根（例如直接从 `build\` 启动）
+  时静默失败。
+- 修改（仅 `src\train_cmd.cpp` 诊断，行为零改动）：
+  - `R3RStuckDiagWrite()` 依次尝试 `build/R3R_stuck.log`、`R3R_stuck.log`（CWD）、
+    `<personal_dir>/R3R_stuck.log`；
+  - 主行追加 partner、`-EXT` 行追加 head/tail/mf/ownRes 与伙伴头尾、`rej=`（R3RCanCoupleNow 原因）；
+  - `TrainLocoHandler()` Stuck 块对已配对 GOTO_COUPLE 每 128 tick 写 `STUCK-RETRY` 快照。
+- 状态：已编译（内测树 2026-12-16 11:54，RC=0）。待玩家复现后回传新的 `build\R3R_stuck.log`。
+  备忘 §九/§9.1。
+
+
+#### 第 611 轮续六（2026-12-16）· **KI-844：配对成功后因刚换向无预留被 KI-771 门直接标 Stuck（据 R3R_stuck.log 定位，已修，已编译）**
+
+- 日志 `build\R3R_stuck.log`（40 行，tick 2018–2147，11:54 版 exe）：关键行
+  `STUCK site=25257 tick=2134 veh=345 tile=1489,2029 dir=5 db=1 spd=0 order=16 real=3 num=18 paired=1 p=300`，
+  `STUCK-EXT ... mf=1489,2029 ownRes=1489,2029 pH=1503,2027 pT=1512,2027 rej=(null)`。
+  即主动方刚由换向路点（real=2 GOTO_WAYPOINT）切到挂接命令、配对成功（p=300），但前方无自己预留，
+  在 `TrainLocoHandler()` 移动分支的 KI-771 门（现 :25257）被直接 `MarkTrainAsStuck`。
+- 根因：①`R3REnsureCouplePair()` 配对建立时只在 `cur_speed == 0` 才踢一次订路，换向残余速度
+  下不订路；②`ChooseTrainTrack()` 的 `r3r_couple_stuck_retry` 只认 `cur_speed == 0`，行驶中
+  `ExtendTrainReservation()`（挂接 dry_run）返回 `INVALID_TILE` 早退时绕过挂接寻路；
+  ③KI-771 门在动且无预留时直接标 Stuck，而此前改法只试了贴合（差 14 格必失败）。
+- 修法（仅 `src\train_cmd.cpp`）：
+  1. `R3REnsureCouplePair()` 踢路条件扩展为 `cur_speed == 0 || 前方无自己预留`；
+  2. `r3r_couple_stuck_retry` 扩为「`cur_speed == 0` 或（非车库 GOTO_COUPLE 且已配对且
+     `FollowTrainReservation(IgnoreLookahead)` == 行进前端格）」；
+  3. KI-771 门遇已配对车先 `TryPathReserveWithResultFlags(consist,false,false)`，成功继续本轮
+     移动；失败仍按原逻辑；新增节流诊断 `PAIR-GATE-RESVFAIL`。
+- 状态：已修 + 已编译（内测树增量 `[3/3] Linking`，RC=0，`build\openttd.exe` 2026-12-16 12:50），
+  游戏内复测待做。备忘 §十/§10.1。
+
+
+#### 第 611 轮续七（2026-12-16）· **KI-844：换向路点格内订单已切到挂接、尚未到格末掉头时被 KI-771 门提前标 Stuck（已修，已编译）**
+
+- 玩家反馈：「列车依然被卡住，情况依然为"手动调头就不卡"」。
+- 日志 `build\R3R_stuck.log`（12:50 版）：`PAIR-GATE-RESVFAIL site=25283 tick=2134 veh=345
+  tile=1489,2029 dir=5 db=1 spd=5 order=16 real=3 paired=1 p=300`，随即 `STUCK site=25304`。
+- 根因：车刚进入尽头式换向路点格 → 订单推进到 real=3 GOTO_COUPLE；此时车仍在行进方向朝向
+  死胡同（前方无可用轨）、尚未到格末，原生 `TrainCheckIfLineEnds→ReverseTrainDirection`
+  掉头还没发生。KI-771 门在移动分支入口（`cur_speed>0 && 无自己预留`）尝试订路必然失败，
+  随即 `MarkTrainAsStuck` 清速，永远等不到天然掉头；手动调头改 DB 方向后订路成功故不卡。
+- 修法（仅 `src\train_cmd.cpp`）：KI-771 门 `TryPathReserve` 失败后、标 Stuck 之前判定
+  「`reverse_distance > 0` 或 前方一格无兼容轨道（与 TrainCheckIfLineEnds 同判据）」，命中则
+  不标 Stuck、不 return，让本轮移动继续由 TrainController 走到格末掉头；掉头后仍失败才标 Stuck。
+- 状态：已实现 + 已编译（内测树增量 `[3/3] Linking`，RC=0，`build\openttd.exe` 2026-12-16 13:13），游戏内复测待做。备忘 §十一/§11.1。
+
+
+#### 第 611 轮收口（2026-12-16）· **清理实验性改动并提交**
+
+- 玩家实测确认卡住问题解决后，要求清理无用/有害未生效修复再提交。
+- 保留：KI-844 最终修复（KI-771 配对车朝尽头不标 Stuck，交原生掉头）；KI-845 调度池进度字段；
+  KI-846 无主排程路点换向按钮。
+- 删除：Stuck 诊断（`R3RStuckDiagWrite`/`build\R3R_stuck.log`/`STUCK-RETRY`/`PAIR-GATE-RESVFAIL`）、
+  `R3REnsureCouplePair` 在动踢路扩展、`GetCouplePosition` 四端改写、`TrainCoupleHandler` 已配对窗口/
+  滚动 9 格放宽、`r3r_couple_stuck_retry` 对在动配对车扩展、KI-772/KI-773 `if (mark_stuck)` 条件化、
+  `TrainLocoHandler` Stuck 早退块耦合尝试、`ReverseTrainDirection` 注释恢复。
+- 构建：内测树增量 `[3/3] Linking`，RC=0，`build\openttd.exe` 2026-12-16 13:34。发布树未编。

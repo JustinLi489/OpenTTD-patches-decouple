@@ -8097,13 +8097,24 @@ static bool R3RReturnBorrowedOrders(Train *chain, bool orphan)
 		 * 书签缺失或已越界（池表被删短/重建）则落 0 —— 宁可从头跑，不能留越界值。 */
 		{
 			const uint num = pool->GetNumOrders();
-			VehicleOrderID real = chain->orders_backup_real_index;
-			VehicleOrderID impl = chain->orders_backup_implicit_index;
+			/* R3R (第 611 轮): 池表进度存放在专属槽位（Couple 挂起时写入）。
+			 * 旧版读的是 orders_backup_*（自有表书签），那不是池表坐标 ⇒ 丢失进度。
+			 * 旧存档没有专属槽位字段（读回 INVALID）时退回旧书签/Fallback 0，
+			 * 保持可读档。 */
+			VehicleOrderID real = chain->r3r_pool_real_index;
+			VehicleOrderID impl = chain->r3r_pool_implicit_index;
+			VehicleOrderID tt = chain->r3r_pool_timetable_index;
+			if (real == INVALID_VEH_ORDER_ID) real = chain->orders_backup_real_index;
+			if (impl == INVALID_VEH_ORDER_ID) impl = chain->orders_backup_implicit_index;
 			if (num == 0 || real == INVALID_VEH_ORDER_ID || real >= num) real = 0;
 			if (num == 0 || impl == INVALID_VEH_ORDER_ID || impl >= num) impl = 0;
+			if (num == 0 || tt == INVALID_VEH_ORDER_ID || tt >= num) tt = real;
 			chain->cur_real_order_index = real;
 			chain->cur_implicit_order_index = impl;
-			chain->cur_timetable_order_index = real;
+			chain->cur_timetable_order_index = tt;
+			chain->r3r_pool_real_index = INVALID_VEH_ORDER_ID;
+			chain->r3r_pool_implicit_index = INVALID_VEH_ORDER_ID;
+			chain->r3r_pool_timetable_index = INVALID_VEH_ORDER_ID;
 			chain->DeleteUnreachedImplicitOrders();
 		}
 		/* 驱动表换了（耦合方表 → 池表），订单窗口/车辆列表得跟着刷新 ——
@@ -8408,6 +8419,11 @@ bool R3RReturnDispatchPool(Vehicle *veh)
 	const VehicleOrderID bk_tt = v->orders_backup_timetable_index;
 
 	v->r3r_follow_pool = false;
+	/* R3R (第 611 轮): 池表归还后清掉专属进度槽，避免残值被下一次误用。 */
+	v->r3r_pool_orders = nullptr;
+	v->r3r_pool_real_index = INVALID_VEH_ORDER_ID;
+	v->r3r_pool_implicit_index = INVALID_VEH_ORDER_ID;
+	v->r3r_pool_timetable_index = INVALID_VEH_ORDER_ID;
 	R3RReturnBorrowedOrders(v, false);
 
 	/* D-4：回到分配点的下一条。 */
@@ -10860,6 +10876,15 @@ static void R3RMoveSegmentOwner(Train *from, Train *to)
 	 * "borrowed=true 但没有跟随表"的畸形态，被各处当成旧档借用分支处理。 */
 	std::swap(to->r3r_follow_orders, from->r3r_follow_orders);
 	std::swap(to->r3r_follow_owner, from->r3r_follow_owner);
+	/* R3R (第 611 轮): 池层挂起态（指针 + 标志 + 池表进度）同样属于段身份，必须随段头
+	 * 一起迁移。逻辑反转只搬了 follow_orders/borrowed，没搬这一组 ⇒ 翻转后新链头
+	 * 手上没有挂起的池表，解挂归还时整层被跳过，退回自有排程（玩家报告"直接丢失分配
+	 * 命令转而使用自有命令"）。 */
+	std::swap(to->r3r_follow_pool, from->r3r_follow_pool);
+	std::swap(to->r3r_pool_orders, from->r3r_pool_orders);
+	std::swap(to->r3r_pool_real_index, from->r3r_pool_real_index);
+	std::swap(to->r3r_pool_implicit_index, from->r3r_pool_implicit_index);
+	std::swap(to->r3r_pool_timetable_index, from->r3r_pool_timetable_index);
 
 	/* 在这份排程里的位置(当前/隐式/时刻表)。 */
 	std::swap(to->cur_real_order_index, from->cur_real_order_index);
@@ -11313,6 +11338,11 @@ static void R3RRelocateFrontIdentity(Train *from, Train *to, bool owner_moved_by
 	 * 否则新链头会留下"borrowed=1 但没有跟随表"或反过来的畸形态。 */
 	OrderList *const kept_follow_orders = to->r3r_follow_orders;
 	const VehicleID kept_follow_owner = to->r3r_follow_owner;
+	const bool kept_follow_pool = to->r3r_follow_pool;
+	OrderList *const kept_pool_orders = to->r3r_pool_orders;
+	const VehicleOrderID kept_pool_real = to->r3r_pool_real_index;
+	const VehicleOrderID kept_pool_implicit = to->r3r_pool_implicit_index;
+	const VehicleOrderID kept_pool_timetable = to->r3r_pool_timetable_index;
 	const uint16_t kept_priority = to->r3r_priority;
 
 	/* R3R (第 144 轮 / 需求贰): 名字属于段头车自己。下面的
@@ -11378,6 +11408,11 @@ static void R3RRelocateFrontIdentity(Train *from, Train *to, bool owner_moved_by
 	to->r3r_orders_borrowed = kept_borrowed;
 	to->r3r_follow_orders = kept_follow_orders;
 	to->r3r_follow_owner = kept_follow_owner;
+	to->r3r_follow_pool = kept_follow_pool;
+	to->r3r_pool_orders = kept_pool_orders;
+	to->r3r_pool_real_index = kept_pool_real;
+	to->r3r_pool_implicit_index = kept_pool_implicit;
+	to->r3r_pool_timetable_index = kept_pool_timetable;
 	to->r3r_priority = kept_priority;
 
 	/* orders 与订单位置。机车 orders 独有、不与他人共享,Couple 的 orders 交接
@@ -11408,6 +11443,11 @@ static void R3RRelocateFrontIdentity(Train *from, Train *to, bool owner_moved_by
 		/* 修法 D: 跟随指针必须和借用标志一起迁移(与 R3RMoveSegmentOwner 同款)。 */
 		std::swap(to->r3r_follow_orders, from->r3r_follow_orders);
 		std::swap(to->r3r_follow_owner, from->r3r_follow_owner);
+		std::swap(to->r3r_follow_pool, from->r3r_follow_pool);
+		std::swap(to->r3r_pool_orders, from->r3r_pool_orders);
+		std::swap(to->r3r_pool_real_index, from->r3r_pool_real_index);
+		std::swap(to->r3r_pool_implicit_index, from->r3r_pool_implicit_index);
+		std::swap(to->r3r_pool_timetable_index, from->r3r_pool_timetable_index);
 		std::swap(to->r3r_priority, from->r3r_priority);
 	}
 
@@ -12720,6 +12760,17 @@ static void Couple(Train *v, Train *u)
 		 * 已存在挂起层时不再覆盖（与 R3RReturnBorrowedOrders() 的恢复分支一一对应）。 */
 		if (v->r3r_follow_pool && v->r3r_follow_orders != nullptr && v->r3r_pool_orders == nullptr) {
 			v->r3r_pool_orders = v->r3r_follow_orders;
+			/* R3R (第 611 轮): 挂起池层时把**池表**当前位置一并存进专属槽位。
+			 * orders_backup_*_index 记的是自有表在"等待分配"那条命令上的进度，
+			 * 池表自己的进度以前从没存过 ⇒ 解挂归还时把它当成池表坐标，造成进度
+			 * 错位/倒退（无逻辑反转的现场）。同时把 r3r_follow_pool 清掉：此刻
+			 * follow_orders 即将换成耦合方的表，若标志仍为真，索引推进钩子
+			 * （SkipToNextRealOrderIndex / IncrementImplicitOrderIndex）会在耦合方
+			 * 表末条误触发 R3RReturnDispatchPool，R3RPushProgressToOwner 也会误跳过。 */
+			v->r3r_pool_real_index = v->cur_real_order_index;
+			v->r3r_pool_implicit_index = v->cur_implicit_order_index;
+			v->r3r_pool_timetable_index = v->cur_timetable_order_index;
+			v->r3r_follow_pool = false;
 		}
 		/* R3R (第 383 轮 / D2): 停位与接管跟随指针绑成一次调用。 */
 		R3RBeginBorrow(v, couple_owner->GetEffectiveOrders(), couple_owner->index, "couple");
@@ -20931,6 +20982,10 @@ void R3RUpdateStateChecksum()
 		UpdateStateChecksum((idx << 48) ^ ((uint64_t)v->orders_backup_real_index << 32) ^
 				((uint64_t)v->orders_backup_implicit_index << 16) ^
 				(uint64_t)v->orders_backup_timetable_index);
+		/* R3R (第 611 轮): 池层挂起进度也进校验和（同步状态，两端必须一致）。 */
+		UpdateStateChecksum((idx << 48) ^ ((uint64_t)v->r3r_pool_real_index << 32) ^
+				((uint64_t)v->r3r_pool_implicit_index << 16) ^
+				(uint64_t)v->r3r_pool_timetable_index ^ 0x31);
 
 		/* 借用关系：只取被引用表/车的编号（指针本身两端必然不同）。 */
 		const uint64_t follow_orders = R3ROrderListIndexOrZero(v->r3r_follow_orders, r3r_live_orders);
@@ -25044,9 +25099,31 @@ static bool TrainLocoHandler(Train *consist, bool mode)
 			const Train *const r3r_nr_front = consist->GetMovingFront();
 			const PBSTileInfo r3r_nr_own = FollowTrainReservation(consist, nullptr, FollowTrainReservationFlag::IgnoreLookahead);
 			if (r3r_nr_front != nullptr && r3r_nr_own.tile == r3r_nr_front->tile) {
-				/* 第 0 tick 就停：本 tick 不再推进任何一格。 */
-				MarkTrainAsStuck(consist);
-				return true;
+				/* R3R (第 611 轮续七): 已配对的挂接车若正朝尽头驶去（或在换向
+				 * 路点的减速距离内），此处订不到路只是因为尚未到达格末掉头 ——
+				 * 不要标 Stuck 并清速，让本轮移动继续，由原生
+				 * TrainCheckIfLineEnds→ReverseTrainDirection 走到格末完成掉头；
+				 * 掉头后若仍无预留，下一次进入本门时再按原逻辑标 Stuck。 */
+				bool r3r_at_line_end = false;
+				if (R3RGetCouplePairPartner(consist) != nullptr) {
+					if (r3r_nr_front->reverse_distance > 0) {
+						r3r_at_line_end = true;
+					} else if (TrainCanLeaveTile(r3r_nr_front)) {
+						const DiagDirection r3r_dir = VehicleExitDir(r3r_nr_front->GetMovingDirection(), r3r_nr_front->track);
+						const TileIndex r3r_next = r3r_nr_front->tile + TileOffsByDiagDir(r3r_dir);
+						const TrackStatus r3r_ts = GetTileTrackStatus(r3r_next, TransportType::Rail, RoadTramType::Invalid, ReverseDiagDir(r3r_dir));
+						TrackBits r3r_bits = TrackdirBitsToTrackBits(r3r_ts.trackdirs & DiagdirReachesTrackdirs(r3r_dir));
+						if (Rail90DegTurnDisallowedTilesFromDiagDir(r3r_nr_front->tile, r3r_next, r3r_dir, _settings_game.pf.forbid_90_deg)) {
+							r3r_bits &= ~TrackCrossesTracks(FindFirstTrack(r3r_nr_front->track));
+						}
+						if (r3r_bits == TRACK_BIT_NONE || !CheckCompatibleRail(consist, r3r_next, r3r_dir, true)) r3r_at_line_end = true;
+					}
+				}
+				if (!r3r_at_line_end) {
+					/* 第 0 tick 就停：本 tick 不再推进任何一格。 */
+					MarkTrainAsStuck(consist);
+					return true;
+				}
 			}
 		}
 		/* Loop until the train has finished moving. */

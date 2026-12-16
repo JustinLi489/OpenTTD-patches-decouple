@@ -6410,6 +6410,18 @@ public:
 				break;
 			}
 
+			case WID_O_REVERSE: {
+				/* R3R (第 611 轮): 无主排程编辑器的路点「换向」按钮此前只有
+				 * UpdateParameterWidgets 把它设成可点击，OnClick 里却没有这一支，
+				 * 于是看起来能按、按了没反应。照抄原生 OrdersWindow::OnClick 的
+				 * 做法翻转 OrderWaypointFlag::Reverse 并走 ModifyR3RLooseOrder。 */
+				const Order *order = this->GetSelectedOrder();
+				if (order == nullptr || !order->IsType(OT_GOTO_WAYPOINT)) break;
+				this->ModifySelectedOrder(MOF_WAYPOINT_FLAGS,
+						order->GetWaypointFlags().Flip(OrderWaypointFlag::Reverse).base());
+				break;
+			}
+
 			case WID_O_DEPOT_ACTION: {
 				const Order *order = this->GetSelectedOrder();
 				if (order == nullptr || !order->IsType(OT_GOTO_DEPOT)) break;
