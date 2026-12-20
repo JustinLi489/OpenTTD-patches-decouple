@@ -34841,3 +34841,32 @@ tick 探针不会触发；要么用 `R3R_UNPAUSE` 这类开关，要么让玩家
   ④无新增/修改存档字段、无新增 NOSAVE 状态、未改校验和计算。
 - 状态：内测树已编译（`build\openttd.exe` 2026-12-20 09:08:46），玩家实测验收通过。
   备忘 `R3R_dispatch_random_lookahead_round613_memo.md` §8。
+
+
+## 第 613 轮发行：提交 + 发行版 R3R-v1.1.3（2026-12-20）
+
+- **玩家原话**：「我实测通过验收标准。现在我要求你检查造成联机不同步的可能性。在修复联机同步性完成之后，编译版本号为R3R-v1.1.3的发行版，并提交更改和打包」。
+- **联机不同步评估**：本轮三项改动（KI-849 随机分配走游戏同步随机 `RandomRange()`、仅在模拟 tick 的
+  `TrainDispatchHandler()` 单一调用点；KI-850 五处切表 `lookahead.reset()` 均在 Execute/模拟 tick 确定性路径；
+  KI-851 `InvalidateWindowData` 默认 `gui_scope=false` 仅入队本地窗口）不会造成联机不同步，零修复；
+  无新增/修改存档字段、无新增 NOSAVE 状态、未改校验和计算。详见备忘 §8。
+- **提交**：分支 `feature/decouple`，commit **`dca0ffed89`**
+  「R3R: randomise dispatch pool assignment, clear lookahead on schedule switch, live pool slot refresh」
+  （4 个文件、+130 / −7，含 `R3R_KNOWN_ISSUES.md`）；`R3R_*_memo.md` 按既有约定被 `.gitignore` 忽略。
+- **版本号**：在 `dca0ffed89` 上打附注标签 `git tag -a R3R-v1.1.3 -m "R3R v1.1.3"`；
+  `git describe --tags --abbrev=9 --dirty=-m` 返回 `R3R-v1.1.3`（干净）；
+  `build-release/generated/rev.cpp` 为 `_openttd_revision[] = "R3R-v1.1.3"`、hash `dca0ffed89...`、modified 0、tagged 1；
+  exe 字面量 `R3R-v1.1.3` 命中 1 次，旧版本串 `R3R-v1.1.2epsilon` 0 次。
+- **发行版构建**：删除 `build-release` 全部 `.obj` 全量重编；手工补 MSVC 14.51.36231 +
+  Windows Kits 10.0.26100.0 的 `INCLUDE`/`LIB`/`PATH` 后 `ninja -C build-release -j 2 openttd.exe`；
+  日志 `build-release/R3R_v113_build.log`，`build-release/R3R_v113.done` = `NINJA_EXIT=0`，
+  `[699/699] Linking CXX executable openttd.exe`，错误 0；耗时约 47m26s；
+  `build-release/openttd.exe` 2026-12-20 10:06:00，24 060 416 B，md5
+  `ff9a544f355f142457f4d3255efc921c`；探针串 `R3RProbe` / `R3R_debug.log` / `R3RRESV-EXT-EXIT` 均 0。
+- **发布包**：`R3R-v1.1.3-win64-2026-12-20.zip`（18 980 468 B，md5
+  `3d5b533f0dcb17c8d69abe04e8a9e0eb`），顶层目录 `OpenTTD-R3R-v1.1.3/`，
+  149 条目（137 文件 + 12 目录）；由 epsilon 包重命名顶层并替换 `openttd.exe` 与 `lang/*.lng`（66 个，与
+  `build-release/lang` 逐文件一致）；`zipfile.testzip()` OK、反斜杠 0 条、包内 exe md5 与
+  `build-release/openttd.exe` 一致；临时目录 `_pkg_v113` 已清理；发行记录
+  `R3R_release_v1.1.3_memo.md`（本地、gitignored）。
+- **未做**：未推送 `origin`；未运行 exe 冒烟（GUI 需人工启动）。
