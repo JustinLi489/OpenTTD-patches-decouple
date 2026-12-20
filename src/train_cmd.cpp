@@ -8119,6 +8119,9 @@ static bool R3RReturnBorrowedOrders(Train *chain, bool orphan)
 		}
 		/* 驱动表换了（耦合方表 → 池表），订单窗口/车辆列表得跟着刷新 ——
 		 * 与下面常规归还路径同一口径（本函数末尾的 InvalidateVehicleOrder）。 */
+		/* R3R (第 613 轮, KI-850): 换表即丢弃旧排程的 lookahead（见 order_cmd.cpp
+		 * CmdR3RAssignSchedule 同款说明）。 */
+		chain->lookahead.reset();
 		InvalidateVehicleOrder(chain, 0);
 		return true;
 	}
@@ -8235,6 +8238,9 @@ static bool R3RReturnBorrowedOrders(Train *chain, bool orphan)
 	chain->orders_backup_real_index = keep_bk_real;
 	chain->orders_backup_implicit_index = keep_bk_impl;
 	chain->r3r_orders_borrowed = false;
+	/* R3R (第 613 轮, KI-850): 归还自有表/放下孤儿表都是换表，旧排程的 lookahead
+	 * 必须丢弃，否则 FollowTrainReservation()/GetCurrentMaxSpeedInfo() 仍会消费它。 */
+	chain->lookahead.reset();
 	InvalidateVehicleOrder(chain, 0);
 	
 	return true;
@@ -8379,6 +8385,8 @@ static void TrainDispatchHandler(Train *v)
 	R3RBeginBorrow(v, pool_orders, host, "dispatch", /*refresh=*/true);
 	v->orders_backup_timetable_index = v->cur_timetable_order_index;
 	v->r3r_follow_pool = true;
+	/* R3R (第 613 轮, KI-850): 从自有表切到池表，旧排程的 lookahead 必须丢弃。 */
+	v->lookahead.reset();
 
 	v->cur_real_order_index = 0;
 	v->cur_implicit_order_index = 0;
@@ -8439,6 +8447,8 @@ bool R3RReturnDispatchPool(Vehicle *veh)
 	/* 池表最后一条已经执行完，不能让它被重新触发。 */
 	v->current_order.Free();
 	v->SetDestTile(INVALID_TILE);
+	/* R3R (第 613 轮, KI-850): 从池表切回自有表，旧池表的 lookahead 必须丢弃。 */
+	v->lookahead.reset();
 	InvalidateVehicleOrder(v, 0);
 
 	/* R3R (第 428 轮, KI-621): 按排程归还，无主排程（host 无效）同样能释放坑位。 */
@@ -8597,6 +8607,8 @@ static void R3RSyncDrivingOrders(Train *chain, bool inherit_progress)
 	chain->cur_implicit_order_index = owner_implicit;
 	chain->cur_timetable_order_index = chain->cur_real_order_index;
 	chain->DeleteUnreachedImplicitOrders();
+	/* R3R (第 613 轮, KI-850): 切到控制段的表后，旧排程的 lookahead 必须丢弃。 */
+	chain->lookahead.reset();
 	InvalidateVehicleOrder(chain, 0);
 	
 	

@@ -2711,6 +2711,12 @@ int Station::R3RDispatchPoolPick(uint16_t yard, uint32_t except_schedule, uint32
 	const std::vector<R3RStationYard::R3RDispatchPoolEntry> &pool = *pool_ptr;
 	std::vector<int> slots;
 	if (prog_ptr != nullptr) R3RDispatchBuildScheduleSlots(pool, slots);
+	/* R3R (第 613 轮, KI-849): 玩家要求随机分配，而不是永远先填池里最上面的条目。
+	 * 先收齐所有合格条目，再用游戏同步随机 RandomRange() 抽一个 —— 分配发生在
+	 * 模拟 tick 内（TrainDispatchHandler），各端必须抽到同一个，不能用
+	 * InteractiveRandom()/std::rand()。等概率于「合格条目」。 */
+	std::vector<uint> eligible;
+	eligible.reserve(pool.size());
 	for (uint i = 0; i < pool.size(); i++) {
 		const R3RStationYard::R3RDispatchPoolEntry &e = pool[i];
 		const uint32_t schedule = R3RDispatchEntryScheduleIndex(e);
@@ -2719,10 +2725,12 @@ int Station::R3RDispatchPoolPick(uint16_t yard, uint32_t except_schedule, uint32
 		if (!R3RDispatchScheduleUsable(schedule)) continue;
 		/* 第 451 轮续：用本场的规则程序判断这份表能不能发给这列来车（空程序 = 无条件放行）。 */
 		if (prog_ptr != nullptr && !R3RDispatchProgramRun(*prog_ptr, slots[i], e, stats)) continue;
-		out_schedule = schedule;
-		return static_cast<int>(i);
+		eligible.push_back(i);
 	}
-	return -1;
+	if (eligible.empty()) return -1;
+	const uint pick = eligible[RandomRange(static_cast<uint32_t>(eligible.size()))];
+	out_schedule = R3RDispatchEntryScheduleIndex(pool[pick]);
+	return static_cast<int>(pick);
 }
 
 bool Station::R3RDispatchPoolAcquire(uint32_t schedule)
@@ -2741,9 +2749,18 @@ bool Station::R3RDispatchPoolAcquire(uint32_t schedule)
 	/* 同一张排程可能被登记在本站的多个场里：按场顺序找第一个还有坑位的场，
 	 * 只有「全都满了」才算失败（旧写法遇到第一个满的场就直接失败）。 */
 	for (R3RStationYard &y : this->r3r_yards) {
-		if (try_acquire(y.pool) > 0) return true;
+		if (try_acquire(y.pool) > 0) {
+			/* R3R (第 613 轮续, KI-851): 坑位（issued）一改就要让调度池窗口重绘，
+			 * 否则窗口只在增删改命令时才刷新，列车领取后「已用/总坑位」不即时变。 */
+			InvalidateWindowData(WindowClass::StationDispatch, this->index, 0);
+			return true;
+		}
 	}
-	return try_acquire(this->r3r_whole_pool) > 0;
+	if (try_acquire(this->r3r_whole_pool) > 0) {
+		InvalidateWindowData(WindowClass::StationDispatch, this->index, 0);
+		return true;
+	}
+	return false;
 }
 
 bool Station::R3RDispatchPoolRelease(uint32_t schedule)
@@ -2758,9 +2775,17 @@ bool Station::R3RDispatchPoolRelease(uint32_t schedule)
 		return false;
 	};
 	for (R3RStationYard &y : this->r3r_yards) {
-		if (try_release(y.pool)) return true;
+		if (try_release(y.pool)) {
+			/* R3R (第 613 轮续, KI-851): 归还坑位同样要即时刷新调度池窗口。 */
+			InvalidateWindowData(WindowClass::StationDispatch, this->index, 0);
+			return true;
+		}
 	}
-	return try_release(this->r3r_whole_pool);
+	if (try_release(this->r3r_whole_pool)) {
+		InvalidateWindowData(WindowClass::StationDispatch, this->index, 0);
+		return true;
+	}
+	return false;
 }
 
 bool R3RStationYardIsFull(const Station *st, uint16_t yard)

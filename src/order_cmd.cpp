@@ -4932,6 +4932,12 @@ CommandCost CmdR3RAssignSchedule(DoCommandFlags flags, uint32_t veh_index, uint3
 		v->cur_real_order_index = 0;
 		v->cur_timetable_order_index = INVALID_VEH_ORDER_ID;
 		v->current_order.Free();
+		/* R3R (第 613 轮, KI-850): 换指排程后旧排程的 lookahead 必须丢弃。
+		 * lookahead 缓存了旧排程的终点/站项/限速项，ValidateLookAhead() 只验终点格
+		 * 还有没有那条轨，不验排程是否换过 ⇒ 不清就会被 FollowTrainReservation() /
+		 * GetCurrentMaxSpeedInfo() / AdvanceOrdersFromLookahead() 继续消费。
+		 * 只清 lookahead（与 CmdStartStopVehicle 同手法），预留本体仍按原生规则处理。 */
+		if (v->type == VehicleType::Train) Train::From(v)->lookahead.reset();
 		v->ResetDepotUnbunching();
 		v->StopSeparation();
 

@@ -34761,3 +34761,83 @@ tick 探针不会触发；要么用 `R3R_UNPAUSE` 这类开关，要么让玩家
   `zipfile.testzip()` OK、反斜杠 0 条、包内 exe md5 与 `build-release/openttd.exe` 一致；
   临时目录 `_pkg_v112epsilon` 已清理；发行记录 `R3R_release_v1.1.2epsilon_memo.md`（本地、gitignored）。
 - **未做**：未推送 `origin`；未运行 exe 冒烟（GUI 需人工启动）。
+
+
+## 第 613 轮（2026-12-20）：调度池随机分配 + 切换指向排程残留 lookahead（已实现 + 已编译，玩家实测验收通过）
+
+### KI-849（中，已实现 + 已编译，玩家实测验收通过）：车站站场调度池是「顺次分配」，玩家要求随机分配
+
+- 玩家原话要点：「车站站场调度池分配，目前我注意到它的分配方式是顺次分配，分配完上面的排程才会分配下面的。而我希望的是随机分配。」
+- 根因（已核实）：`src\station_cmd.cpp:2705` `Station::R3RDispatchPoolPick()` 的循环（:2714）
+  从 `i = 0` 起取**第一条**满足「非自己的表 / 未满坑位 / 排程可用 / 规则程序放行」的池条目
+  ⇒ 排在上面的排程永远先被填满。调用点 `src\train_cmd.cpp:8333` `TrainDispatchHandler()`。
+- 已落地（第 613 轮）：`R3RDispatchPoolPick()` 先把全部合格条目收进 `eligible`，
+  再用 `eligible[RandomRange(eligible.size())]`（`core/random_func.hpp` 的游戏同步随机）
+  等概率抽一个；`R3RDispatchPoolAdd()` 已保证同场同排程只登记一次 ⇒ 条目与排程一一对应。
+  `RandomRange()` 在模拟 tick 内由所有端同步推进种子，联机一致。只改 `src\station_cmd.cpp`。
+- 复测判据：①同一站场池两份以上排程，重复领取 ⇒ 随机交错而非永远先填第一条；
+  ②池空/坑位满/规则拒绝/不能领自己表行为不变；③联机两端领取结果一致。
+- 状态：已实现 + 已编译（内测树增量 7 步 `[7/7] Linking`，RC=0，0 error，
+  `build\openttd.exe` 2026-12-20 08:34:02 / 53 492 736 B）；游戏内复测待做。
+  备忘 `R3R_dispatch_random_lookahead_round613_memo.md` §4.1/§5。
+
+### KI-850（中，已实现 + 已编译，玩家实测验收通过）：切换指向排程（排程池「分配」）残留 lookahead 未清
+
+- 玩家原话要点：「我怀疑，列车在切换指向排程的时候，会使用残留的lookahead。」
+- 已核实：`src\order_cmd.cpp:4883` `CmdR3RAssignSchedule()` Execute 分支（:4914-4956）改
+  `v->orders`、归零索引、`current_order.Free()`，但**完全没有** `lookahead.reset()` /
+  `FreeTrainTrackReservation()`。`FollowTrainReservation()`（`pbs.cpp:1359`）只看
+  `ValidateLookAhead()`（只验终点格有轨道），不验排程是否换过；`GetCurrentMaxSpeed()`
+  与 `AdvanceOrdersFromLookahead()` 会继续消费旧排程的 `lookahead->items`。
+- 同类漏点（已逐一核并一并修）：`TrainDispatchHandler` 领池表（train_cmd.cpp:8379）、
+  `R3RReturnDispatchPool`（:8420+）、`R3RSyncDrivingOrders` 借表（:8595）、
+  `R3RReturnBorrowedOrders`（:8057）。对照 `Couple()` 已显式 `lookahead.reset()` +
+  `R3RReleaseChainReservations`（:12529-12540）。
+- 已落地（第 613 轮，只清 lookahead、不额外释放预留，未碰原生路径）：
+  ①`order_cmd.cpp` `CmdR3RAssignSchedule()` 换指针后 `Train::From(v)->lookahead.reset()`；
+  ②`train_cmd.cpp` `R3RReturnBorrowedOrders()` 两条归还分支、`TrainDispatchHandler()`
+  领池表、`R3RReturnDispatchPool()` 还池表、`R3RSyncDrivingOrders()` 借控制段表
+  四处切表后均 `lookahead.reset()`；③lookahead 在下一次 `TryPathReserve`/
+  `TrainController` 按新订单重建。
+- 复测判据：①行驶中/停稳列车经排程池「分配」换表后不再被旧排程 lookahead 项影响；
+  ②调度池领/还、耦合/解耦/车库编辑借还后无残留 lookahead；③普通列车与未换表路径不变。
+- 状态：已实现 + 已编译（与 KI-849 同一次内测树增量构建，RC=0，0 error）；
+  游戏内复测待做，发布树未编。备忘 §4.2/§5。
+
+### KI-851（中，已实现 + 已编译，玩家实测验收通过）：调度池窗口「坑位表」不即时刷新
+
+- 玩家原话要点：「我注意到调度池的坑位表不会即时刷新，这也是一个硬伤」。
+- 根因（已核实）：`StationDispatchWindow`（`src\station_gui.cpp:3743`）只在 `OnInvalidateData(gui_scope=true)`
+  时 `Rebuild()+SetDirty()`（:3945-3950），没有定时重绘；`DrawWidget`（:3912）直接读 `e.issued` 画
+  「已用/总坑位」。`Station::R3RDispatchPoolAcquire()`（`station_cmd.cpp:2736`）/
+  `R3RDispatchPoolRelease()`（:2757）在列车模拟 tick 里改 `issued` 后没有任何窗口通知
+  （原 `InvalidateWindowData(WindowClass::StationDispatch, ...)` 只在增删改池条目的命令路径
+  :3076/:3097/:3118/:3144/:3216）⇒ 领取/归还后坑位表不即时刷新。
+- 修法（仅 `src\station_cmd.cpp`）：Acquire 的两个成功分支（各场循环、整站池）与 Release 的两个
+  成功分支各补 `InvalidateWindowData(WindowClass::StationDispatch, this->index, 0);`。
+  `InvalidateWindowData` 默认 `gui_scope=false` → 入队后 GUI 线程以 `gui_scope=true` 调
+  `OnInvalidateData` → `Rebuild()+SetDirty()`；窗口号即 StationID，与既有命令路径同口径；
+  纯本地 GUI 刷新，不影响模拟/校验和/联机。
+- 其它改 `issued` 处已核：`R3RDispatchPoolSetLimit`（命令已刷新）、`R3RDispatchPoolAdd`（新建
+  issued=0，命令已刷新）、`R3RDispatchPoolPrune`（全树无调用点）、读档/迁移（窗口 `OnInit` 重建）。
+- 复测判据：①调度池窗口开着时，列车领取排程的同一时刻「已用/总坑位」立即 +1，归还时立即 -1；
+  ②增删条目/改坑位原有刷新不变；③联机/回放不受影响。
+- 状态：已实现 + 已编译（内测树增量 `[3/3] Linking`，RC=0，0 error，`build\openttd.exe`
+  2026-12-20 09:08:46 / 53 492 736 B）；游戏内复测待做，发布树未编。
+  备忘 `R3R_dispatch_random_lookahead_round613_memo.md` §7。
+
+
+### 第 613 轮续二：玩家验收 + 联机不同步评估（2026-12-20，无风险，无需修复）
+
+- 玩家反馈（原话）：「我实测通过验收标准。现在我要求你检查造成联机不同步的可能性。在修复联机同步性完成之后，编译版本号为R3R-v1.1.3的发行版，并提交更改和打包」
+- 联机不同步检查结论：**不会造成联机不同步，零修复。**
+  ①KI-849 `RandomRange()` 走游戏同步随机 `_random`，唯一调用点 `TrainDispatchHandler()`
+  （`TrainLocoHandler` 模拟 tick，所有端同序），候选集与遍历顺序确定且池状态已进
+  `R3RUpdateStateChecksum()`（`train_cmd.cpp:21204-21235`），各端同 tick 抽到同一条并同样推进种子；
+  无 GUI/命令 test-run 调用点。②KI-850 的 `lookahead.reset()`：`CmdR3RAssignSchedule` 在
+  `DoCommandFlag::Execute` 分支内，其余四处均在模拟 tick 确定性路径；`lookahead` 本身随存档保存，
+  各端同路径重置。③KI-851 `InvalidateWindowData` 默认 `gui_scope=false` 仅入队本地窗口
+  `scheduled_invalidation_data`（`window.cpp:3580-3607`），不写模拟状态、不进校验和。
+  ④无新增/修改存档字段、无新增 NOSAVE 状态、未改校验和计算。
+- 状态：内测树已编译（`build\openttd.exe` 2026-12-20 09:08:46），玩家实测验收通过。
+  备忘 `R3R_dispatch_random_lookahead_round613_memo.md` §8。
