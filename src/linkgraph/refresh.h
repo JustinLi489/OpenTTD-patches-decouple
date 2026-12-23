@@ -118,6 +118,7 @@ protected:
 	typedef btree::btree_set<Hop> HopSet;
 
 	Vehicle *vehicle;           ///< Vehicle for which the links should be refreshed; also the source of the predicted route.
+	const OrderList *route_orders; ///< R3R (第 619 轮): schedule driving the route prediction (default: vehicle->GetEffectiveOrders()).
 	Vehicle *scope_begin;       ///< R3R: first vehicle whose capacity is counted (== #vehicle for a whole-consist refresh).
 	const Vehicle *scope_end;   ///< R3R: last vehicle whose capacity is counted (inclusive), or nullptr for the chain end.
 	CargoArray capacities{};    ///< Current added capacities per cargo ID in the consist.
@@ -128,7 +129,7 @@ protected:
 	bool is_full_loading;       ///< If the vehicle is full loading.
 	CargoTypes cargo_mask;      ///< Bit-mask of cargo IDs to refresh.
 
-	LinkRefresher(Vehicle *v, HopSet *seen_hops, bool allow_merge, bool is_full_loading, CargoTypes cargo_mask, Vehicle *scope_begin = nullptr, const Vehicle *scope_end = nullptr);
+	LinkRefresher(Vehicle *v, HopSet *seen_hops, bool allow_merge, bool is_full_loading, CargoTypes cargo_mask, Vehicle *scope_begin = nullptr, const Vehicle *scope_end = nullptr, const OrderList *route_orders = nullptr);
 
 	/**
 	 * R3R: Next vehicle within the capacity scope.
@@ -144,7 +145,7 @@ protected:
 	 * @param scope_begin First vehicle whose capacity is counted.
 	 * @param scope_end Last vehicle whose capacity is counted, or nullptr for the chain end.
 	 */
-	static void RunScoped(Vehicle *route_vehicle, Vehicle *scope_begin, const Vehicle *scope_end, bool allow_merge, bool is_full_loading, CargoTypes cargo_mask);
+	static void RunScoped(Vehicle *route_vehicle, Vehicle *scope_begin, const Vehicle *scope_end, bool allow_merge, bool is_full_loading, CargoTypes cargo_mask, const OrderList *route_orders = nullptr, VehicleOrderID start_index = INVALID_VEH_ORDER_ID);
 
 	bool HandleRefit(CargoType refit_cargo);
 	void ResetRefit();

@@ -34870,3 +34870,298 @@ tick 探针不会触发；要么用 `R3R_UNPAUSE` 这类开关，要么让玩家
   `build-release/openttd.exe` 一致；临时目录 `_pkg_v113` 已清理；发行记录
   `R3R_release_v1.1.3_memo.md`（本地、gitignored）。
 - **未做**：未推送 `origin`；未运行 exe 冒烟（GUI 需人工启动）。
+
+
+## 第 614 轮：R3R-v1.1.3 联机加入约 8 秒掉线（联机不同步）（2026-12-22，调查中）
+
+- **玩家报告（原话要点）**：「最近，我尝试R3R-v1.1.3联机游戏的时候，出现了联机不同步问题。而且几乎是每次进入服务器之后八秒钟就掉」。
+- **形态**：进入服务器约 8 秒即因不同步被踢，几乎每次；与第 607 轮 D1（`dest_flows` 不存档，新加入客户端读档后表为空、服务器为有表）的「加入瞬间状态分叉」高度相似。
+- **初步候选（待验证，详见备忘 `R3R_mp_join_desync_round614_memo.md`）**：
+  - H-614-A 某份 R3R 状态字段不存档 / 存档版本门柱错误 / 读档未恢复；
+  - H-614-B 某 `*_valid` 懒计算标志读档后与服务器不同；
+  - H-614-C 第 613 轮 `R3RDispatchPoolPick()` 的 `RandomRange()` 联机调用点或候选集不一致；
+  - H-614-D 排程/调度池运行期状态（issued/progress/lookahead/缓存）未进存档或未进 checksum；
+  - H-614-E 两端构建/版本不一致（需玩家提供 `desync_*.log` 与两端版本串）。
+- **状态**：仅登记 + 开始取证；未改码、未构建。
+
+### 第 614 轮取证结论（2026-12-22，已证实）
+
+- **直接证据**：`Documents\OpenTTD\desync-client-20261221T235654Z.log` 含双端报告，服务端
+  `Desync subframe mismatch: 0024ED37, TILE, seed`；客户端加入后 301 state ticks 即分叉；
+  两端版本/构建定义一致；R3R state 快照逐字段一致 ⇒ 随机流分叉。
+- **根因**：`src\sl\saveload_common.h:498` 的 `SAVEGAME_VERSION` 仍为
+  `SLV_R3R_ARTIC_OVERRIDE_SAVED`（371），而第 607 轮新增的
+  `SLV_R3R_PAX_DESTINATION`（372）、`SLV_R3R_DEST_FLOWS`（373）排在其后。
+  `SlIsObjectValidInSavegame()`（`src\saveload\saveload.cpp:1592`）按 `_sl_version >= from`
+  判断；写档设 `_sl_version = SAVEGAME_VERSION`（`src\sl\saveload.cpp:4071`）=371
+  ⇒ `CargoPacket::destination`（`src\sl\cargopacket_sl.cpp:173`）与
+  `GoodsEntryData::dest_flows`（`src\sl\station_sl.cpp:554`）**存读均被跳过**。
+  解压用户存档（OTTX/LZMA）`destflow` 出现 0 次、`r3r_parked` 存在，实证。
+- **联机机理**：服务器 `dest_flows_valid=true` ⇒ 生成货包调 `RandomRange`；新客户端读档后
+  `dest_flows_valid=false` ⇒ 不调随机 ⇒ 从第一个新货包起 seed 分叉（随后 TILE）。
+  第 607 轮 D1「已修」因忘抬 `SAVEGAME_VERSION` 实际从未生效。
+- **修法**：`SAVEGAME_VERSION = SLV_R3R_DEST_FLOWS;`（一行）。
+  旧 v1.1.3 存档（371）读入时两字段按门柱跳过、`destination` 默认 `StationID::Invalid()`
+  （`src\cargopacket.h:73`），向后兼容。
+- 状态：结论已落盘；改码 + 编译进行中。
+
+### 第 614 轮落地（2026-12-22，已实现 + 已编译内测树）
+
+- **改动**：`src\sl\saveload_common.h:498`
+  `SAVEGAME_VERSION = SLV_R3R_ARTIC_OVERRIDE_SAVED` → `SAVEGAME_VERSION = SLV_R3R_DEST_FLOWS`（373），
+  一行；未碰其它文件。
+- **构建自证**：手动补 MSVC 14.51.36231 + Windows Kits 10.0.26100.0 的 `INCLUDE`/`LIB`/`PATH`
+  （`TMP/TEMP=build\tmp`），删相关 obj 后 `ninja -C build -j 4 openttd.exe`；
+  ninja 重编 262 个 TU + 链接，`[262/262] Linking CXX executable openttd.exe`，
+  `NINJA_RC=0`（`build\R3R_manualbuild_614.done`），`error C`/`fatal error`/`error LNK`/`FAILED:` 0；
+  `build\openttd.exe` 2026-12-22 08:35:14 / 53 493 760 B；`read_lints` 0。
+  日志 `build\R3R_manualbuild_614.log`。
+- **兼容性**：旧 v1.1.3 存档（版本 371）读入时 `destination`/`destflow` 门柱未达而跳过，
+  `CargoPacket::destination` 默认 `StationID::Invalid()`、`dest_flows_valid=false`，
+  不影响旧档；`MAX_LOAD_SAVEGAME_VERSION` 自动跟随 `SL_MAX_VERSION-1`=373，旧档可读。
+- **未做**：发布树 `build-release` 未编（按既有规则等玩家明确要求）；无界面冒烟在本环境无效
+  （dedicated 无 stdout / stdin 管道不响应）。
+- **状态**：已实现 + 已编译（内测树）；游戏内联机复测待做。
+  备忘 `R3R_mp_join_desync_round614_memo.md` §4。
+
+### 第 614 轮验收判据（玩家可见，2026-12-22）
+
+- 触发点：客货流计算的产物即 `dest_flows`；主机跑过一次链接图重算后新客户端加入必分叉。
+  故验收无需构造，只需**两端同为修复版（373）**，主机先过一轮客货流重算，再让客户端加入。
+- 判据：①新客户端加入后不再约 8 秒被踢，能连续玩过一个重算周期；②服务端不再出现
+  `Desync subframe mismatch ... TILE, seed`，`Documents\OpenTTD` 不再新增 `desync-client-*`；
+  ③新存档文件头字节 `[4..5]` 为 `0x81 0x75`（373|EXT，旧版是 `0x81 0x73`）；④旧 v1.1.3（371）存档
+  用修复版可正常加载。
+- 玩家原话：「这个问题看起来是计算客货流就会触发的问题。我不会复现，你能否告诉我成功修复的相关判据
+  （肉眼可见的现象）。如果验收太麻烦就到时候再做」。
+- 备忘 `R3R_mp_join_desync_round614_memo.md` §5。
+
+## 第 615 轮：两列未配对列车在站台相撞撞毁（2026-12-22，调查中）
+
+- **玩家报告（原话要点）**：「两列没配对的列车在站台上撞到一起，触发列车撞毁了……我认为现有的配对锁与配对伙伴预留当空气的机制已经没有问题了，因此很可能是之前埋的伏笔：解挂与连挂的一刻，站台上的所有预留都会被销毁然后再重新铺设。而这里会有一刻的空隙。这时，另外一个执行普通订单（只是前往该车站装卸）的列车就能趁虚而入，把预留铺进来。请你查验是配对锁伙伴豁免的问题，还是一瞬间被趁虚而入的问题」。
+- **待验证假设**：
+  - H-615-A 解挂/连挂瞬间整体释放站台预留再重铺，中间空隙被第三列（普通订单去该站装卸）插入预留 ⇒ 相撞；
+  - H-615-B 配对锁对伙伴的预留豁免遗漏/误判（非伙伴被当伙伴豁免，或伙伴关系已变仍豁免）。
+- **状态**：仅登记 + 开始取证；未改码、未构建。
+- 备忘 `R3R_station_pair_collision_round615_memo.md`。
+
+### 第 615 轮结论与落地（2026-12-22，已修 + 已编译内测树）
+
+- **定性**：**H-615-A（一瞬间被趁虚而入）成立；H-615-B（配对锁伙伴豁免）排除。**
+  三条 air 豁免（`R3RReservationHeldByCouplePartner` / `R3RReservationHeldBySelf` /
+  `R3RStationPlatformReservationIsAir`）均要求 `r3r_resv_actor` 的链头订单为 `OT_GOTO_COUPLE`
+  且有活的双向配对锁，普通订单列车拿不到豁免。
+- **根因（第 575 轮 KI-808 埋的回归）**：提交 `2611ed5c6c` 把 `ReserveRailStationPlatform()`
+  恢复成原生时删掉了 `if (r3r_plat_was_booked) this->r3r_air_path.emplace_back(tile, td);`
+  —— KI-787 的“站台格 air 不写地图”记录失效（全树 `r3r_air_path.emplace_back` 只剩
+  yapf_rail.cpp:748 非站台一处）。挂接寻路 `TryReservePath(atomic=true)` 的路径经伙伴
+  站台整格位当 air 通过（未记录）后，更靠机车一侧的格订不上而原子回滚，`UnreserveSingleTrack()`
+  站台分支因 `R3RIsAirStationTile()` 查不到记录而把整段站台 `SetRailStationReservation(false)`
+  清光；下一 tick 等待者门禁/寻路再铺回，中间空窗被普通订单列车把整平台订走 ⇒ 两列未配对
+  列车在站台相撞。
+- **修法**：`src\pathfinder\yapf\yapf_rail.cpp` 的 `ReserveRailStationPlatform()` do-while 内
+  先判 `const bool r3r_plat_was_booked = HasStationReservation(tile);`，
+  air 放行后 `if (r3r_plat_was_booked) this->r3r_air_path.emplace_back(tile, INVALID_TRACKDIR);`
+  再 `SetRailStationReservation(tile, true)`。未改 `.h`。普通订单不走 air，行为不变。
+- **构建**：`ninja -C build -j 4 openttd.exe`；yapf_rail.cpp 09:14:03 → obj 09:15:20 →
+  `build\openttd.exe` 2026-12-22 09:16:20 / 53 493 760 B；`[3/3] Linking`，`NINJA_RC=0`
+  （`build\R3R_manualbuild_615.done`），错误计数 0；`read_lints` 0；发布树未编。
+- **未改**：解挂侧常规不触发该空隙（两半在站台时 KI-209/KI-427 两重守卫均生效）；
+  解挂时若前半完全越过站台末端致 `IsRailStationPlatformFree(u)` 为真这一极端几何未动，
+  列为观察项。
+- **复测判据**：①挂接连挂时等待车底整段站台预留不再被清空；②未配对等待车底与普通到站
+  列车不再相撞；③普通列车寻路/站台预留行为逐字不变。
+- 备忘 `R3R_station_pair_collision_round615_memo.md` §4/§5。
+
+## 第 616 轮：段级直达 / 解挂点不无谓换乘（2026-12-22，分析 + 实施中）
+
+- **玩家设想（原话要点）**：一条链内两个可载客的段，1段 A-B-C、2段 A-B-D，在 B 解耦；
+  旅客从 A 往 C 或 D 都应避免无谓换乘：理想是 A→D 直接坐段 2 一路到底，或退而求其次
+  在 A-B 段坐合成链（可在段 1 车厢）、到 B 做不算「下车进站再上车」的「车内换乘」到段 2。
+- **查证结论（现状未实现）**：
+  - `LinkRefresher::RunPerSegment()`（refresh.cpp:85-113）已让链路图含有段 2 自己的路线
+    （B→D 等边存在）；
+  - 但装货/卸货的 `next_station` 恒取链头 `front->GetNextStoppingStation()`
+    （economy.cpp:1653 `PrepareUnload`、:2120 `LoadUnloadVehicle`），只看链当前执行的
+    排程（A-B-C），不含 D；
+  - 装货不按「车节所属段以后去哪个站」分流（economy.cpp:2363 对每节车用同一份
+    `next_station`，货包按车节顺序先到先装）；
+  - 到站 `Stage()` 也只看链头的 `next_station` ⇒ A→D 在 B 被标 Transfer（下车进站），
+    而错装进段 2 车节的 A→C 会被 Keep 并拉到 D；
+  - `DecoupleTrain()` 不做货包重分配。
+- **本轮修法（理想形态：目的地感知装货 + 分段到站判定）**：
+  1. `cargopacket.h/.cpp` 新增 `StationCargoList::LoadFiltered()` / `ReserveFiltered()`
+     （按 next_hop 桶遍历，跳过最终目的地属于 `excluded_destinations` 的货包）；
+  2. `economy.cpp` 新增多段链辅助：收集每个段头排程的「服务站点集合」`serve(S)`
+     （只收真正停靠、非 air、非到站不停的车站订单）与整链并集 `all`；
+  3. `LoadUnloadVehicle` 装货、`ReserveCargoAction`/`FinalizeRefitAction` 预留：
+     多段链按车节所属段传 `all` + `excluded = all \ serve(S)` 走 `LoadFiltered/ReserveFiltered`；
+  4. `PrepareUnload` 的 `Stage()`：多段链按车节所属段选 `next_station`
+     （普通站= `all`；本次停车后即解挂的站= `serve(S)`），
+     解挂检测 `R3RWillDecoupleAtThisStop(front)`（real 索引后第一条可执行订单为 OT_DECOUPLE）；
+  5. 单段/无★链与普通列车走原生路径，行为逐字不变。
+- **未做**：车内换乘（解挂提交点做车厢间 Shift）——理想装货已使主场景无需搬运；
+  旧存档错装车厢的货包在解挂站按站内换乘处理，不会被拉过站。
+- 状态：见下文构建与复测；备忘 `R3R_segment_through_ride_round616_memo.md`。
+- 状态：**已实现 + 已编译（内测树增量 235/235，`build\openttd.exe` 2026-12-22 10:29:17 / 53 493 760 B，
+  `RC=0`，错误 0，`read_lints` 0）**；游戏内复测待做。发布树未编。
+  复测判据见备忘 §4.3。
+
+### 第 617 轮：优化车站滞留货物目的地显示（改用 R3R 目的地键数据）（2026-12-22，实施中）
+
+- **玩家要求（原话）**：「我实测的时候确实发现了从A经B往C和D的客流，但是我认为这无法作为实测通过的证据。因此，我要求你添加以下内容：优化车站滞留货物的目的地显示。也就是说，不要让R3R的“目的地计算法”搭配原生的“下一跳比例计算”货物目的地显示，是根据“多少人终到哪里”计算“多少人经由哪里”而非原生的反过来。这个能装进linkgraph线程就装进去，不要给主线程增加太大负担。这对我们debug和玩家都是有利的」
+- **现状**：`StationViewWindow` 的等待/计划视图都用 `cached_destinations`（主线程
+  `RecalcDestinations`/`EstimateDestinations` 按原生 `flows` 来源键表递归「下一跳比例」
+  估算目的地）。R3R 货包已有 `CargoPacket::destination`，站点已有
+  `GoodsEntryData::dest_flows`（链路图作业线程 `Path::AddFlow` 推流时算好，目的地→via）。
+- **本轮修法**：
+  1. 滞留（MODE_WAITING）显示：货包目的地 Valid 时直接用 `cp->GetDestination()`
+     → `ShowCargo(cargo, first_station, next, destination, count)`；
+  2. 目的地 Invalid 的旧货包：若 `dest_flows_valid` 则按 `dest_flows` 的「终到→经由」
+     份额分摊（`[cargo][via]→dest` 缓存，窗口失效时清），不再递归 `flows` 估算；
+     否则退回原估算；
+  3. 不再对 R3R 等待模式无条件调用 `RecalcDestinations()`（改为确有需要才调）。
+  4. MODE_PLANNED 暂保持原样；未改存档/校验和。
+- 状态：实施中（见备忘 `R3R_station_dest_display_round617_memo.md`）。
+- 状态：**已实现 + 已编译（内测树 `[3/3] Linking`，`RC=0`，0 error，
+  `build\openttd.exe` 2026-12-22 11:20:00 / 53 493 760 B，`read_lints` 0）**；
+  游戏内复测待做。发布树未编。
+- 改动：仅 `src\station_gui.cpp`（`StationViewWindow` 新增
+  `cached_dest_by_via` 缓存与 `GetDestByVia()`；`BuildCargoList` 滞留视图
+  优先用 `CargoPacket::destination`，旧货包按 `dest_flows` 的 via→dest 份额分摊，
+  最后才回退原 `RecalcDestinations` 估算；`BuildFlowList` 计划视图有 dest_flows
+  时按 via→dest 份额分摊；`BuildCargoList(entry, st)` 不再无条件触发
+  `RecalcDestinations`；`OnInvalidateData` 同步清 `cached_dest_by_via`）。
+- 复测判据见备忘 §3.4。
+
+## 第 618 轮：客货流图 A→C 直连边 + B-C/A-C 边数秒消失（2026-12-22，调查中）
+
+- **玩家报告（原话要点）**：「依然是那个A-B-C,A-B-D模型，客流表应该显现为Y形，却实际上会产生A-C的直连边（预期应当不存在）。此外，B-C与A-C的直连边也是在时间与经济速度为默认的情况下只持续了很短一段时间，可能不到三秒，然后就消失了。我们现在需要进行论证，为什么这个客货流连结图的边会如此迅速的消失」。
+- **已核代码事实**：客货流图叠加层（`src\linkgraph\linkgraph_gui.cpp` 的 `LinkGraphOverlay::RebuildCache()`/`AddLinks`）只画 LinkGraph 里 `edge.Capacity() > 0` 的边。刷新入口为 `LinkRefresher::RunPerSegment()`（`refresh.cpp:81-113`，Pass 1 整链按链头排程+整链容量；Pass 2 仅当 `seg->GetEffectiveOrders() != front->GetEffectiveOrders()` 才按段自己的排程+本段容量刷）。删除入口为 `DeleteStaleLinks()`（`station_cmd.cpp:5849`，每站每 `STATION_LINKGRAPH_TICKS=504` tick 一次），超时 `timeout = max(1, (32 + (Manhattan>>3)) / DayLengthFactor())` 天（默认 1 ⇒ 至少 32 天 ≈ 64 秒），超时后先 `LinkRefresher::Run(chain_head,false)` 重刷，仍未 `LastUpdate()==CurDate()` 才 `EraseEdge` 并清 `flows`/`dest_flows`/`RerouteCargo`。
+- **待验证假设**：
+  - H-618-A：`GetNextDecisionNode()` 跳过非站点订单（如 `OT_DECOUPLE`/`OT_WAIT_COUPLE`/`OT_GOTO_COUPLE`），使 A-B-C 排程在 `RefreshLinks` 中可能跨过 B 直接连出 A→C，或整链容量刷 B→C 产生虚边；
+  - H-618-B：数秒消失与超时 32 天不符，必另有删边/清容量路径，或「时间/经济速度」默认下 `CurDate()` 推进/`timeout` 单位与直觉不同；
+  - H-618-C：`RunPerSegment` Pass 2 对 follower 段的判定使 B→D 不能持续刷新。
+- 状态：调查中，未改码。备忘 `R3R_linkgraph_edge_decay_round618_memo.md`。
+- **论证结论（2026-12-22，已证实，未改码）**：
+  1. **A→C 直连边**：`LeaveStation()`（`vehicle.cpp:3740`）只把 `last_loading_station` 写在
+     `this`（链头）上，解挂 `DecoupleTrain()` 未同步解出段 `u`；`u` 的 `last_loading_station`
+     仍是耦合前它等待/离站过的 A。解挂后在 C 到站时 `VehicleIncreaseStats()`
+     （`vehicle.cpp:3502-3524`）用 `A → C` 记了一条边（`front->last_station_visited`）。
+  2. **边数秒消失**：`VehicleIncreaseStats()`（`vehicle.cpp:3518`）用
+     `EdgeUpdateModes{EdgeUpdateMode::Increase}` 新建的边不带 Unrestricted/Restricted 模式，
+     `AddEdge()`（`linkgraph.cpp:169-176`）/`Edge::Update()`（`linkgraph.cpp:222-252`）不写
+     `last_*_update` ⇒ `LastUpdate() = INVALID_DATE = -1`（`date_type.h:184`）。
+     `DeleteStaleLinks()`（`station_cmd.cpp:5865`）的 `CurDate() - LastUpdate() > timeout`
+     立刻成立（`timeout` 默认至少 32 经济日 ≈ 64 秒，故不是超时参数造成）。它尝试用
+     `LinkRefresher::Run(chain_head,false)` 重刷（需 `RefreshStats` 的
+     `Refresh|Unrestricted/Restricted` 写时间戳），A→C 不在任何排程相邻跳上；B→C 在耦合期
+     可能因 `RunPerSegment()` Pass 2 判据 `seg->GetEffectiveOrders() != front->GetEffectiveOrders()`
+     被跳过（控制段表相同）而漏刷 ⇒ 两者都只有无时间戳的边 ⇒ `EraseEdge`（:5941）。
+     该清查每站每 `STATION_LINKGRAPH_TICKS=504` tick（`station_cmd.cpp:6052-6053`）一次，按
+     station index 错相，故实际可在数秒内发生。
+  3. **附带**：`FinaliseJob()`（`linkgraphjob.cpp:163`）也把无时间戳边当已删边 ⇒
+     `flows.DeleteFlows` + `r3r_dests_usable=false` ⇒ `R3RInvalidateDestFlows()`（:231），
+     整站 `dest_flows` 被清，影响 R3R 目的地显示与检索。
+- **待拍板修法**：F-618-1 `VehicleIncreaseStats`/`AddEdge` 补时间戳；F-618-2 解挂同步
+  `last_loading_station`；F-618-3 `RunPerSegment` Pass 2 用段自身 `orders` 判据。
+
+## 第 619 轮：挂接命令属性「与被挂列车重连运行」+ 空气区间按行车记录自动填充并计入客货流（2026-12-22，需求登记 + 调研中）
+
+- **玩家需求（原话要点）**：「为"前往挂接"命令追加一条命令属性“与被挂列车重连运行”，在这个情况下，排程内的“空气区间”即参考用调度命令将会被自动填充（车去了哪个站，装卸情况怎么样，基本就是按照行车记录填充原生命令了）。同时，这些因为“重连运行”而被填充的调度命令，由于是按照行车记录填充的，所以应当计入客货流表」。
+- **拆解**：
+  - R-619-1 `OT_GOTO_COUPLE` 新增订单属性「与被挂列车重连运行」（默认关，旧档/未勾选行为不变）；
+  - R-619-2 属性开启时，该挂接命令的「空气区间」（`OT_GOTO_COUPLE`…`OT_COUPLE_END`）按行车记录自动填充为原生订单（到站、装卸类型等）；
+  - R-619-3 被自动填充的订单计入客货流表（参与 `LinkRefresher` 链路图刷新/分配，不再按空气占位跳过）；
+  - 未开启该属性的原有空气区间保持灰字、永不执行、不计入。
+- **调研中**：空气区间现有判定/过滤点、`OT_GOTO_COUPLE` 现有属性槽位与存档字段、历史自动记录机制（第 376 轮 KI-541 删除的 `R3RAutoRecordChainOrders`/`auto_ranges`）、链路图刷新是否过滤 air 订单。
+- 状态：仅登记，未改码。备忘 `R3R_recouple_run_auto_fill_round619_memo.md`。
+- **调研结果（2026-12-22，未改码）**：
+  1. 空气区间现状：`R3RIsCoupleAirOrder()`（`order_base.h:2074`）+ `R3RSkipCoupleAirRanges()`
+     （`train_cmd.cpp:7286`，每 tick 入口先跳）+ GUI/时刻表/`economy.cpp:1677/1735` 引用；
+     第 376 轮前按行车记录自动填单的实现（`R3RAutoRecordChainOrders`/`auto_ranges`）
+     已整体删除，仅在旧提交可参考。
+  2. **空气区间里的站点订单目前已被 `LinkRefresher::RefreshLinks()` 计入链路图**
+     （`refresh.cpp` 未引用 `R3RIsCoupleAirOrder`，`GetNextDecisionNode` 只跳非站点订单，
+     区间内的 `OT_GOTO_STATION`/`OT_IMPLICIT` 仍参与 `RefreshStats`）⇒ “填入的订单应当
+     计入客货流表”只需让属性开启后该区间不再被 `R3RIsCoupleAirOrder` 判为 air 并写入
+     规范原生订单，链路图自动纳入。
+  3. `OT_GOTO_COUPLE` 现有槽位：`flags` bit0-9 已满；`xdata2` 低 16 位被第 581 轮提前配对
+     锚点占用；`xflags` bit5-7 仅 road 用 + 三个 R3R station 标记（只在 OT_GOTO_STATION
+     判断），`OT_GOTO_COUPLE` 可复用 `xflags bit5` 存「重连运行」，已在存档里
+     （XSLFI_TIMETABLE_EXTRA），无新字段/不升版本/不动校验和。
+  4. 实施路径与待拍板问题（Q-619-1..5）见备忘 §4.4/§5。
+- 状态：调研完成，**待玩家拍板 Q-619-1..5 后实施**。
+- **玩家拍板（2026-12-22）**：Q-619-1 按推荐（xflags bit5）；Q-619-2 区间空则按行车记录
+  追加、有占位命令则覆盖不保留；Q-619-3 记一切影响客货流图表的调度属性，时刻表仍视为
+  填充用订单；Q-619-4 只对主动方作用；Q-619-5 关闭后已填充订单变回空气占位、不入客货流表。
+  另要求装货过滤改为「每节车厢只接目的地**或经由地**属于本段服务站点」的货包。
+- **落地（已实现 + 已编译，2026-12-23）**：
+  - `order_base.h`/`order_type.h`/`order_cmd.cpp`：`HasCoupleRecoupleRun()`/`SetCoupleRecoupleRun()`
+    （OT_GOTO_COUPLE xflags bit5）、`MOF_COUPLE_RECOUPLE_RUN`、`R3RGetCoupleAirRangeOpener()`、
+    `R3RIsCoupleRecoupleRunOrder()`、`R3RFindCoupleRecoupleRunIndex()`；`GetNextDecisionNode()` 跳过
+    普通空气区间但放行重连运行区间订单；
+  - `train_cmd.cpp`：`R3RRecoupleRunRecordStop()`（进站 BeginLoading 前按行车记录追加到重连运行
+    区间）、`R3RRecoupleRunBeginTrip()`（Couple 提交点清空旧占位/参考命令）；
+  - `linkgraph/refresh.h/.cpp`：`LinkRefresher` 支持 `route_orders`/起始索引覆盖；`RunPerSegment()`
+    Pass 2 对「跟随者段自有排程含重连运行挂接命令」按其自有排程+本段容量刷新，实现各段货流独立计算；
+  - `economy.cpp`/`cargopacket.cpp/.h`：装货过滤改为「目的地或经由站属于本段服务站点」；
+    `R3RCollectServedStations()` 计入重连运行区间站点；跟随态主动段服务站点取自有排程；
+  - `order_gui.cpp`/`widgets/order_widget.h`/lang：`WID_O_COUPLE_RECOUPLE_RUN` 按钮及双语串。
+  - 构建：470/470 `[470/470] Linking` `RC=0` 0 error + economy 增量 `[3/3] Linking` `RC=0`；
+    `build\openttd.exe` 2026-12-23 09:25:41 / 53 529 600 B；`read_lints` 0；发布树未编。
+  - 复测判据见备忘 §7.7。
+
+## 第 620 轮：重连运行文字标注 + 载具详情显示载货来源/目的地（2026-12-23，实施中）
+
+- **玩家需求（原话要点）**：
+  1. 「前往挂接」命令若带重连运行属性，命令后追加文本「并与被动方重连运行」；
+  2. 载具详情内显示自己装载的货物的来源与目的地（显示方式与车站内显示滞留货物一致）；
+     不显示下一站（玩家补充：「下一站就是载具自己的下一站」）；
+  3. 填充用命令后的括号：手动填充 →「手动填充」，重连运行 →「与另一列车重连运行」。
+- 状态：实施中，未改码。备忘 `R3R_recouple_run_auto_fill_round619_memo.md` §8。
+- **第 620 轮实施（2026-12-23，已实现+已编译）**：
+  1. 订单显示（`order_gui.cpp`）：`OT_GOTO_COUPLE` 带 `HasCoupleRecoupleRun()` 时追加
+     `STR_ORDER_COUPLE_RECOUPLE_RUN_SUFFIX`（「并与被动方重连运行」）；
+  2. 空气区间后缀改为两类：手动填充 → `STR_ORDER_R3R_MANUAL_FILLED`（「手动填充」），
+     重连运行区间 → `STR_ORDER_R3R_RECOUPLE_FILLED`（「与另一列车重连运行」），新增
+     `R3RIsCoupleRecoupleRunOrderRow()`；旧 `STR_ORDER_R3R_AUTO_FILLED` 不再被 UI 使用；
+  3. 列车详情→货物页（`train_gui.cpp`）：`CargoSummaryItem.flows` 按 (来源, 目的地) 聚合
+     已装载货物（取自 `VehicleCargoList::Packets()` 的 `StoredCount` 段），有 flow 的项
+     按车站滞留货物同款串分行显示 `STR_STATION_VIEW_FROM`/`STR_STATION_VIEW_TO`（未知站用
+     `_ANY`），不显示下一站（玩家澄清：下一站就是载具自己的下一站）；行数由
+     `R3RGetCargoTabLineCount()` 与 `GetTrainDetailsWndVScroll()`/`DrawTrainDetails()` 同源。
+     非列车详情未改。
+  - 构建：预检 `[70/70] RC=0`；全树 262/262 `[262/262] Linking CXX executable openttd.exe`
+    `RC=0` 0 error；`build\openttd.exe` 2026-12-23 10:26:07 / 53 529 600 B；`read_lints` 0。
+    发布树未编。复测判据见备忘 §9.4。
+
+## 第 621 轮：v1.1.3 之后新增改动的联机不同步审计（2026-12-23，已修 + 已编译）
+
+- **范围**：v1.1.3（`749de548bb`）之后未提交的工作区改动，即第 614~620 轮全部源码修改
+  （重连运行、段级装载过滤、站台 air 修复、车站/载具详情显示、版本门柱修复等）。
+- **结论：发现并修复 1 处确定的联机不同步隐患。**
+  - **根因**：第 619 轮 `src\train_cmd.cpp:7146` 新增的会话表
+    `static btree::btree_set<uint64_t> _r3r_recouple_range_prepared;`
+    （键 = `OrderList` 池编号）只活在进程内存：它决定
+    `R3RRecoupleRunRecordStop()` 进站时「先清空空气区间再追加」还是「直接追加」，
+    但**未进 R3DS 存档块、未进 `R3RUpdateStateChecksum()`**，只在读档时被
+    `R3RSessionStateReset()` 清空。
+  - **分叉机理**：服务端运行中已把相关排程编号插入该表；新客户端中途加入读档后表为空
+    ⇒ 下一站服务端只追加一条，客户端先 `R3RRecoupleClearInnerRange()` 删光区间里
+    已有订单再追加 ⇒ 两端订单表内容/索引分叉，随后链路图/货物/随机数分叉。同一缺陷
+    也使单机读档丢失已记录的停站订单。
+  - **修法**：把该表纳入既有 R3DS 会话状态块，新增 `R3RDSK_RECOUPLE_RANGE_PREPARED = 20`
+    （`key` = `OrderList` 池编号）：`Save_R3DS()` 写出、`Load_R3DS()` 读回、
+    `R3RUpdateStateChecksum()` 声明 kind 20 覆盖位并逐条计入校验和（满足 L-11 覆盖率体检）。
+    仅改 `src\train_cmd.cpp`，不动 `.h`、不升存档版本；旧档无该 kind 行按空表读入。
+- **其余改动审计**：`LoadFiltered`/`ReserveFiltered`、`R3RCollectServedStations`、
+  `LinkRefresher::route_orders`/Pass 2 新分支、`xflags bit5` 属性、`GetNextDecisionNode`
+  跳过规则、`yapf_rail.cpp` 的 `r3r_air_path`（每次寻路清空）均只依赖存档状态、无新增
+  静态会话态/非确定遍历；`station_gui.cpp` 的 `cached_dest_by_via` 为窗口缓存只读不写；
+  `train_gui.cpp`/`order_gui.cpp` 为纯显示。第 614 轮 `SAVEGAME_VERSION = SLV_R3R_DEST_FLOWS`
+  已在工作区中，无需再改。
+- **构建**：内测树增量 `ninja -C build openttd.exe`，`[4/5] train_cmd.cpp.obj` → `[5/5] Linking`，
+  `RC=0`（`build\R3R_manualbuild_621.done`），0 error、`read_lints` 0；
+  `build\openttd.exe` 2026-12-23 10:47:41 / 53 546 496 B（版本串 `R3R-v1.1.3-1-g749de548b-m`）；
+  发布树未编。复测判据见备忘 `R3R_mp_desync_audit_round621_memo.md` §五。

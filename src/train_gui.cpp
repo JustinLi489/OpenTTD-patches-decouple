@@ -217,12 +217,20 @@ void DrawTrainImage(const Train *v, const Rect &r, VehicleID selection, EngineIm
 }
 
 /** Helper struct for the cargo details information */
+struct CargoSummaryFlow {
+	StationID source;      ///< Station the cargo was loaded at.
+	StationID destination; ///< R3R: final destination of the cargo, Invalid when unknown.
+	uint amount;           ///< Amount carried on this flow.
+};
+
+/** Helper struct for the cargo details information */
 struct CargoSummaryItem {
 	CargoType cargo;  ///< The cargo that is carried
 	StringID subtype; ///< STR_EMPTY if none
 	uint capacity;    ///< Amount that can be carried
 	uint amount;      ///< Amount that is carried
 	StationID source; ///< One of the source stations
+	std::vector<CargoSummaryFlow> flows; ///< R3R (第 620 轮): per source -> destination breakdown of the cargo carried.
 
 	/**
 	 * Used by std::find() and similar functions.
@@ -568,6 +576,27 @@ static void GetCargoSummaryOfArticulatedVehicle(const Train *v, CargoSummary &su
 		item->capacity += u->cargo_cap;
 		item->amount += u->cargo.StoredCount();
 		if (item->source == StationID::Invalid()) item->source = u->cargo.GetFirstStation();
+
+		/* R3R (第 620 轮): 载具详情要显示载货的来源与目的地，按 (来源, 目的地) 聚合。
+		 * 只统计已经装上车的那部分（StoredCount，不含预订待装货物），与上面 amount 一致。 */
+		uint remaining = u->cargo.StoredCount();
+		for (const CargoPacket *cp : *u->cargo.Packets()) {
+			if (remaining == 0) break;
+			const uint take = std::min<uint>(remaining, cp->Count());
+			if (take == 0) continue;
+			remaining -= take;
+			const StationID src = cp->GetFirstStation();
+			const StationID dst = cp->GetDestination();
+			bool merged = false;
+			for (CargoSummaryFlow &flow : item->flows) {
+				if (flow.source == src && flow.destination == dst) {
+					flow.amount += take;
+					merged = true;
+					break;
+				}
+			}
+			if (!merged) item->flows.push_back({ src, dst, take });
+		}
 	};
 
 	if (whole_consist) {
@@ -579,6 +608,61 @@ static void GetCargoSummaryOfArticulatedVehicle(const Train *v, CargoSummary &su
 	do {
 		add_unit(v);
 	} while ((v = v->Next()) != nullptr && v->IsArticGroupMember());
+}
+
+/**
+ * R3R (第 620 轮): number of lines the cargo tab uses for one articulated vehicle.
+ *
+ * A loaded cargo item with known flows (source -> destination) is drawn in the same
+ * style as the station waiting-cargo view: one "from" line and one "to" line per
+ * flow (reusing STR_STATION_VIEW_FROM / STR_STATION_VIEW_TO). Everything else keeps
+ * the old single line.
+ */
+static uint R3RGetCargoTabLineCount(const CargoSummary &summary)
+{
+	uint lines = 0;
+	for (const CargoSummaryItem &item : summary) {
+		if (IsValidCargoType(item.cargo) && item.amount > 0 && !item.flows.empty()) {
+			lines += static_cast<uint>(item.flows.size()) * 2;
+		} else {
+			lines += 1;
+		}
+	}
+	return std::max<uint>(1, lines);
+}
+
+/**
+ * R3R (第 620 轮): draw one line (by flattened line index) of the cargo tab for one
+ * articulated vehicle. Mirrors R3RGetCargoTabLineCount() row for row.
+ */
+static void R3RDrawCargoTabLine(const CargoSummary &summary, uint line, int left, int right, int y)
+{
+	for (const CargoSummaryItem &item : summary) {
+		if (IsValidCargoType(item.cargo) && item.amount > 0 && !item.flows.empty()) {
+			const uint count = static_cast<uint>(item.flows.size()) * 2;
+			if (line < count) {
+				const CargoSummaryFlow &flow = item.flows[line / 2];
+				const bool to = (line % 2) == 1;
+				const StationID st = to ? flow.destination : flow.source;
+				StringID str;
+				if (to) {
+					str = (st == StationID::Invalid()) ? STR_STATION_VIEW_TO_ANY : STR_STATION_VIEW_TO;
+				} else {
+					str = (st == StationID::Invalid()) ? STR_STATION_VIEW_FROM_ANY : STR_STATION_VIEW_FROM;
+				}
+				DrawString(left, right, y, GetString(str, item.cargo, flow.amount, st));
+				return;
+			}
+			line -= count;
+		} else {
+			if (line == 0) {
+				TrainDetailsCargoTab(&item, left, right, y);
+				return;
+			}
+			line -= 1;
+		}
+	}
+	DrawString(left, right, y, STR_QUANTITY_N_A, TextColour::LightBlue);
 }
 
 /**
@@ -626,7 +710,8 @@ int GetTrainDetailsWndVScroll(VehicleID veh_id, TrainDetailsWindowTabs det_tab)
 	} else {
 		for (const Train *v = Train::Get(veh_id); v != nullptr; v = v->GetNextVehicle()) {
 			GetCargoSummaryOfArticulatedVehicle(v, _cargo_summary);
-			num += std::max(1u, (unsigned)_cargo_summary.size());
+			/* R3R (第 620 轮): 货物页按来源/目的地分行，行数必须与 DrawTrainDetails 同源。 */
+			num += (det_tab == TDW_TAB_CARGO) ? R3RGetCargoTabLineCount(_cargo_summary) : std::max(1u, (unsigned)_cargo_summary.size());
 
 			uint length = GetLengthOfArticulatedVehicle(v);
 			if (length > (uint)ScaleSpriteTrad(TRAIN_DETAILS_MAX_INDENT)) num++;
@@ -704,7 +789,7 @@ void DrawTrainDetails(const Train *v, const Rect &r, int vscroll_pos, uint16_t v
 
 			int sprite_width = std::max<int>(dx, ScaleSpriteTrad(TRAIN_DETAILS_MIN_INDENT)) + WidgetDimensions::scaled.hsep_normal;
 			Rect dr = r.Indent(sprite_width, rtl);
-			uint num_lines = std::max(1u, (unsigned)_cargo_summary.size());
+			uint num_lines = (det_tab == TDW_TAB_CARGO) ? R3RGetCargoTabLineCount(_cargo_summary) : std::max(1u, (unsigned)_cargo_summary.size());
 			for (uint i = 0; i < num_lines;) {
 				if (vscroll_pos <= 0 && vscroll_pos > -vscroll_cap) {
 					int py = r.top - line_height * vscroll_pos + text_y_offset;
@@ -713,11 +798,7 @@ void DrawTrainDetails(const Train *v, const Rect &r, int vscroll_pos, uint16_t v
 					}
 					switch (det_tab) {
 						case TDW_TAB_CARGO:
-							if (i < _cargo_summary.size()) {
-								TrainDetailsCargoTab(&_cargo_summary[i], dr.left, dr.right, py);
-							} else {
-								DrawString(dr.left, dr.right, py, STR_QUANTITY_N_A, TextColour::LightBlue);
-							}
+							R3RDrawCargoTabLine(_cargo_summary, i, dr.left, dr.right, py);
 							break;
 
 						case TDW_TAB_INFO:

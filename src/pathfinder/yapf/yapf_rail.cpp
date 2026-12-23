@@ -684,7 +684,16 @@ private:
 		TileIndexDiff diff = TileOffsByDiagDir(dir);
 
 		do {
-			if (HasStationReservation(tile) && !R3RStationPlatformReservationIsAir(tile)) return false;
+			/* R3R (第 615 轮, KI-787 回归修复): 订之前整格位就已订着（air 通过伙伴/自己的
+			 * 平台）⇒ 本次不写地图，必须记进 r3r_air_path，回滚端 UnreserveSingleTrack()
+			 * 才会跳过它。第 575 轮把本函数恢复成原生时删掉了这行记录，而站台格正是
+			 * 挂接寻路（GOTO_COUPLE + 配对锁）唯一会 air 通过的格型 ⇒ 一次失败的
+			 * TryReservePath 原子回滚会把伙伴的整段站台预留 SetRailStationReservation(false)
+			 * 清光（"站台上的所有预留都会被销毁"），下一 tick 等待者门禁再铺回来（"再重新
+			 * 铺设"），中间的 tick 空隙里执行普通订单的第三列车就能把整平台订走 ⇒ 撞车。 */
+			const bool r3r_plat_was_booked = HasStationReservation(tile);
+			if (r3r_plat_was_booked && !R3RStationPlatformReservationIsAir(tile)) return false;
+			if (r3r_plat_was_booked) this->r3r_air_path.emplace_back(tile, INVALID_TRACKDIR);
 			SetRailStationReservation(tile, true);
 			MarkTileDirtyByTile(tile, VMDF_NOT_MAP_MODE);
 			tile = TileAdd(tile, diff);

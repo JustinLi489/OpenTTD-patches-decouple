@@ -1453,6 +1453,14 @@ struct StationViewWindow : public Window {
 
 	CargoDataEntry expanded_rows{}; ///< Parent entry of currently expanded rows.
 	CargoDataEntry cached_destinations{}; ///< Cache for the flows passing through this station.
+	/**
+	 * R3R (第 617 轮): destination-keyed display cache built from GoodsEntryData::dest_flows,
+	 * shaped [cargo][via] -> {dest: amount}. It is the destination-keyed counterpart of
+	 * cached_destinations: the table is produced by the link graph job (Path::AddFlow on the
+	 * worker thread), so the GUI only has to copy the station's own table once instead of
+	 * running the native EstimateDestinations() recursion over origin-keyed flows.
+	 */
+	CargoDataEntry cached_dest_by_via{};
 	CargoDataVector displayed_rows{}; ///< Parent entry of currently displayed rows (including collapsed ones).
 
 	bool place_object_active = false;
@@ -1677,6 +1685,44 @@ struct StationViewWindow : public Window {
 	}
 
 	/**
+	 * R3R (第 617 轮): build the destination-keyed display cache from
+	 * GoodsEntryData::dest_flows (how many end where, and via which next hop).
+	 *
+	 * The table is computed in the link graph job thread (LinkGraphJob::Path::AddFlow
+	 * accumulates Node::Dests(), FinaliseJob swaps it into GoodsEntryData::dest_flows),
+	 * so this only copies this station's table into the display shape
+	 * [cargo][via] -> {dest: amount}. No recursion across stations, no proportional
+	 * estimation from origin-keyed flows.
+	 *
+	 * @param cargo Cargo to build the cache for.
+	 * @return The cached entry for \a cargo, or nullptr when the station has no valid
+	 *         destination-keyed table for that cargo.
+	 */
+	const CargoDataEntry *GetDestByVia(CargoType cargo)
+	{
+		if (this->cached_dest_by_via.Retrieve(cargo) != nullptr) return this->cached_dest_by_via.Retrieve(cargo);
+
+		CargoDataEntry &entry = this->cached_dest_by_via.InsertOrRetrieve(cargo);
+		entry.Clear();
+
+		const GoodsEntry &ge = Station::Get(this->window_number)->goods[cargo];
+		if (ge.data == nullptr || !ge.data->dest_flows_valid) return nullptr;
+
+		for (const FlowStat &fs : ge.data->dest_flows) {
+			if (fs.IsInvalid()) continue;
+			const StationID dest = fs.GetOrigin();
+			uint32_t prev_count = 0;
+			for (FlowStat::const_iterator it = fs.begin(); it != fs.end(); ++it) {
+				const uint32_t share = it->first - prev_count;
+				prev_count = it->first;
+				if (share == 0) continue;
+				entry.InsertOrRetrieve(it->second).InsertOrRetrieve(dest).Update(share);
+			}
+		}
+		return &entry;
+	}
+
+	/**
 	 * Rebuild the cache for estimated destinations which is used to quickly show the "destination" entries
 	 * even if we actually don't know the destination of a certain packet from just looking at it.
 	 * @param cargo Cargo to recalculate the cache for.
@@ -1774,16 +1820,56 @@ struct StationViewWindow : public Window {
 	 */
 	void BuildFlowList(CargoType cargo, const FlowStatMap &flows, CargoDataEntry *entry)
 	{
-		const CargoDataEntry *source_dest = this->cached_destinations.Retrieve(cargo);
+		const CargoDataEntry *dest_by_via = this->GetDestByVia(cargo);
+		auto get_source_dest = [&]() -> const CargoDataEntry * {
+			if (this->cached_destinations.Retrieve(cargo) == nullptr) {
+				this->RecalcDestinations(cargo);
+			}
+			return this->cached_destinations.Retrieve(cargo);
+		};
 		for (FlowStatMap::const_iterator it = flows.begin(); it != flows.end(); ++it) {
 			if (it->IsInvalid()) continue;
 			StationID from = it->GetOrigin();
-			const CargoDataEntry *source_entry = source_dest->Retrieve(from);
+			uint32_t prev_count = 0;
 			for (FlowStat::const_iterator flow_it = it->begin(); flow_it != it->end(); ++flow_it) {
-				const CargoDataEntry *via_entry = source_entry->Retrieve(flow_it->second);
+				const uint32_t share = flow_it->first - prev_count;
+				prev_count = flow_it->first;
+				if (share == 0) continue;
+				const StationID via = flow_it->second;
+
+				/* R3R (第 617 轮): 本站有目的地键表（链路图线程算好）时，按
+				 * 「终到哪里 → 经由哪里」的份额把本 (来源, 经由) 的流量摊到各目的地，
+				 * 不再用原生的 flows 递归下一跳比例估算。 */
+				if (dest_by_via != nullptr) {
+					const CargoDataEntry *via_entry = dest_by_via->Retrieve(via);
+					if (via_entry != nullptr && via_entry->GetCount() > 0) {
+						uint remaining = share;
+						for (CargoDataSet::iterator dest_it = via_entry->Begin(); dest_it != via_entry->End();) {
+							CargoDataEntry &dest_entry = **dest_it;
+							++dest_it;
+							uint val;
+							if (dest_it == via_entry->End()) {
+								val = remaining;
+							} else {
+								val = std::min<uint>(remaining, DivideApprox(share * dest_entry.GetCount(), via_entry->GetCount()));
+								remaining -= val;
+							}
+							this->ShowCargo(entry, cargo, from, via, dest_entry.GetStation(), val);
+						}
+						continue;
+					}
+				}
+
+				const CargoDataEntry *source_dest = get_source_dest();
+				const CargoDataEntry *source_entry = (source_dest != nullptr) ? source_dest->Retrieve(from) : nullptr;
+				const CargoDataEntry *via_entry = (source_entry != nullptr) ? source_entry->Retrieve(via) : nullptr;
+				if (via_entry == nullptr) {
+					this->ShowCargo(entry, cargo, from, via, StationID::Invalid(), share);
+					continue;
+				}
 				for (CargoDataSet::iterator dest_it = via_entry->Begin(); dest_it != via_entry->End(); ++dest_it) {
 					CargoDataEntry &dest_entry = **dest_it;
-					ShowCargo(entry, cargo, from, flow_it->second, dest_entry.GetStation(), dest_entry.GetCount());
+					ShowCargo(entry, cargo, from, via, dest_entry.GetStation(), dest_entry.GetCount());
 				}
 			}
 		}
@@ -1798,11 +1884,52 @@ struct StationViewWindow : public Window {
 	void BuildCargoList(CargoType cargo, const StationCargoList &packets, CargoDataEntry *entry)
 	{
 		const CargoDataEntry *source_dest = this->cached_destinations.Retrieve(cargo);
+		const CargoDataEntry *dest_by_via = nullptr;
+		auto get_dest_by_via = [&]() -> const CargoDataEntry * {
+			if (dest_by_via == nullptr) dest_by_via = this->GetDestByVia(cargo);
+			return dest_by_via;
+		};
+
 		for (StationCargoList::ConstIterator it = packets.Packets()->begin(); it != packets.Packets()->end(); it++) {
 			const CargoPacket *cp = *it;
 			StationID next = it.GetKey();
 
-			const CargoDataEntry *source_entry = source_dest->Retrieve(cp->GetFirstStation());
+			/* R3R (第 617 轮): 货包带有真实最终目的地 ⇒ 直接按它显示，不再用原生的
+			 * 「下一跳比例」估算目的地。 */
+			const StationID r3r_dest = cp->GetDestination();
+			if (r3r_dest != StationID::Invalid()) {
+				this->ShowCargo(entry, cargo, cp->GetFirstStation(), next, r3r_dest, cp->Count());
+				continue;
+			}
+
+			/* R3R: 旧档/无目的地的货包 —— 站点有目的地键表（链路图线程算好）时，
+			 * 按「终到 → 经由」的份额把本桶货包分摊到各自的地。 */
+			const CargoDataEntry *dbv_entry = get_dest_by_via();
+			if (dbv_entry != nullptr) {
+				const CargoDataEntry *via_entry = dbv_entry->Retrieve(next);
+				if (via_entry != nullptr && via_entry->GetCount() > 0) {
+					uint remaining = cp->Count();
+					for (CargoDataSet::iterator dest_it = via_entry->Begin(); dest_it != via_entry->End();) {
+						CargoDataEntry &dest_entry = **dest_it;
+						++dest_it;
+						uint val;
+						if (dest_it == via_entry->End()) {
+							val = remaining;
+						} else {
+							val = std::min<uint>(remaining, DivideApprox(cp->Count() * dest_entry.GetCount(), via_entry->GetCount()));
+							remaining -= val;
+						}
+						this->ShowCargo(entry, cargo, cp->GetFirstStation(), next, dest_entry.GetStation(), val);
+					}
+					continue;
+				}
+			}
+
+			if (source_dest == nullptr) {
+				this->RecalcDestinations(cargo);
+				source_dest = this->cached_destinations.Retrieve(cargo);
+			}
+			const CargoDataEntry *source_entry = (source_dest != nullptr) ? source_dest->Retrieve(cp->GetFirstStation()) : nullptr;
 			if (source_entry == nullptr) {
 				this->ShowCargo(entry, cargo, cp->GetFirstStation(), next, StationID::Invalid(), cp->Count());
 				continue;
@@ -1845,13 +1972,13 @@ struct StationViewWindow : public Window {
 	void BuildCargoList(CargoDataEntry *entry, const Station *st)
 	{
 		for (CargoType cargo : EnumRange(NUM_CARGO)) {
-			if (this->cached_destinations.Retrieve(cargo) == nullptr) {
-				this->RecalcDestinations(cargo);
-			}
-
 			if (this->current_mode == MODE_WAITING) {
+				/* R3R (第 617 轮): 等待视图不再无条件触发 RecalcDestinations()；仅在确有
+				 * 无目的地的旧货包且无 dest_flows 时才在 BuildCargoList() 内延迟估算。 */
 				this->BuildCargoList(cargo, st->goods[cargo].ConstCargoList(), entry);
 			} else {
+				/* R3R (第 617 轮): 计划视图同样延迟估算；有 dest_flows 时不调用
+				 * RecalcDestinations()（见 BuildFlowList()）。 */
 				this->BuildFlowList(cargo, st->goods[cargo].ConstFlows(), entry);
 			}
 		}
@@ -2427,6 +2554,7 @@ struct StationViewWindow : public Window {
 		if (gui_scope) {
 			if (data >= 0 && data < NUM_CARGO) {
 				this->cached_destinations.Remove((CargoType)data);
+				this->cached_dest_by_via.Remove((CargoType)data);
 			} else {
 				this->ReInit();
 			}

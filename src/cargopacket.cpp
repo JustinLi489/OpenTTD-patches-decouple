@@ -1195,6 +1195,101 @@ uint StationCargoList::Load(uint max_move, VehicleCargoList *dest, std::span<con
 }
 
 /**
+ * R3R (第 619 轮): allowed station check for multi-segment loading.
+ * A packet may board this segment's car when its final destination OR the station
+ * it is routed via (the packet bucket key) is one of the segment's served stations.
+ */
+static bool R3RPacketAllowedForSegment(const CargoPacket *cp, StationID via, std::span<const StationID> allowed_stations)
+{
+	const StationID destination = cp->GetDestination();
+	for (const StationID st : allowed_stations) {
+		if (st == destination || st == via) return true;
+	}
+	return false;
+}
+
+/**
+ * R3R (第 619 轮): like Reserve(), but only packets whose destination or via
+ * station is in \a allowed_stations are reserved.
+ */
+uint StationCargoList::ReserveFiltered(uint max_move, VehicleCargoList *dest, std::span<const StationID> next_station, std::span<const StationID> excluded_destinations, TileIndex current_tile)
+{
+	if (excluded_destinations.empty()) return this->Reserve(max_move, dest, next_station, current_tile);
+
+	uint remaining = max_move;
+	auto reserve_key = [&](StationID key) {
+		for (Iterator it = this->packets.lower_bound(key); it != this->packets.end() && it.GetKey() == key; ) {
+			if (remaining == 0) break;
+			CargoPacket *cp = *it;
+			if (!R3RPacketAllowedForSegment(cp, key, excluded_destinations)) { ++it; continue; }
+			const uint take = std::min<uint>(remaining, cp->Count());
+			CargoPacket *cp_new;
+			if (take == cp->Count()) {
+				cp_new = cp;
+				it = this->packets.erase(it);
+			} else {
+				cp_new = cp->Split(take);
+				if (cp_new == nullptr) { remaining = 0; break; } // allocation failed, stop
+			}
+			cp_new->UpdateLoadingTile(current_tile);
+			this->reserved_count += cp_new->Count();
+			this->RemoveFromCache(cp_new, cp_new->Count());
+			dest->Append(cp_new, VehicleCargoList::MoveToAction::Load);
+			remaining -= take;
+		}
+	};
+	for (const StationID st : next_station) {
+		if (remaining == 0) break;
+		reserve_key(st);
+	}
+	if (remaining > 0) reserve_key(StationID::Invalid());
+	return max_move - remaining;
+}
+
+/**
+ * R3R (第 619 轮): like Load(), but only packets whose destination or via
+ * station is in \a allowed_stations are loaded.
+ */
+uint StationCargoList::LoadFiltered(uint max_move, VehicleCargoList *dest, std::span<const StationID> next_station, std::span<const StationID> excluded_destinations, TileIndex current_tile)
+{
+	uint move = std::min(dest->ActionCount(VehicleCargoList::MoveToAction::Load), max_move);
+	if (move > 0) {
+		this->reserved_count -= move;
+		dest->Reassign<VehicleCargoList::MoveToAction::Load, VehicleCargoList::MoveToAction::Keep>(move);
+		return move;
+	}
+	if (excluded_destinations.empty()) return this->ShiftCargo(CargoLoad{this, dest, max_move, current_tile}, next_station, true);
+
+	uint remaining = max_move;
+	auto load_key = [&](StationID key) {
+		for (Iterator it = this->packets.lower_bound(key); it != this->packets.end() && it.GetKey() == key; ) {
+			if (remaining == 0) break;
+			CargoPacket *cp = *it;
+			if (!R3RPacketAllowedForSegment(cp, key, excluded_destinations)) { ++it; continue; }
+			const uint take = std::min<uint>(remaining, cp->Count());
+			CargoPacket *cp_new;
+			if (take == cp->Count()) {
+				cp_new = cp;
+				it = this->packets.erase(it);
+			} else {
+				cp_new = cp->Split(take);
+				if (cp_new == nullptr) { remaining = 0; break; } // allocation failed, stop
+			}
+			cp_new->UpdateLoadingTile(current_tile);
+			this->RemoveFromCache(cp_new, cp_new->Count());
+			dest->Append(cp_new, VehicleCargoList::MoveToAction::Keep);
+			remaining -= take;
+		}
+	};
+	for (const StationID st : next_station) {
+		if (remaining == 0) break;
+		load_key(st);
+	}
+	if (remaining > 0) load_key(StationID::Invalid());
+	return max_move - remaining;
+}
+
+/**
  * Routes packets with station "avoid" as next hop to a different place.
  * @param max_move Maximum amount of cargo to move.
  * @param dest List to append the cargo to.

@@ -1628,6 +1628,120 @@ static OrderUnloadType GetUnloadType(const Vehicle *v)
 	return v->First()->current_order.GetCargoUnloadType(v->cargo_type);
 }
 
+/*
+ * R3R (第 616 轮): 段级直达 / 解挂点避免无谓换乘。
+ *
+ * 多段链（链上存在 ★ 段头）里各段可能去往不同车站（如 1段 A-B-C、2段 A-B-D，
+ * 在 B 解挂）。原生与既有 R3R 实现里，装货 / Stage 的 next_station 都只取链头
+ * 当前执行排程（front->GetEffectiveOrders()）的下一站，因此：
+ *  - A→D 的货包在 B 会被判 Transfer（下车进站再等段 2）；
+ *  - 错装进段 2 车厢的 A→C 货包反而会被 Keep，随段 2 被拉去 D。
+ * 这里补齐：
+ *  - 每个段头的「服务站点集合」serve(S)：其有效排程里真正停靠的站点
+ *    （OT_GOTO_STATION / OT_IMPLICIT、非空气参考区间、非到站不停）；
+ *  - 装货/预留：每节车厢跳过「目的地属于其他段而不属于本段」的货包
+ *    （StationCargoList::LoadFiltered / ReserveFiltered）；
+ *  - 到站 Stage：普通站用所有段站点的并集；本次停车后即解挂的站只认本段站点集合。
+ * 非多段链（普通列车、单段/无★链）完全走原生路径，行为逐字不变。
+ */
+extern const Vehicle *R3RSegmentHeadOf(const Vehicle *v); // couple_group.cpp
+
+/** R3R (第 616 轮): 链上是否有 ★ 段头（多段链）。 */
+static bool R3RChainHasMultipleSegments(const Vehicle *front)
+{
+	if (front == nullptr || front->type != VehicleType::Train) return false;
+	for (const Vehicle *v = front->Next(); v != nullptr; v = v->Next()) {
+		if (v->type == VehicleType::Train && Train::From(v)->IsSegmentFront()) return true;
+	}
+	return false;
+}
+
+/** R3R (第 616 轮): 某段的排程表（链头用当前执行的表，其余段用自己持有的表）。 */
+static const OrderList *R3RSegmentScheduleOf(const Vehicle *front, const Vehicle *seg_head)
+{
+	if (front == nullptr) return nullptr;
+	if (seg_head == nullptr || seg_head == front) {
+		/* R3R (第 619 轮): 跟随态链头若自己的排程带「重连运行」挂接命令，其空气区间
+		 * 按行车记录填充为该段实际跑的站点 —— 服务站点取自己的排程，而不是借来的表。 */
+		if (front->IsR3RFollower() && front->orders != nullptr &&
+				R3RFindCoupleRecoupleRunIndex(front->orders) != INVALID_VEH_ORDER_ID) {
+			return front->orders;
+		}
+		return front->GetEffectiveOrders();
+	}
+	if (seg_head->orders != nullptr) return seg_head->orders;
+	if (seg_head->orders_backup != nullptr) return seg_head->orders_backup;
+	const OrderList *ol = seg_head->GetEffectiveOrders();
+	return (ol != nullptr) ? ol : front->GetEffectiveOrders();
+}
+
+/** R3R (第 616 轮): 收集一个排程会真正停靠的站点（跳过空气参考区间与到站不停订单）。 */
+static void R3RCollectServedStations(const OrderList *ol, StationIDVector &out)
+{
+	if (ol == nullptr) return;
+	const uint num = ol->GetNumOrders();
+	for (uint i = 0; i < num; i++) {
+		const VehicleOrderID idx = (VehicleOrderID)i;
+		if (R3RIsCoupleAirOrder(ol, idx) && !R3RIsCoupleRecoupleRunOrder(ol, idx)) continue;
+		const Order *o = ol->GetOrderAt(idx);
+		if (o == nullptr) continue;
+		if (!o->IsType(OT_GOTO_STATION) && !o->IsType(OT_IMPLICIT)) continue;
+		if ((o->GetNonStopType() & ONSF_NO_STOP_AT_DESTINATION_STATION) != 0) continue;
+		const StationID st = o->GetDestination().ToStationID();
+		if (!Station::IsValidID(st)) continue;
+		bool seen = false;
+		for (const StationID s : out) if (s == st) { seen = true; break; }
+		if (!seen) out.push_back(st);
+	}
+}
+
+/** R3R (第 616 轮): 该车节所属段的站点集合 + 整链所有段的站点并集。 */
+static void R3RGetSegmentStationSets(const Vehicle *front, const Vehicle *v, StationIDVector &seg_stations, StationIDVector &all_stations)
+{
+	seg_stations.clear();
+	all_stations.clear();
+	if (front == nullptr || v == nullptr) return;
+	const Vehicle *const seg_head = R3RSegmentHeadOf(v);
+	R3RCollectServedStations(R3RSegmentScheduleOf(front, (seg_head != nullptr) ? seg_head : v), seg_stations);
+	for (const Vehicle *w = front; w != nullptr; w = w->Next()) {
+		if (w != front && !(w->type == VehicleType::Train && Train::From(w)->IsSegmentFront())) continue;
+		R3RCollectServedStations(R3RSegmentScheduleOf(front, w), all_stations);
+	}
+}
+
+/** R3R (第 616 轮 / 第 619 轮): 计算该车节装货用的站点并集，以及该车节所属段的
+ *  服务站点集合（第 619 轮起：车厢只接「目的地或经由站属于本段服务站点」的货包）。
+ *  非多段链返回 false（调用方走原生路径）。 */
+static bool R3RGetLoadFilter(const Vehicle *front, const Vehicle *v, StationIDVector &all_stations, StationIDVector &allowed_stations)
+{
+	if (!R3RChainHasMultipleSegments(front)) return false;
+	StationIDVector seg_stations;
+	R3RGetSegmentStationSets(front, v, seg_stations, all_stations);
+	allowed_stations = seg_stations;
+	return true;
+}
+
+/** R3R (第 616 轮): 本次停车后（装载完成、离开站台时）是否会执行解挂订单。 */
+static bool R3RWillDecoupleAtThisStop(const Vehicle *front)
+{
+	if (front == nullptr || front->type != VehicleType::Train) return false;
+	const OrderList *const ol = front->GetEffectiveOrders();
+	if (ol == nullptr) return false;
+	const uint num = ol->GetNumOrders();
+	if (num == 0 || (uint)front->cur_real_order_index >= num) return false;
+	const VehicleOrderID idx = front->cur_real_order_index;
+	const Order *const cur = ol->GetOrderAt(idx);
+	if (cur != nullptr && cur->IsType(OT_DECOUPLE)) return true;
+	for (uint step = 1; step < num; step++) {
+		const VehicleOrderID j = (VehicleOrderID)((idx + step) % num);
+		if (R3RIsCoupleAirOrder(ol, j)) continue;
+		const Order *const o = ol->GetOrderAt(j);
+		if (o == nullptr) return false;
+		return o->IsType(OT_DECOUPLE);
+	}
+	return false;
+}
+
 /**
  * Prepare the vehicle to be unloaded.
  * @param front_v the vehicle to be unloaded
@@ -1651,18 +1765,30 @@ void PrepareUnload(Vehicle *front_v)
 	front_v->cargo_payment = CargoPayment::Create(front_v);
 
 	CargoStationIDVectorSet next_station = front_v->GetNextStoppingStation();
+	const bool r3r_multi_segment = R3RChainHasMultipleSegments(front_v);
+	const bool r3r_decouple_here = r3r_multi_segment && R3RWillDecoupleAtThisStop(front_v);
 	if (front_v->GetEffectiveOrders() == nullptr || (front_v->current_order.GetUnloadType() != OrderUnloadType::NoUnload)) {
 		Station *st = Station::Get(front_v->last_station_visited);
 		for (Vehicle *v = front_v; v != nullptr; v = v->Next()) {
 			if (GetUnloadType(v) == OrderUnloadType::NoUnload) continue;
 			const GoodsEntry *ge = &st->goods[v->cargo_type];
 			if (v->cargo_cap > 0 && v->cargo.TotalCount() > 0) {
+				/* R3R (第 616 轮): 多段链按车节所属段选择 next_station：
+				 * 解挂站只认本段自己的站点集合；普通站用各段并集。 */
+				StationIDVector r3r_stage_next;
+				if (r3r_multi_segment) {
+					StationIDVector seg_stations, all_stations;
+					R3RGetSegmentStationSets(front_v, v, seg_stations, all_stations);
+					const StationIDVector &src = r3r_decouple_here ? seg_stations : all_stations;
+					for (const StationID sub : src) r3r_stage_next.push_back(sub);
+				}
+				const StationIDVector &stage_next_station = r3r_multi_segment ? r3r_stage_next : next_station.Get(v->cargo_type);
 				/* R3R (KI-71): the feeder share paid while staging this vehicle's
 				 * cargo belongs to the segment this vehicle is part of. */
 				front_v->cargo_payment->R3RSetPaymentRecipient(v);
 				v->cargo.Stage(
 						ge->status.Test(GoodsEntry::State::Acceptance),
-						front_v->last_station_visited, next_station.Get(v->cargo_type),
+						front_v->last_station_visited, stage_next_station,
 						GetUnloadType(v), ge,
 						v->cargo_type, front_v->cargo_payment,
 						v->GetMovingFront()->GetCargoTile());
@@ -1877,8 +2003,14 @@ struct FinalizeRefitAction
 	bool operator()(Vehicle *v)
 	{
 		if (this->do_reserve || (cargo_type_loading == nullptr || IsFullLoadOrderLoadType(cargo_type_loading->current_order.GetCargoLoadTypeRaw(v->cargo_type)))) {
-			this->st->goods[v->cargo_type].CreateData().cargo.Reserve(v->cargo_cap - v->cargo.RemainingCount(),
-					&v->cargo, this->next_station.Get(v->cargo_type), v->GetCargoTile());
+			StationIDVector all_stations, allowed_stations;
+			if (R3RGetLoadFilter(v->First(), v, all_stations, allowed_stations)) {
+				this->st->goods[v->cargo_type].CreateData().cargo.ReserveFiltered(v->cargo_cap - v->cargo.RemainingCount(),
+						&v->cargo, all_stations, allowed_stations, v->GetCargoTile());
+			} else {
+				this->st->goods[v->cargo_type].CreateData().cargo.Reserve(v->cargo_cap - v->cargo.RemainingCount(),
+						&v->cargo, this->next_station.Get(v->cargo_type), v->GetCargoTile());
+			}
 		}
 		this->consist_capleft[v->cargo_type] += v->cargo_cap - v->cargo.RemainingCount();
 		return true;
@@ -1980,8 +2112,14 @@ struct ReserveCargoAction {
 			if (!IsFullLoadOrderLoadType(load_type) && !through_load) return true;
 		}
 		if (v->cargo_cap > v->cargo.RemainingCount() && MayLoadUnderExclusiveRights(st, v)) {
-			st->goods[v->cargo_type].CreateData().cargo.Reserve(v->cargo_cap - v->cargo.RemainingCount(),
-					&v->cargo, next_station.Get(v->cargo_type), v->GetCargoTile());
+			StationIDVector all_stations, allowed_stations;
+			if (R3RGetLoadFilter(v->First(), v, all_stations, allowed_stations)) {
+				st->goods[v->cargo_type].CreateData().cargo.ReserveFiltered(v->cargo_cap - v->cargo.RemainingCount(),
+						&v->cargo, all_stations, allowed_stations, v->GetCargoTile());
+			} else {
+				st->goods[v->cargo_type].CreateData().cargo.Reserve(v->cargo_cap - v->cargo.RemainingCount(),
+						&v->cargo, next_station.Get(v->cargo_type), v->GetCargoTile());
+			}
 		}
 
 		return true;
@@ -2360,7 +2498,17 @@ static void LoadUnloadVehicle(Vehicle *front)
 				if (v->cargo.StoredCount() == 0) TriggerVehicleRandomisation(v, VehicleRandomTrigger::NewCargo);
 				if (_settings_game.order.gradual_loading) cap_left = std::min(cap_left, GetLoadAmount(v));
 
-				uint loaded = ged->cargo.Load(cap_left, &v->cargo, next_station.Get(v->cargo_type), v->GetCargoTile());
+				uint loaded;
+				{
+					/* R3R (第 616 轮 / 第 619 轮): 多段链按车节所属段筛货包 ——
+					 * 目的地或经由站属于本段服务站的货包才装进本段车厢。 */
+					StationIDVector all_stations, allowed_stations;
+					if (R3RGetLoadFilter(front, v, all_stations, allowed_stations)) {
+						loaded = ged->cargo.LoadFiltered(cap_left, &v->cargo, all_stations, allowed_stations, v->GetCargoTile());
+					} else {
+						loaded = ged->cargo.Load(cap_left, &v->cargo, next_station.Get(v->cargo_type), v->GetCargoTile());
+					}
+				}
 				if (v->cargo.ActionCount(VehicleCargoList::MoveToAction::Load) > 0) {
 					/* Remember if there are reservations left so that we don't stop
 					 * loading before they're loaded. */

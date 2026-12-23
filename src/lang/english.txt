@@ -5002,7 +5002,11 @@ STR_ORDER_COUPLE_TEMP_GROUP_NAMED                               :Group {NUM}
 STR_ORDER_COUPLE_TEMP_GROUP_SUFFIX                              : (group: {RAW_STRING})
 STR_ORDER_COUPLE_PREP_PAIR_BUTTON                               :{BLACK}Pair early
 STR_ORDER_COUPLE_PREP_PAIR_TOOLTIP                              :{BLACK}Press this, then click an earlier "go to" order in the list. The train will wait there and look for its coupling partner as soon as that order is done, instead of only when the coupling order starts. Press the button again to clear it.
+STR_ORDER_COUPLE_RECOUPLE_RUN_BUTTON                              :{BLACK}Recouple run
+STR_ORDER_COUPLE_RECOUPLE_RUN_TOOLTIP                             :{BLACK}When this coupling order runs, auto-fill the reference (air) range after it from the actual trip record of the reconnected train: stations visited and load/unload settings. Filled orders count in the cargo flow graph but remain filler orders for the timetable.
+
 STR_ORDER_COUPLE_PREP_PAIR_SUFFIX                               :{SPACE}(pairing after order {NUM})
+STR_ORDER_COUPLE_RECOUPLE_RUN_SUFFIX                              :{SPACE}(reconnect-run with the coupled train)
 STR_ORDER_R3R_PREP_FOR_COUPLE_SUFFIX                            :{SPACE}(pairing for order {NUM})
 STR_ORDER_COUPLE_TEMP_GROUP_TOOLTIP                             :{BLACK}Couple group this train temporarily joins while it runs this order, on top of the groups its segment really belongs to. It couples onto that group's stock and loses the temporary membership once the coupling succeeded.
 
@@ -5125,6 +5129,8 @@ STR_ORDER_GO_TO_STATION_CAN_T_USE_STATION                       :{PUSH_COLOUR}{R
 
 STR_ORDER_IMPLICIT                                              :{SPACE}(Implicit)
 STR_ORDER_R3R_AUTO_FILLED                                       :{SPACE}(auto-filled)
+STR_ORDER_R3R_MANUAL_FILLED                                     :{SPACE}(manually filled)
+STR_ORDER_R3R_RECOUPLE_FILLED                                   :{SPACE}(reconnected with another train)
 STR_ORDER_R3R_COUPLE_END                                        :{SPACE}(end of reference)
 
 STR_ORDER_FULL_LOAD                                             :{SPACE}(Full load)

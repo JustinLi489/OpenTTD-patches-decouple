@@ -7132,6 +7132,144 @@ static OrderList *R3RSegmentOwnOrderList(const Train *seg)
 	return seg->orders_backup;
 }
 
+/* R3R (第 619 轮): 「与被挂列车重连运行」的空气区间自动填充。
+ *
+ * 玩家口径：OT_GOTO_COUPLE 带 HasCoupleRecoupleRun() 时，该命令之后的空气区间
+ * （OT_GOTO_COUPLE…OT_COUPLE_END）按重连运行的实际行车记录自动填充成原生站点
+ * 订单（到站 + 影响客货流图表的调度属性）；填充出的命令计入客货流表，但时刻表
+ * 仍视为填充用订单、执行侧仍跳过该区间。关闭属性后 R3RIsCoupleRecoupleRunOrder()
+ * 返回 false，这些命令自动回到空气占位身份、不再计入客货流表。
+ *
+ * 记录时机：列车进站、BeginLoading() 之前（此时 current_order 仍是该站的到站
+ * 指令，装卸/refit 属性完整），且链上有多段（已连挂）。范围内的旧占位命令在
+ * 首次写入/每次耦合提交点整段清掉（覆盖不保留），之后每停一站追加一条。 */
+static btree::btree_set<uint64_t> _r3r_recouple_range_prepared;
+
+static void R3RRecoupleShiftOrderIndex(VehicleOrderID &idx, VehicleOrderID from, uint16_t removed, uint16_t inserted)
+{
+	if (idx == INVALID_VEH_ORDER_ID) return;
+	if (removed != 0) {
+		if (idx >= (VehicleOrderID)(from + removed)) {
+			idx = (VehicleOrderID)(idx - removed);
+		} else if (idx >= from) {
+			idx = from;
+		}
+	}
+	if (inserted != 0 && idx >= from) idx = (VehicleOrderID)(idx + inserted);
+}
+
+static void R3RRecoupleShiftListIndexes(const Train *chain, const OrderList *ol, VehicleOrderID from, uint16_t removed, uint16_t inserted)
+{
+	if (chain == nullptr || ol == nullptr) return;
+	for (const Train *w = chain; w != nullptr; w = w->Next()) {
+		Train *mw = const_cast<Train *>(w);
+		if (mw->GetEffectiveOrders() == ol) {
+			R3RRecoupleShiftOrderIndex(mw->cur_real_order_index, from, removed, inserted);
+			R3RRecoupleShiftOrderIndex(mw->cur_implicit_order_index, from, removed, inserted);
+			R3RRecoupleShiftOrderIndex(mw->cur_timetable_order_index, from, removed, inserted);
+		}
+		if (mw->orders == ol || mw->orders_backup == ol) {
+			R3RRecoupleShiftOrderIndex(mw->orders_backup_real_index, from, removed, inserted);
+			R3RRecoupleShiftOrderIndex(mw->orders_backup_implicit_index, from, removed, inserted);
+		}
+	}
+}
+
+/** R3R (第 619 轮): locate the first recouple-run air range of @p ol (non-wrapping). */
+static bool R3RFindRecoupleRunRange(OrderList *ol, VehicleOrderID &goto_idx, VehicleOrderID &end_idx)
+{
+	if (ol == nullptr || ol->IsShared()) return false;
+	const uint16_t num = (uint16_t)ol->GetNumOrders();
+	for (uint16_t i = 0; i < num; i++) {
+		const Order *const o = ol->GetOrderAt((VehicleOrderID)i);
+		if (o == nullptr || !o->IsType(OT_GOTO_COUPLE) || !o->HasCoupleRecoupleRun()) continue;
+		for (uint16_t step = 1; (uint16_t)(i + step) < num; step++) {
+			const VehicleOrderID k = (VehicleOrderID)(i + step);
+			const Order *const e = ol->GetOrderAt(k);
+			if (e == nullptr || e->IsType(OT_GOTO_COUPLE)) break;
+			if (e->IsType(OT_COUPLE_END)) {
+				goto_idx = (VehicleOrderID)i;
+				end_idx = k;
+				return true;
+			}
+		}
+	}
+	return false;
+}
+
+/** R3R (第 619 轮): erase the orders strictly between the opener and the closing marker. */
+static void R3RRecoupleClearInnerRange(Train *chain, OrderList *ol, VehicleOrderID goto_idx, VehicleOrderID end_idx)
+{
+	const uint16_t count = (uint16_t)(end_idx - goto_idx - 1);
+	if (count == 0) return;
+	for (uint16_t i = count; i > 0; i--) ol->DeleteOrderAt((VehicleOrderID)(goto_idx + 1));
+	R3RRecoupleShiftListIndexes(chain, ol, (VehicleOrderID)(goto_idx + 1), count, 0);
+}
+
+/**
+ * R3R (第 619 轮): a coupling has just been committed in @p merged_head. Every
+ * recouple-run air range in the chain's segments starts a fresh trip record:
+ * existing placeholder/reference commands are dropped (overwrite, not kept).
+ */
+static void R3RRecoupleRunBeginTrip(Train *merged_head)
+{
+	if (merged_head == nullptr) return;
+	bool changed = false;
+	for (Train *seg : R3RGetSegmentHeads(merged_head)) {
+		OrderList *const ol = R3RSegmentOwnOrderList(seg);
+		VehicleOrderID g = INVALID_VEH_ORDER_ID, e = INVALID_VEH_ORDER_ID;
+		if (!R3RFindRecoupleRunRange(ol, g, e)) continue;
+		R3RRecoupleClearInnerRange(merged_head, ol, g, e);
+		_r3r_recouple_range_prepared.insert((uint64_t)ol->index.base());
+		changed = true;
+	}
+	if (changed) {
+		InvalidateWindowClassesData(WindowClass::VehicleOrders);
+		InvalidateWindowClassesData(WindowClass::VehicleTimetable);
+	}
+}
+
+/**
+ * R3R (第 619 轮): record the station stop @p consist is about to begin loading at into
+ * every recouple-run air range of its segments, when the chain is reconnected (2+ segments).
+ */
+static void R3RRecoupleRunRecordStop(Train *consist)
+{
+	if (consist == nullptr || consist->type != VehicleType::Train) return;
+	if (!consist->current_order.IsType(OT_GOTO_STATION) && !consist->current_order.IsType(OT_IMPLICIT)) return;
+	const StationID st = consist->current_order.GetDestination().ToStationID();
+	if (!Station::IsValidID(st)) return;
+	const std::vector<Train *> segs = R3RGetSegmentHeads(consist);
+	if (segs.size() < 2) return;
+
+	Order rec(consist->current_order);
+	rec.SetType(OT_GOTO_STATION);
+	rec.SetWaitTime(0);
+	rec.SetTravelTime(0);
+	rec.SetWaitTimetabled(false);
+	rec.SetTravelTimetabled(false);
+
+	bool changed = false;
+	for (Train *seg : segs) {
+		OrderList *const ol = R3RSegmentOwnOrderList(seg);
+		VehicleOrderID g = INVALID_VEH_ORDER_ID, e = INVALID_VEH_ORDER_ID;
+		if (!R3RFindRecoupleRunRange(ol, g, e)) continue;
+		const uint64_t key = (uint64_t)ol->index.base();
+		if (_r3r_recouple_range_prepared.find(key) == _r3r_recouple_range_prepared.end()) {
+			R3RRecoupleClearInnerRange(consist, ol, g, e);
+			_r3r_recouple_range_prepared.insert(key);
+			if (!R3RFindRecoupleRunRange(ol, g, e)) continue;
+		}
+		ol->InsertOrderAt(Order(rec), e);
+		R3RRecoupleShiftListIndexes(consist, ol, e, 0, 1);
+		changed = true;
+	}
+	if (changed) {
+		InvalidateWindowClassesData(WindowClass::VehicleOrders);
+		InvalidateWindowClassesData(WindowClass::VehicleTimetable);
+	}
+}
+
 /**
  * R3R (KI-542 修法甲, 第 378 轮；第 379 轮按玩家口径泛化为"每次 R3R 行为都刷新"):
  * 给一辆**自己持有表**的车按此刻的真实进度重写书签（orders_backup_*_index）。
@@ -12635,6 +12773,11 @@ static void Couple(Train *v, Train *u)
 	 * shape of the ghost the player keeps seeing, and the only place it can be
 	 * caught is after the geometry has settled, which is here. */
 	R3RReleaseChainReservations(v, "couple-settled");
+
+	/* R3R (第 619 轮): 一条新的重连运行行程开始 —— 各段自己的排程里若有挂着
+	 * 「重连运行」属性的挂接命令，清掉其空气区间里旧的占位/参考命令，之后按
+	 * 实际行车记录追加。 */
+	R3RRecoupleRunBeginTrip(v);
 
 	/* The consist's schedule belongs to the wagon part: hand the orders over to the
 	 * train. The locomotive's OWN orders are backed up on the locomotive itself
@@ -19851,6 +19994,10 @@ static void TrainEnterStation(Train *consist, StationID station)
 		return;
 	}
 
+	/* R3R (第 619 轮): 多段链（已连挂）进站时，把本站的到站与装卸设置记进挂着
+	 * 「重连运行」属性的挂接命令之后的空气区间（自动填充）。 */
+	R3RRecoupleRunRecordStop(consist);
+
 	consist->BeginLoading();
 
 	/* (R3R) DECOUPLE handling moved to TrainLocoHandler so it can trigger from
@@ -20067,6 +20214,13 @@ enum R3RDesyncStateKind : uint8_t {
 	 * 与 kind 18（L1）刻意用两套 kind 而不是合并：两者的失效判据与生命周期不同
 	 * （见 yapf_rail.cpp 上方 L1 那段说明的 P-4）。老版本读到走 `default:` 忽略。 */
 	R3RDSK_ANSWER_BOOK           = 19, ///< header/origin, dest and steps of the existing A* answer cache
+	/* R3R (第 621 轮): 「与被挂列车重连运行」空气区间已开始本次行程记录的表。
+	 * key = OrderList 池编号（base）。R3RRecoupleRunBeginTrip() 在挂接提交点写入；
+	 * R3RRecoupleRunRecordStop() 用它区分「本趟首次进站（清掉旧占位命令）」与
+	 * 「后续进站（追加）」。它直接改变存档里的订单表内容，必须随 R3DS 存读并进
+	 * 校验和：否则中途加入的客户端读档后表为空，下一站会把服务端已记录的订单清掉
+	 * 再重写，两端订单表/索引分叉。 */
+	R3RDSK_RECOUPLE_RANGE_PREPARED = 20, ///< key = OrderList index; recouple-run range has started its trip record
 };
 
 static constexpr uint32_t R3R_ROUTE_PLAN_HEADER = 0xFFFFFFFFu;
@@ -20167,6 +20321,7 @@ void R3RSessionStateReset()
 	_r3r_couple_no_target.clear();
 	_r3r_couple_wait_heals.clear();
 	_r3r_couple_autoreserve.clear();
+	_r3r_recouple_range_prepared.clear();
 	_r3r_force_replan.clear();
 	_r3r_just_reversed.clear();
 	_r3r_couple_partial_reserve.clear();
@@ -20581,6 +20736,11 @@ void Save_R3DS()
 		}
 	}
 
+	/* kind 20：重连运行空气区间已开始本次行程记录（第 621 轮）。btree_set 天然有序。 */
+	for (const uint64_t k : _r3r_recouple_range_prepared) {
+		R3RAppendDesyncRow(slt, i, R3RDSK_RECOUPLE_RANGE_PREPARED, (uint32_t)k);
+	}
+
 	/* R3R (第 537 轮续, L-11): 体检 —— 凡是被写进存档、却不在校验和视野里的 kind，
 	 * 都是"两端分叉但检不出"的候选。只在联机时有意义：单机 `UpdateStateChecksum()`
 	 * 整个函数早退，`_r3r_checksum_kinds` 恒 0，那样会把所有 kind 都算成缺失。
@@ -20732,6 +20892,12 @@ void Load_R3DS()
 				} else {
 					R3RAnswerLoadStep(rec.key, rec.a, rec.tile, rec.b);
 				}
+				break;
+
+			case R3RDSK_RECOUPLE_RANGE_PREPARED:
+				/* R3R (第 621 轮): key = OrderList 池编号。读档即恢复该排程已开始
+				 * 记录重连运行行程的状态，下一站只在区间里追加，不再清空旧记录。 */
+				_r3r_recouple_range_prepared.insert((uint64_t)rec.key);
 				break;
 
 			default:
@@ -20961,7 +21127,8 @@ void R3RUpdateStateChecksum()
 			| (1u << (uint32_t)R3RDSK_DEPOT_SELF_RELEASE)
 			| (1u << (uint32_t)R3RDSK_COUPLE_PARTIAL_RESERVE)
 			| (1u << (uint32_t)R3RDSK_LOOP_MEMO)
-			| (1u << (uint32_t)R3RDSK_MOVING_BLOCK);
+			| (1u << (uint32_t)R3RDSK_MOVING_BLOCK)
+			| (1u << (uint32_t)R3RDSK_RECOUPLE_RANGE_PREPARED);
 	/* R3R (第 565 轮, KI-783): **`R3RDSK_ROUTE_PLAN`(18) 与 `R3RDSK_ANSWER_BOOK`(19)
 	 * 刻意不在这里**。
 	 *
@@ -21094,6 +21261,11 @@ void R3RUpdateStateChecksum()
 	for (const VehicleID id : _r3r_waiter_purged)        UpdateStateChecksum(((uint64_t)id.base() << 8) ^ 0x11);
 	for (const VehicleID id : _r3r_force_replan)         UpdateStateChecksum(((uint64_t)id.base() << 8) ^ 0x12);
 	for (const VehicleID id : _r3r_just_reversed)        UpdateStateChecksum(((uint64_t)id.base() << 8) ^ 0x13);
+	/* R3R (第 621 轮): 重连运行空气区间的 prepared 表决定下一站是否改写订单表，
+	 * 直接改变模拟状态，必须进校验和。btree_set 有序遍历即可。 */
+	for (const uint64_t k : _r3r_recouple_range_prepared) {
+		UpdateStateChecksum((k << 8) ^ 0x32);
+	}
 	for (const VehicleID id : _r3r_couple_autoreserve)   UpdateStateChecksum(((uint64_t)id.base() << 8) ^ 0x14);
 	for (const auto &kv : _r3r_couple_commit_fail) {
 		UpdateStateChecksum(((uint64_t)kv.first.base() << 40) ^ ((uint64_t)kv.second.candidate.base() << 8) ^ kv.second.failures);

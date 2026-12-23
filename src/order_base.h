@@ -72,6 +72,9 @@ void ClearOrderDestinationRefcountMap();
  *           SetRoadVehTravelDirection() (road vehicles) and read by road vehicle code, and
  *           order lists are never shared across vehicle types, so a train station order may
  *           reuse bit 5 without disturbing the road vehicle field.
+ *           R3R (第 619 轮): OT_GOTO_COUPLE also uses bit 5 for "与被挂列车重连运行"
+ *           (HasCoupleRecoupleRun): the active coupling order whose air range is auto-filled
+ *           from the trip record. OT_GOTO_COUPLE only exists in train order lists.
  * Bit 6:    R3R: HasR3RWaitDispatch(): OT_GOTO_STATION of a *train* order list carries the
  *           "等待分配" marker (claim a schedule from the station dispatch pool on arrival).
  *           Same rationale as bit 5: bits 5-7 are a road-vehicle-only group and never shared
@@ -1064,6 +1067,36 @@ public:
 	inline void SetCouplePrepAnchor(VehicleOrderID anchor)
 	{
 		this->SetXData2Low(anchor == INVALID_VEH_ORDER_ID ? 0 : static_cast<uint16_t>(anchor + 1));
+	}
+
+	/**
+	 * R3R (第 619 轮): does this coupling order carry the "与被挂列车重连运行" attribute?
+	 *
+	 * When set (active side only), the air range behind this order is auto-filled from the
+	 * trip record of the reconnected consist: stations visited and the load/unload settings
+	 * that affect the cargo flow graph. Filled orders count in the cargo flow table but
+	 * remain filler/padding orders for timetables and are still skipped when driving.
+	 *
+	 * Storage: bit 5 of xflags (the station-order R3R markers only apply to OT_GOTO_STATION,
+	 * and OT_GOTO_COUPLE only exists in train order lists, so the bit is free here);
+	 * xflags is already saved with the XSLFI_TIMETABLE_EXTRA extension.
+	 *
+	 * @pre IsType(OT_GOTO_COUPLE).
+	 */
+	inline bool HasCoupleRecoupleRun() const
+	{
+		return this->IsType(OT_GOTO_COUPLE) && HasBit(this->GetXFlags(), 5);
+	}
+
+	/**
+	 * R3R (第 619 轮): set/clear the "与被挂列车重连运行" attribute.
+	 * @param recouple_run Whether the order carries the attribute.
+	 * @pre IsType(OT_GOTO_COUPLE).
+	 */
+	inline void SetCoupleRecoupleRun(bool recouple_run)
+	{
+		if (HasBit(this->GetXFlags(), 5) == recouple_run && this->extra != nullptr) return;
+		AssignBit(this->GetXFlagsRef(), 5, recouple_run);
 	}
 
 	/**
@@ -2071,6 +2104,34 @@ bool R3RTrainInCouplePrepWindow(const Vehicle *v);
  * @param index Order index to test.
  * @return True when the order is a placeholder and must not be executed.
  */
+/**
+ * R3R (第 619 轮): the opening #OT_GOTO_COUPLE order of the air range that contains
+ * @p index, or nullptr when the order is not inside a range (or the range has no
+ * opening marker before it). The marker itself and the opening order are not inside.
+ */
+inline const Order *R3RGetCoupleAirRangeOpener(const OrderList *list, VehicleOrderID index)
+{
+	if (list == nullptr) return nullptr;
+	const uint num = list->GetNumOrders();
+	if (num == 0 || index >= num) return nullptr;
+
+	const Order *const self = list->GetOrderAt(index);
+	if (self == nullptr) return nullptr;
+	if (self->IsType(OT_COUPLE_END) || self->IsType(OT_GOTO_COUPLE)) {
+		/* The marker itself belongs to the range; the opening order does not. Walking
+		 * backwards resolves which range (if any) a COUPLE_END stands for. */
+		if (self->IsType(OT_GOTO_COUPLE)) return nullptr;
+	}
+
+	for (uint step = 1; step < num; step++) {
+		const Order *const o = list->GetOrderAt((VehicleOrderID)((index + num - step) % num));
+		if (o == nullptr) return nullptr;
+		if (o->IsType(OT_GOTO_COUPLE)) return o;
+		if (o->IsType(OT_COUPLE_END)) return nullptr;
+	}
+	return nullptr;
+}
+
 inline bool R3RIsCoupleAirOrder(const OrderList *list, VehicleOrderID index)
 {
 	if (list == nullptr) return false;
@@ -2088,6 +2149,30 @@ inline bool R3RIsCoupleAirOrder(const OrderList *list, VehicleOrderID index)
 		if (o->IsType(OT_COUPLE_END)) return false;
 	}
 	return false;
+}
+
+/**
+ * R3R (第 619 轮): is this order inside an air range whose opening #OT_GOTO_COUPLE carries
+ * the "重连运行" attribute? Such orders are the auto-filled trip record of the reconnected
+ * consist: they count in the cargo flow graph but stay filler orders for timetables and
+ * are still skipped when driving.
+ */
+inline bool R3RIsCoupleRecoupleRunOrder(const OrderList *list, VehicleOrderID index)
+{
+	const Order *const opener = R3RGetCoupleAirRangeOpener(list, index);
+	return opener != nullptr && opener->HasCoupleRecoupleRun();
+}
+
+/** R3R (第 619 轮): index of the first #OT_GOTO_COUPLE carrying the recouple-run attribute, or INVALID. */
+inline VehicleOrderID R3RFindCoupleRecoupleRunIndex(const OrderList *list)
+{
+	if (list == nullptr) return INVALID_VEH_ORDER_ID;
+	const uint num = list->GetNumOrders();
+	for (uint i = 0; i < num; i++) {
+		const Order *const o = list->GetOrderAt((VehicleOrderID)i);
+		if (o != nullptr && o->IsType(OT_GOTO_COUPLE) && o->HasCoupleRecoupleRun()) return (VehicleOrderID)i;
+	}
+	return INVALID_VEH_ORDER_ID;
 }
 
 /** R3R (第 418 轮 排程池): maximum byte length of a schedule name. */

@@ -796,6 +796,15 @@ const Order *OrderList::GetNextDecisionNode(const Order *next, uint hops, CargoT
 {
 	if (hops > std::min<uint>(64, this->GetNumOrders()) || next == nullptr) return nullptr;
 
+	/* R3R (第 619 轮): 空气区间里的订单默认不参与“下一站/货流”推断；只有挂着
+	 * 「重连运行」属性的挂接命令之后、由行车记录自动填充的订单才算真实站点。 */
+	{
+		const VehicleOrderID r3r_air_idx = this->GetIndexOfOrder(next);
+		if (R3RIsCoupleAirOrder(this, r3r_air_idx) && !R3RIsCoupleRecoupleRunOrder(this, r3r_air_idx)) {
+			return this->GetNextDecisionNode(this->GetNext(next), hops + 1, cargo_mask);
+		}
+	}
+
 	if (next->IsType(OT_CONDITIONAL)) {
 		if (next->GetConditionVariable() != OrderConditionVariable::Unconditionally) return next;
 
@@ -2953,7 +2962,7 @@ static CommandCost R3RModifyOrderHost(DoCommandFlags flags, R3ROrderHost &host, 
 				break;
 
 			case OT_GOTO_COUPLE:
-				if (mof != MOF_COUPLE_SIDE && mof != MOF_COUPLE_TEMP_GROUP && mof != MOF_COUPLE_PREP_PAIR) return CMD_ERROR;
+				if (mof != MOF_COUPLE_SIDE && mof != MOF_COUPLE_TEMP_GROUP && mof != MOF_COUPLE_PREP_PAIR && mof != MOF_COUPLE_RECOUPLE_RUN) return CMD_ERROR;
 				break;
 
 			case OT_WAIT_COUPLE:
@@ -3340,6 +3349,15 @@ static CommandCost R3RModifyOrderHost(DoCommandFlags flags, R3ROrderHost &host, 
 			break;
 		}
 
+		case MOF_COUPLE_RECOUPLE_RUN: {
+			/* R3R (第 619 轮): 「与被挂列车重连运行」属性（只对执行挂接命令的主动方
+			 * 生效，天然挂在 OT_GOTO_COUPLE 本身上）。data = 0/1。 */
+			if (host.vtype != VehicleType::Train) return CMD_ERROR;
+			if (!order->IsType(OT_GOTO_COUPLE)) return CMD_ERROR;
+			if (data > 1) return CMD_ERROR;
+			break;
+		}
+
 		case MOF_R3R_STATION_SEPARATION: {
 			/* R3R (KI-575): the marker on a GOTO_STATION order turns the
 			 * "auto separation" on for the whole order list that contains it.
@@ -3494,6 +3512,14 @@ static CommandCost R3RModifyOrderHost(DoCommandFlags flags, R3ROrderHost &host, 
 				 * re-validated so a stale anchor on another order cannot survive either. */
 				order->SetCouplePrepAnchor(data == 0 ? INVALID_VEH_ORDER_ID : static_cast<VehicleOrderID>(data - 1));
 				R3RRecalcCouplePrepAnchors(host.list);
+				if (v != nullptr) InvalidateVehicleOrder(v, VIWD_MODIFY_ORDERS);
+				break;
+
+			case MOF_COUPLE_RECOUPLE_RUN:
+				/* R3R (第 619 轮): toggle 「与被挂列车重连运行」. Turning it off makes the
+				 * filled orders inside the range air placeholders again (they drop out of
+				 * the cargo flow table via R3RIsCoupleRecoupleRunOrder()). */
+				order->SetCoupleRecoupleRun(data != 0);
 				if (v != nullptr) InvalidateVehicleOrder(v, VIWD_MODIFY_ORDERS);
 				break;
 
@@ -3857,6 +3883,8 @@ static CommandCost R3RModifyOrderHost(DoCommandFlags flags, R3ROrderHost &host, 
 					u->current_order.SetCoupleTempGroup(order->GetCoupleTempGroup());
 				} else if (mof == MOF_COUPLE_SIDE && u->current_order.IsType(OT_GOTO_COUPLE)) {
 					u->current_order.SetCoupleSide(order->GetCoupleSide());
+				} else if (mof == MOF_COUPLE_RECOUPLE_RUN && u->current_order.IsType(OT_GOTO_COUPLE)) {
+					u->current_order.SetCoupleRecoupleRun(order->HasCoupleRecoupleRun());
 				}
 			}
 

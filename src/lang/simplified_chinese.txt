@@ -4998,7 +4998,11 @@ STR_ORDER_COUPLE_TEMP_GROUP_SUFFIX                              :（挂接分组
 STR_ORDER_COUPLE_TEMP_GROUP_TOOLTIP                             :{BLACK}执行这条命令期间临时加入的挂接分组：除了本段本来就有的分组，再额外拥有该分组，因此可以挂上属于它的车底；挂接成功后这个临时身份立即消失
 STR_ORDER_COUPLE_PREP_PAIR_BUTTON                               :{BLACK}提前配对
 STR_ORDER_COUPLE_PREP_PAIR_TOOLTIP                              :{BLACK}按下本按钮，再点列表里一条更早的「前往」命令。列车完成那条命令后就会停在那里尝试寻找挂接对象，而不是等到挂接命令开始才找。再按一次本按钮可取消
+STR_ORDER_COUPLE_RECOUPLE_RUN_BUTTON                              :{BLACK}重连运行
+STR_ORDER_COUPLE_RECOUPLE_RUN_TOOLTIP                             :{BLACK}执行这条挂接命令时，按重连运行的实际行车记录自动填充它后面的参考（空气）区间：到站与装卸设置。填充出的命令计入客货流图表，但时刻表仍视为填充用订单。
+
 STR_ORDER_COUPLE_PREP_PAIR_SUFFIX                               :{SPACE}（在命令 {NUM} 完成后等待配对）
+STR_ORDER_COUPLE_RECOUPLE_RUN_SUFFIX                              :{SPACE}（并与被动方重连运行）
 STR_ORDER_R3R_PREP_FOR_COUPLE_SUFFIX                            :{SPACE}（为命令 {NUM} 提前准备配对）
 STR_NEWS_ORDER_COUPLE_FAILED                                    :{WHITE}{VEHICLE} 无法挂接 {VEHICLE}
 
@@ -5121,6 +5125,8 @@ STR_ORDER_GO_TO_STATION_CAN_T_USE_STATION                       :{PUSH_COLOUR}{R
 
 STR_ORDER_IMPLICIT                                              :(自动)
 STR_ORDER_R3R_AUTO_FILLED                                       :（自动填充）
+STR_ORDER_R3R_MANUAL_FILLED                                     :（手动填充）
+STR_ORDER_R3R_RECOUPLE_FILLED                                   :（与另一列车重连运行）
 STR_ORDER_R3R_COUPLE_END                                        :（参考结束）
 
 STR_ORDER_FULL_LOAD                                             :（装满全部货物）

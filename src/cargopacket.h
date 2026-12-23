@@ -680,6 +680,10 @@ public:
 
 	uint Reserve(uint max_move, VehicleCargoList *dest, std::span<const StationID> next, TileIndex current_tile);
 	uint Load(uint max_move, VehicleCargoList *dest, std::span<const StationID> next, TileIndex current_tile);
+	/* R3R (第 616 轮 / 第 619 轮): 与 Reserve/Load 相同，但只接「最终目的地或经由站
+	 * 属于本段服务站点」的货包。用于多段链：每节车厢按所属段分流。 */
+	uint ReserveFiltered(uint max_move, VehicleCargoList *dest, std::span<const StationID> next, std::span<const StationID> excluded_destinations, TileIndex current_tile);
+	uint LoadFiltered(uint max_move, VehicleCargoList *dest, std::span<const StationID> next, std::span<const StationID> excluded_destinations, TileIndex current_tile);
 	uint Truncate(uint max_move = UINT_MAX, StationCargoAmountMap *cargo_per_source = nullptr);
 	uint Reroute(uint max_move, StationCargoList *dest, StationID avoid, StationID avoid2, const GoodsEntry *ge);
 	uint RerouteFromSource(uint max_move, StationCargoList *dest, StationID source, StationID avoid, StationID avoid2, const GoodsEntry *ge);

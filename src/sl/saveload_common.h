@@ -495,7 +495,7 @@ static constexpr uint SLV_R3R_LEGACY_SHIFT = (uint)SLV_R3R_ARTIC_OVERRIDE - (uin
  */
 extern bool _sl_r3r_legacy_numbering;
 
-static constexpr SaveLoadVersion SAVEGAME_VERSION = SLV_R3R_ARTIC_OVERRIDE_SAVED;                    ///< Current savegame version of OpenTTD (R3R branch).
+static constexpr SaveLoadVersion SAVEGAME_VERSION = SLV_R3R_DEST_FLOWS;                              ///< Current savegame version of OpenTTD (R3R branch).
 static constexpr SaveLoadVersion MAX_LOAD_SAVEGAME_VERSION = (SaveLoadVersion)(SL_MAX_VERSION - 1); ///< Max loadable savegame version of OpenTTD.
 static constexpr SaveLoadVersion SL_UPSTREAM_VERSION = MAX_LOAD_SAVEGAME_VERSION;                   ///< Savegame version to save/load in XSLFI_UPSTREAM_VERSION sub-chunk
 

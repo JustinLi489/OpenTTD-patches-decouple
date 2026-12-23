@@ -1029,6 +1029,16 @@ static bool R3RIsCoupleAirOrderRow(const Vehicle *v, const OrderList *loose_list
 	return R3RIsCoupleAirOrder(ol, (VehicleOrderID)order_index);
 }
 
+/** R3R (第 620 轮): is the order drawn at \a order_index inside a "recouple-run" air range? */
+static bool R3RIsCoupleRecoupleRunOrderRow(const Vehicle *v, const OrderList *loose_list, int order_index)
+{
+	if (v != nullptr && v->type != VehicleType::Train) return false;
+	const OrderList *const ol = (v != nullptr) ? v->GetEffectiveOrders() : loose_list;
+	if (ol == nullptr) return false;
+	if (order_index < 0 || order_index > 0xFFFF) return false;
+	return R3RIsCoupleRecoupleRunOrder(ol, (VehicleOrderID)order_index);
+}
+
 /**
  * Draws an order in order or timetable GUI
  * @param v Vehicle the order belongs to
@@ -1539,6 +1549,10 @@ void DrawOrderString(const Vehicle *v, const Order *order, int order_index, int 
 			if (R3RHasTemporaryCoupleGroup(order)) {
 				AppendStringInPlace(line, STR_ORDER_COUPLE_TEMP_GROUP_SUFFIX, CoupleTempGroupLabel(order));
 			}
+			/* R3R (第 620 轮): 「前往挂接」若带重连运行属性，在命令后注明与被动方重连运行。 */
+			if (order->HasCoupleRecoupleRun()) {
+				AppendStringInPlace(line, STR_ORDER_COUPLE_RECOUPLE_RUN_SUFFIX);
+			}
 			break;
 		}
 
@@ -1694,8 +1708,12 @@ void DrawOrderString(const Vehicle *v, const Order *order, int order_index, int 
 
 	/* (KI-541) Mark the rows inside an air range: they are a reference written by
 	 * the player between GOTO_COUPLE and COUPLE_END, never a command executed.
-	 * The closing marker belongs to the range but is not itself a placeholder. */
-	if (air_range && !order->IsType(OT_COUPLE_END)) AppendStringInPlace(line, STR_ORDER_R3R_AUTO_FILLED);
+	 * The closing marker belongs to the range but is not itself a placeholder.
+	 * R3R (第 620 轮): 括号注明来源 —— 手动填写的写「手动填充」，重连运行填充的写
+	 * 「与另一列车重连运行」，不再一律写「自动填充」。 */
+	if (air_range && !order->IsType(OT_COUPLE_END)) {
+		AppendStringInPlace(line, R3RIsCoupleRecoupleRunOrderRow(v, list, order_index) ? STR_ORDER_R3R_RECOUPLE_FILLED : STR_ORDER_R3R_MANUAL_FILLED);
+	}
 
 	/* R3R (第 581 轮): 提前配对的两个提示后缀。
 	 *  - 挂接命令那行：在命令 N 完成后等待配对；
@@ -3365,6 +3383,11 @@ public:
 			this->SetWidgetLoweredState(WID_O_COUPLE_PREP_PAIR,
 					this->couple_prep_armed == sel || (order != nullptr && order->HasCouplePrepAnchor()));
 		}
+		if (this->IsWidgetActiveInLayout(WID_O_COUPLE_RECOUPLE_RUN)) {
+			this->SetWidgetDisabledState(WID_O_COUPLE_RECOUPLE_RUN, false);
+			this->SetWidgetLoweredState(WID_O_COUPLE_RECOUPLE_RUN,
+					order != nullptr && order->IsType(OT_GOTO_COUPLE) && order->HasCoupleRecoupleRun());
+		}
 
 		/* R3R: the refit drop-down doubles as the segment-boundary selector of a
 		 * decouple order; keep its label/tooltip in sync with the selection. */
@@ -3927,6 +3950,16 @@ public:
 				} else {
 					this->couple_prep_armed = sel_idx;
 				}
+				this->UpdateButtonState();
+				break;
+			}
+
+			case WID_O_COUPLE_RECOUPLE_RUN: {
+				/* R3R (第 619 轮): toggle 「与被挂列车重连运行」 on a coupling order. */
+				const VehicleOrderID sel_idx = this->OrderGetSel();
+				const Order *const couple_order = this->GetOrder(sel_idx);
+				if (couple_order == nullptr || !couple_order->IsType(OT_GOTO_COUPLE)) break;
+				this->ModifyOrder(sel_idx, MOF_COUPLE_RECOUPLE_RUN, couple_order->HasCoupleRecoupleRun() ? 0 : 1);
 				this->UpdateButtonState();
 				break;
 			}
@@ -5356,9 +5389,14 @@ static constexpr std::initializer_list<NWidgetPart> _nested_orders_train_widgets
 					NWidget(WWT_PANEL, Colours::Grey), SetMinimalSize(60, 12), SetFill(1, 0), SetResize(1, 0), EndContainer(),
 					NWidget(NWID_BUTTON_DROPDOWN, Colours::Grey, WID_O_REFIT_DROPDOWN), SetMinimalSize(60, 12), SetFill(1, 0),
 															SetStringTip(STR_ORDER_REFIT_AUTO, STR_ORDER_REFIT_AUTO_TOOLTIP), SetResize(1, 0),
-					/* R3R (第 581 轮): "提前尝试配对" of a station-targeted coupling order. */
-					NWidget(WWT_TEXTBTN, Colours::Grey, WID_O_COUPLE_PREP_PAIR), SetMinimalSize(60, 12), SetFill(1, 0),
-															SetStringTip(STR_ORDER_COUPLE_PREP_PAIR_BUTTON, STR_ORDER_COUPLE_PREP_PAIR_TOOLTIP), SetResize(1, 0),
+					/* R3R (第 581 轮): "提前尝试配对" of a station-targeted coupling order;
+					 * R3R (第 619 轮): plus "重连运行" toggle, sharing the 60px slot. */
+					NWidget(NWID_HORIZONTAL, NWidContainerFlag::EqualSize),
+						NWidget(WWT_TEXTBTN, Colours::Grey, WID_O_COUPLE_PREP_PAIR), SetMinimalSize(30, 12), SetFill(1, 0),
+																SetStringTip(STR_ORDER_COUPLE_PREP_PAIR_BUTTON, STR_ORDER_COUPLE_PREP_PAIR_TOOLTIP), SetResize(1, 0),
+						NWidget(WWT_TEXTBTN, Colours::Grey, WID_O_COUPLE_RECOUPLE_RUN), SetMinimalSize(30, 12), SetFill(1, 0),
+																SetStringTip(STR_ORDER_COUPLE_RECOUPLE_RUN_BUTTON, STR_ORDER_COUPLE_RECOUPLE_RUN_TOOLTIP), SetResize(1, 0),
+					EndContainer(),
 				EndContainer(),
 				/* R3R: extra top-row dropdown. Plane 1 = destination yard of a rail
 				 * station order (GOTO_STATION). Plane 2 = couple group of a coupling
@@ -5903,6 +5941,8 @@ private:
 		 * order; it starts greyed out like every other vehicle-less control. */
 		this->SetWidgetDisabledState(WID_O_COUPLE_PREP_PAIR, true);
 		this->SetWidgetLoweredState(WID_O_COUPLE_PREP_PAIR, false);
+		this->SetWidgetDisabledState(WID_O_COUPLE_RECOUPLE_RUN, true);
+		this->SetWidgetLoweredState(WID_O_COUPLE_RECOUPLE_RUN, false);
 		/* R3R (第 427 轮, KI-617): the label text row only applies to a text label order, the
 		 * departure board row only to a departures board label. */
 		this->SetWidgetDisabledState(WID_O_TEXT_LABEL, true);
@@ -5974,6 +6014,8 @@ private:
 						this->SetWidgetDisabledState(WID_O_COUPLE_PREP_PAIR, false);
 						this->SetWidgetLoweredState(WID_O_COUPLE_PREP_PAIR,
 								this->couple_prep_armed == this->selected || order->HasCouplePrepAnchor());
+						this->SetWidgetDisabledState(WID_O_COUPLE_RECOUPLE_RUN, false);
+						this->SetWidgetLoweredState(WID_O_COUPLE_RECOUPLE_RUN, order->HasCoupleRecoupleRun());
 					}
 					break;
 
@@ -6497,6 +6539,16 @@ public:
 				} else {
 					this->couple_prep_armed = static_cast<VehicleOrderID>(this->selected);
 				}
+				this->UpdateParameterWidgets();
+				this->SetDirty();
+				break;
+			}
+
+			case WID_O_COUPLE_RECOUPLE_RUN: {
+				/* R3R (第 619 轮): toggle 「与被挂列车重连运行」 on the selected coupling order. */
+				const Order *const couple_order = this->GetSelectedOrder();
+				if (couple_order == nullptr || !couple_order->IsType(OT_GOTO_COUPLE)) break;
+				this->ModifySelectedOrder(MOF_COUPLE_RECOUPLE_RUN, couple_order->HasCoupleRecoupleRun() ? 0 : 1);
 				this->UpdateParameterWidgets();
 				this->SetDirty();
 				break;

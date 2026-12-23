@@ -25,17 +25,18 @@
  * @param is_full_loading If the vehicle is full loading.
  * @param cargo_mask Mask of cargoes to refresh
  */
-/* static */ void LinkRefresher::RunScoped(Vehicle *v, Vehicle *scope_begin, const Vehicle *scope_end, bool allow_merge, bool is_full_loading, CargoTypes cargo_mask)
+/* static */ void LinkRefresher::RunScoped(Vehicle *v, Vehicle *scope_begin, const Vehicle *scope_end, bool allow_merge, bool is_full_loading, CargoTypes cargo_mask, const OrderList *route_orders, VehicleOrderID start_index)
 {
+	const OrderList *const route = (route_orders != nullptr) ? route_orders : v->GetEffectiveOrders();
 	/* If there are no orders we can't predict anything.*/
-	if (v->GetEffectiveOrders() == nullptr) return;
+	if (route == nullptr) return;
 
 	CargoTypes have_cargo_mask = v->GetLastLoadingStationValidCargoMask();
 
 	/* Scan orders for cargo-specific load/unload, and run LinkRefresher separately for each set of cargoes where they differ. */
 	while (cargo_mask.Any()) {
 		CargoTypes iter_cargo_mask = cargo_mask;
-		for (const Order *o : v->Orders()) {
+		for (const Order *o : route->Orders()) {
 			if (o->IsType(OT_GOTO_STATION) || o->IsType(OT_IMPLICIT)) {
 				if (o->GetUnloadType() == OrderUnloadType::CargoTypeUnload) {
 					CargoMaskValueFilter<OrderUnloadType>(iter_cargo_mask, [&](CargoType cargo) -> OrderUnloadType {
@@ -51,10 +52,11 @@
 		}
 
 		/* Make sure the first order is a useful order. */
-		const Order *first = v->GetEffectiveOrders()->GetNextDecisionNode(v->GetOrder(v->cur_implicit_order_index), 0, iter_cargo_mask);
+		const VehicleOrderID start = (start_index != INVALID_VEH_ORDER_ID) ? start_index : v->cur_implicit_order_index;
+		const Order *first = route->GetNextDecisionNode(route->GetOrderAt(start), 0, iter_cargo_mask);
 		if (first != nullptr) {
 			HopSet seen_hops;
-			LinkRefresher refresher(v, &seen_hops, allow_merge, is_full_loading, iter_cargo_mask, scope_begin, scope_end);
+			LinkRefresher refresher(v, &seen_hops, allow_merge, is_full_loading, iter_cargo_mask, scope_begin, scope_end, route);
 
 			RefreshFlags flags = {};
 			if (iter_cargo_mask.Any(have_cargo_mask)) flags.Set(RefreshFlag::HasCargo);
@@ -108,6 +110,19 @@
 		 * its own `orders` while running another vehicle's list. */
 		if (seg->GetEffectiveOrders() != nullptr && seg->GetEffectiveOrders() != front->GetEffectiveOrders()) {
 			RunScoped(seg, seg, seg_end, allow_merge, is_full_loading, cargo_mask);
+		} else if (seg->type == VehicleType::Train) {
+			/* R3R (第 619 轮): a follower segment keeps its own schedule parked in
+			 * `orders`. If that schedule has a coupling order with the "重连运行"
+			 * attribute, the air range behind it has been auto-filled from the trip
+			 * record; register that route with only this segment's capacity so the
+			 * segment's own cargo flow graph is computed independently. */
+			const OrderList *const own = (seg->orders != nullptr) ? seg->orders : seg->orders_backup;
+			if (own != nullptr && own != front->GetEffectiveOrders()) {
+				const VehicleOrderID gi = R3RFindCoupleRecoupleRunIndex(own);
+				if (gi != INVALID_VEH_ORDER_ID) {
+					RunScoped(seg, seg, seg_end, allow_merge, is_full_loading, cargo_mask, own, gi);
+				}
+			}
 		}
 
 		seg = seg_end->Next();
@@ -122,8 +137,9 @@
  * @param allow_merge If the refresher is allowed to merge or extend link graphs.
  * @param is_full_loading If the vehicle is full loading.
  */
-LinkRefresher::LinkRefresher(Vehicle *vehicle, HopSet *seen_hops, bool allow_merge, bool is_full_loading, CargoTypes cargo_mask, Vehicle *scope_begin, const Vehicle *scope_end) :
-	vehicle(vehicle), scope_begin(scope_begin != nullptr ? scope_begin : vehicle), scope_end(scope_end),
+LinkRefresher::LinkRefresher(Vehicle *vehicle, HopSet *seen_hops, bool allow_merge, bool is_full_loading, CargoTypes cargo_mask, Vehicle *scope_begin, const Vehicle *scope_end, const OrderList *route_orders) :
+	vehicle(vehicle), route_orders(route_orders != nullptr ? route_orders : vehicle->GetEffectiveOrders()),
+	scope_begin(scope_begin != nullptr ? scope_begin : vehicle), scope_end(scope_end),
 	seen_hops(seen_hops), cargo(INVALID_CARGO), allow_merge(allow_merge),
 	is_full_loading(is_full_loading), cargo_mask(cargo_mask)
 {
@@ -226,7 +242,7 @@ LinkRefresher::TimetableTravelTime LinkRefresher::UpdateTimetableTravelSoFar(con
 			if (from->GetConditionVariable() == OrderConditionVariable::Unconditionally) {
 				/* Taken branch travel time */
 				travel.time_so_far += from->GetWaitTime();
-				from = this->vehicle->GetEffectiveOrders()->GetOrderAt(from->GetConditionSkipToOrder());
+				from = this->route_orders->GetOrderAt(from->GetConditionSkipToOrder());
 				travel.flags.Set(TimetableTravelTimeFlag::NoTravelTime);
 			} else if (!travel.flags.Test(TimetableTravelTimeFlag::AllowCondition)) {
 				/* Unexpected conditional branch, give up */
@@ -234,7 +250,7 @@ LinkRefresher::TimetableTravelTime LinkRefresher::UpdateTimetableTravelSoFar(con
 				return travel;
 			} else {
 				/* Non-taken branch, ignore travel time field */
-				from = this->vehicle->GetEffectiveOrders()->GetNext(from);
+				from = this->route_orders->GetNext(from);
 				travel.flags.Reset(TimetableTravelTimeFlag::NoTravelTime);
 			}
 		} else {
@@ -245,7 +261,7 @@ LinkRefresher::TimetableTravelTime LinkRefresher::UpdateTimetableTravelSoFar(con
 				}
 				travel.time_so_far += from->GetWaitTime();
 			}
-			from = this->vehicle->GetEffectiveOrders()->GetNext(from);
+			from = this->route_orders->GetNext(from);
 			travel.flags.Reset(TimetableTravelTimeFlag::NoTravelTime);
 		}
 
@@ -292,25 +308,25 @@ std::pair<const Order *, LinkRefresher::TimetableTravelTime> LinkRefresher::Pred
 			if (next->GetConditionVariable() == OrderConditionVariable::Unconditionally) {
 				const Order *current = next;
 				CargoTypes this_cargo_mask = this->cargo_mask;
-				next = this->vehicle->GetEffectiveOrders()->GetNextDecisionNode(
-						this->vehicle->GetEffectiveOrders()->GetOrderAt(next->GetConditionSkipToOrder()),
+				next = this->route_orders->GetNextDecisionNode(
+						this->route_orders->GetOrderAt(next->GetConditionSkipToOrder()),
 						num_hops++, this_cargo_mask);
 				assert(this_cargo_mask == this->cargo_mask);
 				travel = this->UpdateTimetableTravelSoFar(current, next, travel);
 				continue;
 			}
 			CargoTypes this_cargo_mask = this->cargo_mask;
-			const Order *target = this->vehicle->GetEffectiveOrders()->GetOrderAt(next->GetConditionSkipToOrder());
-			const Order *skip_to = this->vehicle->GetEffectiveOrders()->GetNextDecisionNode(target, num_hops, this_cargo_mask);
+			const Order *target = this->route_orders->GetOrderAt(next->GetConditionSkipToOrder());
+			const Order *skip_to = this->route_orders->GetNextDecisionNode(target, num_hops, this_cargo_mask);
 			assert(this_cargo_mask == this->cargo_mask);
-			if (skip_to != nullptr && num_hops < std::min<uint>(64, this->vehicle->GetEffectiveOrders()->GetNumOrders()) && skip_to != next) {
+			if (skip_to != nullptr && num_hops < std::min<uint>(64, this->route_orders->GetNumOrders()) && skip_to != next) {
 				/* Make copies of capacity tracking lists. There is potential
 				 * for optimization here: If the vehicle never refits we don't
 				 * need to copy anything. */
 
 				/* Record the branch before executing it,
 				 * to avoid recursively executing it again. */
-				Hop hop(this->vehicle->GetEffectiveOrders()->GetIndexOfOrder(cur), this->vehicle->GetEffectiveOrders()->GetIndexOfOrder(skip_to), this->cargo, flags);
+				Hop hop(this->route_orders->GetIndexOfOrder(cur), this->route_orders->GetIndexOfOrder(skip_to), this->cargo, flags);
 				auto iter = this->seen_hops->lower_bound(hop);
 				if (iter == this->seen_hops->end() || *iter != hop) {
 					this->seen_hops->insert(iter, hop);
@@ -329,8 +345,8 @@ std::pair<const Order *, LinkRefresher::TimetableTravelTime> LinkRefresher::Pred
 		 * depot.*/
 		CargoTypes this_cargo_mask = this->cargo_mask;
 		const Order *current = next;
-		next = this->vehicle->GetEffectiveOrders()->GetNextDecisionNode(
-				this->vehicle->GetEffectiveOrders()->GetNext(next), num_hops++, this_cargo_mask);
+		next = this->route_orders->GetNextDecisionNode(
+				this->route_orders->GetNext(next), num_hops++, this_cargo_mask);
 		assert(this_cargo_mask == this->cargo_mask);
 
 		travel.flags.Set(TimetableTravelTimeFlag::AllowCondition);
@@ -390,16 +406,16 @@ void LinkRefresher::RefreshStats(const Order *cur, const Order *next, uint32_t t
 			 * loading. Don't do that if the vehicle has been waiting for longer than the entire
 			 * order list is supposed to take, though. If that is the case the total duration is
 			 * probably far off and we'd greatly overestimate the capacity by increasing.*/
-			if (this->is_full_loading && this->vehicle->GetEffectiveOrders() != nullptr &&
+			if (this->is_full_loading && this->route_orders != nullptr &&
 					st->index == vehicle->last_station_visited &&
-					this->vehicle->GetEffectiveOrders()->GetTotalDuration() >
+					this->route_orders->GetTotalDuration() >
 					(Ticks)this->vehicle->current_order_time) {
 				uint effective_capacity = cargo_quantity * this->vehicle->load_unload_ticks;
-				if (effective_capacity > (uint)this->vehicle->GetEffectiveOrders()->GetTotalDuration()) {
+				if (effective_capacity > (uint)this->route_orders->GetTotalDuration()) {
 					IncreaseStats(st, cargo, next_station, effective_capacity /
-							this->vehicle->GetEffectiveOrders()->GetTotalDuration(), 0, 0,
+							this->route_orders->GetTotalDuration(), 0, 0,
 							EdgeUpdateModes{EdgeUpdateMode::Increase} | restricted_modes);
-				} else if (RandomRange(this->vehicle->GetEffectiveOrders()->GetTotalDuration()) < effective_capacity) {
+				} else if (RandomRange(this->route_orders->GetTotalDuration()) < effective_capacity) {
 					IncreaseStats(st, cargo, next_station, 1, 0, 0, EdgeUpdateModes{EdgeUpdateMode::Increase} | restricted_modes);
 				} else {
 					IncreaseStats(st, cargo, next_station, cargo_quantity, 0, time_estimate, EdgeUpdateModes{EdgeUpdateMode::Refresh} | restricted_modes);
@@ -456,7 +472,7 @@ void LinkRefresher::RefreshLinks(const Order *cur, const Order *next, TimetableT
 
 		std::tie(next, travel) = this->PredictNextOrder(cur, next, travel, flags, num_hops);
 		if (next == nullptr) break;
-		Hop hop(this->vehicle->GetEffectiveOrders()->GetIndexOfOrder(cur), this->vehicle->GetEffectiveOrders()->GetIndexOfOrder(next), this->cargo);
+		Hop hop(this->route_orders->GetIndexOfOrder(cur), this->route_orders->GetIndexOfOrder(next), this->cargo);
 		auto iter = this->seen_hops->lower_bound(hop);
 		if (iter != this->seen_hops->end() && *iter == hop) {
 			break;
