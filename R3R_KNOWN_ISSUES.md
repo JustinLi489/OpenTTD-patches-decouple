@@ -35165,3 +35165,31 @@ tick 探针不会触发；要么用 `R3R_UNPAUSE` 这类开关，要么让玩家
   `RC=0`（`build\R3R_manualbuild_621.done`），0 error、`read_lints` 0；
   `build\openttd.exe` 2026-12-23 10:47:41 / 53 546 496 B（版本串 `R3R-v1.1.3-1-g749de548b-m`）；
   发布树未编。复测判据见备忘 `R3R_mp_desync_audit_round621_memo.md` §五。
+
+## 第 621 轮发行：提交 + 发行版 R3R-v1.1.4（2026-12-23）
+
+- **玩家原话**：「请你将变更提交，然后编译版本号为R3R-v1.1.4的发行版，然后打包」。
+- **提交**：分支 `feature/decouple`，commit **`12a4dc0fb2`**
+  「R3R: recouple-run auto fill, segment cargo routing and multiplayer desync fixes (v1.1.4)」
+  （18 个文件、+1185 / −57，含 `R3R_KNOWN_ISSUES.md`，即第 614~621 轮全部改动）；
+  `R3R_*_memo.md` 按既有约定被 `.gitignore` 忽略。
+- **版本号**：在 `12a4dc0fb2` 上打附注标签 `git tag -a R3R-v1.1.4 -m "R3R v1.1.4"`；
+  `git describe --tags --abbrev=9 --dirty=-m` 返回 `R3R-v1.1.4`（干净）；
+  `build-release/generated/rev.cpp` 为 `_openttd_revision[] = "R3R-v1.1.4"`、hash `12a4dc0fb2...`、
+  modified 0、tagged 1；exe 字面量 `R3R-v1.1.4` 命中 1 次，`R3R-v1.1.3` 0 次。
+- **发行版构建**：`ninja -C build-release -t clean`（清 1245 文件）后全量重编；手工补 MSVC 14.51.36231 +
+  Windows Kits 10.0.26100.0 的 `INCLUDE`/`LIB`/`PATH`（含 `winrt` 与 `cppwinrt`）+ `TMP/TEMP=build-release\tmp`；
+  首段因漏 `cppwinrt` 在 `src/video/win32_v.cpp` 报找不到 `winrt/Windows.UI.ViewManagement.h` 失败
+  （已编 367 个 obj），补目录后续跑；日志 `build-release/R3R_v114_build.log`，
+  `build-release/R3R_v114.done` = `NINJA_EXIT=0`，`[261/261] Linking CXX executable openttd.exe`，错误 0；
+  `build-release/openttd.exe` 2026-12-23 11:36:23，24 092 160 B，md5
+  `8d6dfe648dc15840e93d2cf058d70e99`；探针串 `R3RProbe` / `R3R_debug.log` / `R3RRESV-EXT-EXIT` 均 0。
+- **语言文件**：`build-release/lang/*.lng`（66 个）已于本次构建重新生成并全部替换进包；
+  `simplified_chinese.lng` md5 `0d6ed521c9f9392957581c56d63dcc30`，
+  `english.lng` md5 `8b1f44c82d02264e0c95829a11450185`，含新文案。
+- **发布包**：`R3R-v1.1.4-win64-2026-12-23.zip`（19 005 280 B，md5
+  `98fdcc8ae7f3aaa41e14dd88d45054e9`），顶层目录 `OpenTTD-R3R-v1.1.4/`，
+  149 条目（137 文件 + 12 目录）；由 v1.1.3 包重命名顶层并替换 `openttd.exe` 与 `lang/*.lng`；
+  `zipfile.testzip()` OK、反斜杠 0 条、包内 exe md5 与 `build-release/openttd.exe` 一致；
+  临时目录 `_pkg_v114` 已清理；发行记录 `R3R_release_v1.1.4_memo.md`（本地、gitignored）。
+- **未做**：未推送 `origin`；未运行 exe 冒烟（GUI 需人工启动）；内测树仍为第 621 轮构建版。
