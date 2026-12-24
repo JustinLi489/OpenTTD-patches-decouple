@@ -35353,3 +35353,30 @@ tick 探针不会触发；要么用 `R3R_UNPAUSE` 这类开关，要么让玩家
 - 构建与打包见发行记录 `R3R_release_v1.1.4alpha_memo.md`。
 - 状态：已实现 + 已编译（内测树 + 发布树 `build-release`）；备忘
   `R3R_mp_desync_audit_round625_memo.md`。
+
+### 第 625 轮续 · **R3R-v1.1.4alpha 发行记录（2026-12-24，已构建 + 已打包）**
+
+- **玩家原话**：「我对修复效果感到满意，我希望你检查联机不同步的隐患并修复，然后编译版本号为R3R-v1.1.4alpha的发行版，然后打包」。
+- **提交 / 标签**：`a5a64e2248`「R3R: shared-order ring repair, prep-pair temp group
+  inheritance and side-effect fixes, consecutive decouple and multiplayer desync fixes
+  (v1.1.4alpha)」；附注标签 `R3R-v1.1.4alpha`（打在该提交上）。
+  `build-release/generated/rev.cpp`：`_openttd_revision = "R3R-v1.1.4alpha"`、
+  hash `a5a64e2248b529ca4ae78be3a021fa047b48ac22`、modified 0、tagged 1；
+  exe 串 `R3R-v1.1.4alpha` 命中 1 次、单独的 `R3R-v1.1.4` 0 次。
+- **发行版构建**：`ninja -C build-release -t clean`（清 1245 文件）后全量重编；手工补
+  MSVC 14.51.36231 + Windows Kits 10.0.26100.0 的 `INCLUDE`/`LIB`/`PATH`（含 `winrt`、`cppwinrt`）
+  + `TMP/TEMP=build-release\tmp`；日志 `build-release/R3R_v114alpha_build.log`，
+  `build-release/R3R_v114alpha.done` = `CLEAN_EXIT=0` + `NINJA_EXIT=0`，
+  `[991/991] Linking CXX executable openttd.exe`，错误 0，耗时约 38 分 28 秒；
+  `build-release/openttd.exe` 2026-12-24 13:11:26，24 099 840 B，md5
+  `4e425244b15f24891bbb87823d9c83ef`；探针串 `R3RProbe` / `R3R_debug.log` /
+  `R3RRESV-EXT-EXIT` 均 0。
+- **语言文件**：`build-release/lang/*.lng`（66 个，本次构建 12:35 重新生成）已全部替换进包；
+  `simplified_chinese.lng` md5 `0d6ed521c9f9392957581c56d63dcc30`，
+  `english.lng` md5 `8b1f44c82d02264e0c95829a11450185`（与 v1.1.4 相同）。
+- **发布包**：`R3R-v1.1.4alpha-win64-2026-12-24.zip`（19 008 043 B，md5
+  `96012c2cd4b263df211f92bfcc323d2c`），顶层目录 `OpenTTD-R3R-v1.1.4alpha/`，
+  149 条目（137 文件 + 12 目录）；由 v1.1.4 包重命名顶层并替换 `openttd.exe` 与 `lang/*.lng`；
+  `zipfile.testzip()` OK、反斜杠 0 条、包内 exe md5 与 `build-release/openttd.exe` 一致；
+  临时目录 `_pkg_v114alpha` 已清理；发行记录 `R3R_release_v1.1.4alpha_memo.md`（本地、gitignored）。
+- **未做**：未推送 `origin`；未运行 exe 冒烟（GUI 需人工启动）。
