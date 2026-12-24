@@ -386,9 +386,7 @@ void AfterLoadVehiclesPhase1(bool part_of_load)
 					continue;
 				}
 				std::vector<Vehicle *> &holders = it->second;
-				std::sort(holders.begin(), holders.end(), [](const Vehicle *a, const Vehicle *b) {
-					return a->index.base() < b->index.base();
-				});
+				/* holders 按 Vehicle::Iterate() 的池序（= index 升序）收集，天然确定性。 */
 				std::vector<Vehicle *> ordered;
 				ordered.reserve(holders.size());
 				auto r3r_add_holder = [&](Vehicle *v) {
@@ -397,23 +395,38 @@ void AfterLoadVehiclesPhase1(bool part_of_load)
 					if (std::find(ordered.begin(), ordered.end(), v) != ordered.end()) return;
 					ordered.push_back(v);
 				};
-				/* 先沿用旧环序（从旧 first_shared 沿 next_shared 走，有环保护）。 */
-				Vehicle *walk = ol->GetFirstSharedVehicle();
-				for (size_t guard = 0; walk != nullptr && guard < 1024; guard++) {
-					const size_t before = ordered.size();
-					r3r_add_holder(walk);
-					if (ordered.size() == before) {
-						/* 已收录过或不是本表持有者：继续走一步，避免在环上停住。 */
+				/* R3R (第 626 轮续, 联机审计): **必须沿用存档里的共享链顺序**，不能按 index
+				 * 重排。服务端运行中的共享链顺序可以不是 index 序（AddToShared 插在
+				 * shared_chain 之后、克隆共享排程的车辆编号通常最大），客户端中途加入读
+				 * 服务端存档时若按 index 排 ⇒ 两端 NextShared()/FirstShared() 顺序不同
+				 * ⇒ 依赖环序的逻辑（链头 owner、共享链遍历）两端分叉从而可能不同步。
+				 * 读档时 previous_shared 已在上面由存档的 next_shared 重建，因此
+				 * 「prev 为空且有后继（或唯一成员）」的持有者就是旧链头。 */
+				Vehicle *saved_head = nullptr;
+				for (Vehicle *v : holders) {
+					if (v->PreviousShared() != nullptr) continue;
+					if (holders.size() == 1 || v->NextShared() != nullptr) { saved_head = v; break; }
+				}
+				if (saved_head == nullptr) {
+					/* 兜底（旧坏环/非规范链）：取 prev 为空的最小 index 持有者。 */
+					for (Vehicle *v : holders) {
+						if (v->PreviousShared() == nullptr) { saved_head = v; break; }
+					}
+				}
+				if (saved_head == nullptr) saved_head = holders.front();
+				/* 沿存档 next_shared 走一遍，保留原环序（跳过非本表成员/环保护）。 */
+				{
+					Vehicle *walk = saved_head;
+					for (size_t guard = 0; walk != nullptr && guard < 1024; guard++) {
+						r3r_add_holder(walk);
 						Vehicle *const next = walk->NextShared();
 						if (next == walk) break;
 						walk = next;
-						continue;
 					}
-					walk = walk->NextShared();
 				}
-				/* 再把所有 orders==ol 但脱环的持有者按 index 序追加进环。
+				/* 再把所有 orders==ol 但脱环的持有者按 index 序追加进链。
 				 * 旧机制借用中的脱环持有者（r3r_orders_borrowed）不是共享排程成员，
-				 * 保持原样不入环，免得把"借用"误判成共享排程。 */
+				 * 保持原样不入链，免得把"借用"误判成共享排程。 */
 				for (Vehicle *v : holders) {
 					if (std::find(ordered.begin(), ordered.end(), v) == ordered.end() && v->r3r_orders_borrowed) continue;
 					r3r_add_holder(v);

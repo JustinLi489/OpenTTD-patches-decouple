@@ -35472,3 +35472,23 @@ tick 探针不会触发；要么用 `R3R_UNPAUSE` 这类开关，要么让玩家
 - **回归检查**：问题 1 修复只影响"配对锁建立当 tick 且车在库内"；库外列车、手动停止车、库内正常出库（`CheckTrainStayInDepot()` 自行完成）与站台等待区起步路径均不变。`_r3r_respacing` 唯一调用点是 `Couple()` 后补缝。R-544-A 只作用于 `OT_GOTO_COUPLE`。`vehicle_sl.cpp` 对健康共享环保持原环序并等效只调一次 `Initialize()`，仅修复坏环/脱环持有者（旧机制 borrowed 脱环持有者不入环）。未碰 `.h`、未改存档格式。
 - **构建**：`ninja -C build -j2 openttd.exe`，`[3/3] Linking`，`NINJA_RC=0`，0 error/0 warning，`build\openttd.exe` 2026-12-24 15:51:56（53 623 296 B）。发布树未编。
 - **状态**：已实现 + 已编译（内测树）+ 玩家对问题 1 修复确认生效；已提交。备忘 `R3R_round626_stuck_depot_signal_crash_memo.md` §11。
+
+
+### 第 626 轮 · 联机不同步审计（2026-12-24，v1.1.4beta 发布前）
+
+- **范围**：v1.1.4alpha 之后至本轮的改动（`src\train_cmd.cpp`、`src\sl\vehicle_sl.cpp`）。
+- **结论：发现并修复 1 处联机不同步隐患（读档共享链重建按 index 重排）。**
+  - 隐患：`vehicle_sl.cpp` 读档重建共享链时初版把持有者按车辆 `index` 升序排成链
+    （`ol->GetFirstSharedVehicle()` 在该处为 NOSAVE 恒 nullptr，旧环序 walk 实际为空）；
+    服务端运行中的共享链顺序可非 index 序（`AddToShared()` 插在 `shared_chain` 之后、
+    克隆共享排程的新车在尾部），新客户端中途加入读服务端存档会被重排 ⇒
+    两端 `NextShared()/FirstShared()` 顺序/链头可能不同 → 分叉风险。
+  - 修法：利用上面已由存档 `next_shared` 复原的 `previous_shared`，取「prev 为空且有后继
+    （或唯一成员）」的持有者为旧链头，沿存档 `next_shared` 走一遍保留原序，再按 index 序
+    追加脱环持有者（`r3r_orders_borrowed` 脱环持有者不入链）；健康存档重建后与读档前
+    逐节一致。仅 `src\sl\vehicle_sl.cpp`，未碰 `.h`、未改存档格式。
+- 其余改动：`_r3r_respacing` 为函数内瞬态（不跨 tick、不入档、不入校验和）；
+  `ChooseTrainTrack` 的只选轨分支、R-544-A 信号复位守卫、`UnreserveRailTrackdir()`、
+  库内不踢的修复均确定性、无随机调用、无新增会话/存档状态 ⇒ 无新增不同步源。
+- **构建**：`ninja -C build -j2 openttd.exe`，`[5/5] Linking`，`NINJA_RC=0`，0 error/0 warning。
+  备忘 `R3R_round626_stuck_depot_signal_crash_memo.md` §12。
