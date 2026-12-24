@@ -826,6 +826,16 @@ static bool R3RCouplePrepStationHold(const Train *v);
 /* R3R (第 623 轮, KI-853): 前向声明，供 CheckNextTrainTile() 直接补 R3R 路线闸门用。 */
 static bool R3RIsParkedWaiting(Train *consist, const char **reason);
 static bool R3RShouldActAsWaitingForCouple(const Train *v);
+/**
+ * R3R (第 626 轮): 正在做纯几何间距重排（R3RRespaceChainAfterEdit）。
+ *
+ * 该函数用 TrainController() 逐像素推车，但 TrainController/ChooseTrainTrack
+ * 原本带完整的行车副作用（订轨、置绿/置红 PBS 信号、清预留、信号段更新、
+ * CheckNextTrainTile、MarkTrainAsStuck 等）。挂接后补缝的几像素位移因此会
+ * 在列车并未真正发车时改动信号（玩家报告：从北进站挂接时列车有一小段向南
+ * 位移，站台南边出站信号异常置绿）。重排期间本标志为真，相关副作用一律跳过。
+ */
+static bool _r3r_respacing = false;
 
 /**
  * R3R: Does this train have to stop with its front at the waypoint it is
@@ -9729,6 +9739,10 @@ static int R3RRespaceChainAfterEdit(Train *head, const char *tag)
 {
 	if (head == nullptr) return 0;
 
+	const bool r3r_prev_respacing = _r3r_respacing;
+	_r3r_respacing = true;
+	auto r3r_respacing_guard = scope_guard([&]() { _r3r_respacing = r3r_prev_respacing; });
+
 	/* R3R (KI-217): the walk below follows GetMovingNext(), i.e. it depends on
 	 * DrivingBackwards being uniform along the chain. R3R re-links chains
 	 * without ConsistChanged(), so repair a mixed flag here before stepping —
@@ -12479,7 +12493,7 @@ static uint R3RReleaseChainReservations(const Train *head, const char *why)
 	 *
 	 * Pass 1 asks the engine about every bit while the map is still untouched and
 	 * only remembers what it finds; pass 2 then frees that snapshot. */
-	struct R3RResvBit { TileIndex tile; Track track; bool whole_tile; };
+	struct R3RResvBit { TileIndex tile; Track track; bool whole_tile; Trackdir td; };
 	std::vector<R3RResvBit> doomed;
 
 	/* KI-209 (2026-09-25): the stations this chain still physically stands on.
@@ -12521,13 +12535,13 @@ static uint R3RReleaseChainReservations(const Train *head, const char *why)
 	 * own walk legitimately continues onto a booking joined to our own front tile.
 	 * Both gates have to pass before a bit is freed. */
 	struct R3ROwnPath {
-		btree::btree_set<TileIndex> tiles;   ///< tiles the chain's own path covers (station whole-tile test)
-		btree::btree_set<uint64_t> bits;     ///< (tile << 3) | track, for the plain-rail test
+		btree::btree_set<TileIndex> tiles;          ///< tiles the chain's own path covers (station whole-tile test)
+		btree::btree_map<uint64_t, Trackdir> bits;  ///< (tile << 3) | track -> trackdir, for the plain-rail test
 	} own_path;
 	R3RCollectReservedPathTiles(chain_head, [](TileIndex t, Trackdir td, void *ctx) {
 		R3ROwnPath *p = static_cast<R3ROwnPath *>(ctx);
 		p->tiles.insert(t);
-		p->bits.insert((static_cast<uint64_t>(t.base()) << 3) | static_cast<uint64_t>(TrackdirToTrack(td)));
+		p->bits.emplace((static_cast<uint64_t>(t.base()) << 3) | static_cast<uint64_t>(TrackdirToTrack(td)), td);
 	}, &own_path);
 
 	/* R3R (KI-385, round 255): this sweep used to walk `for (TileIndex t(0); t < Map::Size(); t++)`
@@ -12591,7 +12605,7 @@ static uint R3RReleaseChainReservations(const Train *head, const char *why)
 			 * platform protection. */
 			if (chain_stations.find(GetStationIndex(t)) != chain_stations.end()) continue;
 
-			doomed.push_back({t, INVALID_TRACK, true});
+			doomed.push_back({t, INVALID_TRACK, true, INVALID_TRACKDIR});
 			continue;
 		}
 
@@ -12608,7 +12622,8 @@ static uint R3RReleaseChainReservations(const Train *head, const char *why)
 			/* KI-211: match (tile, track) and not the tile alone: on a crossing
 			 * (the 35,8/35,9 example from the field) another train legitimately
 			 * uses the *other* track of a tile this chain also passes through. */
-			if (own_path.bits.find((static_cast<uint64_t>(t.base()) << 3) | static_cast<uint64_t>(track)) == own_path.bits.end()) continue;
+			const auto own_bit_it = own_path.bits.find((static_cast<uint64_t>(t.base()) << 3) | static_cast<uint64_t>(track));
+			if (own_bit_it == own_path.bits.end()) continue;
 
 			/* KI-211c: membership in our own path is necessary but not
 			 * sufficient, for the same reason as on the platform branch above:
@@ -12619,7 +12634,7 @@ static uint R3RReleaseChainReservations(const Train *head, const char *why)
 			const Train *rail_owner = GetR3RReservationOwnerNearby(t, track);
 			if (rail_owner != nullptr && rail_owner->First() != chain_head) continue;
 
-			doomed.push_back({t, track, false});
+			doomed.push_back({t, track, false, own_bit_it->second});
 		}
 	}
 
@@ -12641,7 +12656,15 @@ static uint R3RReleaseChainReservations(const Train *head, const char *why)
 			if (GetTileType(rec.tile) != TileType::Railway || !IsPlainRailTile(rec.tile)) continue;
 			if (!HasBit(GetRailReservationTrackBits(rec.tile), rec.track)) continue;
 
-			UnreserveRailTrack(rec.tile, rec.track);
+			/* R3R (第 626 轮): 释放普通轨必须走 trackdir 级入口，让 PBS 信号跟着
+			 * 预留位一起复位为红。原先只调 Track 级 UnreserveRailTrack()，它不清
+			 * 信号状态 ⇒ 挂接/解挂/等待者清扫把预留位清掉后，站台出站信号仍保持
+			 * 幽灵绿灯（站台南边出站信号异常置绿）。 */
+			if (rec.td != INVALID_TRACKDIR) {
+				UnreserveRailTrackdir(rec.tile, rec.td);
+			} else {
+				UnreserveRailTrack(rec.tile, rec.track);
+			}
 			freed++;
 		}
 	}
@@ -13824,8 +13847,18 @@ R3RUnpairCoupleTargets(coupler);
 	 *
 	 * 订到路就够：GetCurrentMaxSpeed() 随之非 0，同一 tick 稍后的 UpdateSpeed()
 	 * 或下一 tick 自己就会加速起步。失败**不** MarkTrainAsStuck —— 下一 tick
-	 * 还有机会，把速度打零只会让它更起不来。 */
-	if (coupler->cur_speed == 0) {
+	 * 还有机会，把速度打零只会让它更起不来。
+	 *
+	 * R3R (第 626 轮再修正二): **库内不踢。** 库内列车由 CheckTrainStayInDepot() 自己在
+	 * 同一调用内完成"订路→置库格预留→切出库位→出发"；在这里提前调
+	 * TryPathReserveWithResultFlags() 成功时会经由 TryPathReserveCore() 的
+	 * `SetDepotReservation(moving_front->tile, true)` 把库格预留旗留下（列车仍在库里，
+	 * 没人交还），紧接着同 tick 的 CheckTrainStayInDepot() 看到 HasDepotReservation()
+	 * 就判 exit_blocked 永久出不了库 —— 现场形态：列车仍在库内（车库窗口可见）、
+	 * 向外已铺好预留、速度恒 0、且不是 Stuck（没有走 MarkTrainAsStuck）。
+	 * 玩家 2026-12-24 现场「前往车库等待调节班次，随后出库前往车站再提前配对」正是此形态
+	 * （锁在库内建立时被这里踢了一脚）。库内交给 CheckTrainStayInDepot 即可。 */
+	if (coupler->cur_speed == 0 && coupler->track != TRACK_BIT_DEPOT && !IsRailDepotTile(coupler->tile)) {
 		TryPathReserveWithResultFlags(coupler, false, false);
 	}
 
@@ -17728,9 +17761,24 @@ static ChooseTrainTrackResult ChooseTrainTrack(Train *consist, const TileIndex t
 	 * and the train for the reservation-origin trace. */
 	R3RResvPhaseGuard r3r_phase("choose-track", R3RResvActorID(consist));
 	Track best_track = INVALID_TRACK;
-	bool do_track_reservation = _settings_game.pf.reserve_paths || (flags & CTTF_FORCE_RES);
+	/* R3R (第 626 轮): 间距重排（纯几何推车）期间只允许选轨，不允许订路/
+	 * 置绿信号/改订单状态。 */
+	const bool r3r_nobook = _r3r_respacing;
+	bool do_track_reservation = (_settings_game.pf.reserve_paths || (flags & CTTF_FORCE_RES)) && !r3r_nobook;
 	Trackdir changed_signal = INVALID_TRACKDIR;
 	TileIndex final_dest = INVALID_TILE;
+	/* R3R (第 626 轮, R-544-A): 挂接订单的单轨信号快捷分支会先把信号置绿；若本次
+	 * 预留最终止于信号之前（R3R 截断在安全位/会合点），退出时该信号格上没有任何
+	 * 预留位，必须复位为红，否则留下"灯绿但预留不穿过"的幽灵绿灯。普通订单不走此
+	 * 守卫（逐字保持原生行为）。 */
+	const bool r3r_couple_signal_cleanup = consist->current_order.IsType(OT_GOTO_COUPLE);
+	auto r3r_signal_cleanup_guard = scope_guard([&]() {
+		if (!r3r_couple_signal_cleanup || changed_signal == INVALID_TRACKDIR) return;
+		if (!HasReservedTracks(tile, TrackToTrackBits(TrackdirToTrack(changed_signal)))) {
+			SetSignalStateByTrackdir(tile, changed_signal, SignalState::Red);
+			MarkSingleSignalDirty(tile, changed_signal);
+		}
+	});
 
 	dbg_assert((tracks & ~TRACK_BIT_MASK) == 0);
 
@@ -17955,7 +18003,7 @@ static ChooseTrainTrackResult ChooseTrainTrack(Train *consist, const TileIndex t
 	if (KillFirstBit(tracks) == TRACK_BIT_NONE && !r3r_couple_foreign_res) {
 		Track track = FindFirstTrack(tracks);
 		/* We need to check for signals only here, as a junction tile can't have signals. */
-		if (track != INVALID_TRACK && HasPbsSignalOnTrackdir(tile, TrackEnterdirToTrackdir(track, enterdir)) && !IsNoEntrySignal(tile, track)) {
+		if (track != INVALID_TRACK && !r3r_nobook && HasPbsSignalOnTrackdir(tile, TrackEnterdirToTrackdir(track, enterdir)) && !IsNoEntrySignal(tile, track)) {
 			if (IsRestrictedSignal(tile) && consist->force_proceed != TFP_SIGNAL) {
 				const TraceRestrictProgram *prog = GetExistingTraceRestrictProgram(tile, track);
 				if (prog != nullptr && prog->actions_used_flags & (TRPAUF_WAIT_AT_PBS | TRPAUF_SLOT_ACQUIRE | TRPAUF_TRAIN_NOT_STUCK | TRPAUF_REVERSE_AT)) {
@@ -18003,6 +18051,17 @@ static ChooseTrainTrackResult ChooseTrainTrack(Train *consist, const TileIndex t
 			return { track, result_flags };
 		}
 		best_track = track;
+	}
+
+	if (r3r_nobook) {
+		/* R3R (第 626 轮): 只选轨不订路。走普通 YAPF 的“不预留”模式拿轨道，
+		 * 不经过 ExtendTrainReservation / 挂接寻路 / 信号快捷分支 / 订单保存器。 */
+		bool r3r_nb_found = true;
+		PBSTileInfo r3r_nb_dest(tile, INVALID_TRACKDIR, false);
+		TileIndex r3r_nb_final = INVALID_TILE;
+		Track r3r_nb_track = DoTrainPathfind(consist, tile, enterdir, tracks, r3r_nb_found, false, &r3r_nb_dest, &r3r_nb_final);
+		if (r3r_nb_track == INVALID_TRACK || !HasTrack(tracks, r3r_nb_track)) r3r_nb_track = FindFirstTrack(tracks);
+		return { r3r_nb_track, result_flags };
 	}
 
 	if ((flags & CTTF_NON_LOOKAHEAD) && consist->lookahead != nullptr) {
@@ -23131,6 +23190,7 @@ bool TrainController(Train *v, Vehicle *nomove, bool reverse)
 	/* R3R (KI-207): the moving train re-books the track it enters from here, so
 	 * name the phase and the train for the reservation-origin trace. */
 	R3RResvPhaseGuard r3r_resv_phase_guard("controller", R3RResvActorID(v));
+	const bool r3r_respacing = _r3r_respacing;
 	Train *first = v->First();
 	Train *prev = nullptr;
 	SCOPE_INFO_FMT([&], "TrainController: {}, {}, {}", VehicleInfoDumper(v), VehicleInfoDumper(prev), VehicleInfoDumper(nomove));
@@ -23198,7 +23258,7 @@ bool TrainController(Train *v, Vehicle *nomove, bool reverse)
 					 * IsMovingFront() car pays for this and it can reserve a path, so it is
 					 * the prime suspect inside the residual. The other call site (in
 					 * TrainLocoHandler's movement branch) belongs to 'loco', not 'ctrl'. */
-					if (v->IsMovingFront()) {
+					if (v->IsMovingFront() && !r3r_respacing) {
 						bool r3r_line_ends_ok;
 						{
 							r3r_line_ends_ok = TrainCheckIfLineEnds(v, reverse);
@@ -23215,7 +23275,7 @@ bool TrainController(Train *v, Vehicle *nomove, bool reverse)
 					if (vets.Test(VehicleEnterTileState::CannotEnter)) {
 						goto invalid_rail;
 					}
-					if (vets.Test(VehicleEnterTileState::EnteredStation)) {
+					if (!r3r_respacing && vets.Test(VehicleEnterTileState::EnteredStation)) {
 						/* The new position is the end of the platform */
 						TrainEnterStation(first, GetStationIndex(gp.new_tile));
 					}
@@ -23291,6 +23351,9 @@ bool TrainController(Train *v, Vehicle *nomove, bool reverse)
 
 					/* Check if it's a red signal and that force proceed is not clicked. */
 					if ((red_signals & chosen_track) && first->force_proceed == TFP_NONE) {
+						/* R3R (第 626 轮): 间距重排的纯几何推车遇到红灯直接停推，不改速度/
+						 * wait_counter/progress，也不掉头。 */
+						if (r3r_respacing) return false;
 						/* In front of a red signal */
 						Trackdir i = FindFirstTrackdir(trackdirbits);
 
@@ -23369,7 +23432,8 @@ bool TrainController(Train *v, Vehicle *nomove, bool reverse)
 						 * 全部其它订单保持上游"忽略返回值"的行为，逐字不变。 */
 						const bool r3r_couple_entry = first->current_order.IsType(OT_GOTO_COUPLE) &&
 								!first->current_order.GetCoupleIsDepot();
-						const bool r3r_entry_reserved = TryReserveRailTrack(gp.new_tile, TrackBitsToTrack(chosen_track), false);
+						/* R3R (第 626 轮): 间距重排的纯几何推车不订轨、不标卡住。 */
+						const bool r3r_entry_reserved = r3r_respacing ? true : TryReserveRailTrack(gp.new_tile, TrackBitsToTrack(chosen_track), false);
 						/* R3R（第 546 轮, KI-770）：**订不上就照原生那样标卡住，不要静默冻住。**
 						 *
 						 * 第 542 轮这里只 `return false`（本 tick 不前进、不清速度），
@@ -23380,7 +23444,7 @@ bool TrainController(Train *v, Vehicle *nomove, bool reverse)
 						 * 清 `cur_speed`、`wait_counter = 0`，界面显示"等待空余轨道"，
 						 * 并且由 stuck 重试机制按 `path_backoff_interval` 反复重试。
 						 * 这里逐字照抄该处置。 */
-						if (!r3r_entry_reserved && r3r_couple_entry) {
+						if (!r3r_entry_reserved && r3r_couple_entry && !r3r_respacing) {
 							MarkTrainAsStuck(first);
 							return false;
 						}
@@ -23511,13 +23575,13 @@ bool TrainController(Train *v, Vehicle *nomove, bool reverse)
 				if (!vets.Test(VehicleEnterTileState::EnteredWormhole)) {
 					Track track = FindFirstTrack(chosen_track);
 					Trackdir tdir = TrackDirectionToTrackdir(track, chosen_dir);
-					if (v->IsMovingFront() && HasPbsSignalOnTrackdir(gp.new_tile, tdir)) {
+					if (!r3r_respacing && v->IsMovingFront() && HasPbsSignalOnTrackdir(gp.new_tile, tdir)) {
 						SetSignalStateByTrackdir(gp.new_tile, tdir, SignalState::Red);
 						MarkSingleSignalDirty(gp.new_tile, tdir);
 					}
 
 					/* Clear any track reservation when the last vehicle leaves the tile */
-					if (v->GetMovingNext() == nullptr && !(v->track & TRACK_BIT_WORMHOLE)) ClearPathReservation(v, v->tile, v->GetVehicleTrackdir(), true);
+					if (!r3r_respacing && v->GetMovingNext() == nullptr && !(v->track & TRACK_BIT_WORMHOLE)) ClearPathReservation(v, v->tile, v->GetVehicleTrackdir(), true);
 
 					/* R3R (第 329 轮 E1d, KI-504): 写入点探针。CPL-RET 只说"ChooseTrainTrack
 					 * 交给调用方哪根轨"，这里说"真正写进 v->track 的是哪根"——两者不一致即说明
@@ -23553,10 +23617,10 @@ bool TrainController(Train *v, Vehicle *nomove, bool reverse)
 					if (crossing != INVALID_TILE && HasCrossingReservation(crossing) && _settings_client.sound.ambient) SndPlayTileFx(SND_0E_LEVEL_CROSSING, crossing);
 
 					/* Always try to extend the reservation when entering a tile. */
-					CheckNextTrainTile(v);
+					if (!r3r_respacing) CheckNextTrainTile(v);
 				}
 
-				if (vets.Test(VehicleEnterTileState::EnteredStation)) {
+				if (!r3r_respacing && vets.Test(VehicleEnterTileState::EnteredStation)) {
 					/* The new position is the location where we want to stop */
 					TrainEnterStation(first, GetStationIndex(gp.new_tile));
 				}
@@ -23702,8 +23766,10 @@ bool TrainController(Train *v, Vehicle *nomove, bool reverse)
 					goto enter_new_tile;
 				}
 				if (v->IsMovingFront()) {
-					TryReserveRailTrack(gp.new_tile, DiagDirToDiagTrack(GetTunnelBridgeDirection(gp.new_tile)));
-					CheckNextTrainTile(v);
+					if (!r3r_respacing) {
+						TryReserveRailTrack(gp.new_tile, DiagDirToDiagTrack(GetTunnelBridgeDirection(gp.new_tile)));
+						CheckNextTrainTile(v);
+					}
 				}
 				/* Prevent v->UpdateInclination() being called with wrong parameters.
 				 * This could happen if the train was reversed inside the tunnel/bridge. */
@@ -23789,7 +23855,7 @@ bool TrainController(Train *v, Vehicle *nomove, bool reverse)
 			}
 		}
 
-		if (update_signals_crossing) {
+		if (update_signals_crossing && !r3r_respacing) {
 
 			if (v->IsMovingFront()) {
 				if (_settings_game.vehicle.train_speed_adaptation && IsTileType(gp.old_tile, TileType::Railway) && HasSignals(gp.old_tile)) {
@@ -23888,7 +23954,7 @@ bool TrainController(Train *v, Vehicle *nomove, bool reverse)
 		}
 
 		/* Do not check on every tick to save some computing time. */
-		if (v->IsMovingFront()) {
+		if (v->IsMovingFront() && !r3r_respacing) {
 			if (first->lookahead != nullptr && first->cur_speed > 0 && first->lookahead->reservation_end_position <= first->lookahead->current_position + 24) {
 				TryLongReserveChooseTrainTrackFromReservationEnd(first, true);
 			} else if (first->tick_counter % _settings_game.pf.path_backoff_interval == 0) {

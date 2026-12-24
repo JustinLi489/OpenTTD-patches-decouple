@@ -360,31 +360,78 @@ void AfterLoadVehiclesPhase1(bool part_of_load)
 
 			ClearVehicleOldOrderLoadState();
 		} else {
+			/* R3R (第 626 轮): 先按 OrderList 重建共享环，再对每张表只调一次 Initialize。
+			 *
+			 * 旧流程先对每辆 `orders != nullptr && PreviousShared() == nullptr` 的车调
+			 * Initialize(v)：在 v1.1.4 坏存档里，不在环上但持有表的车（orders==L、
+			 * prev==null，KI-851 裸 swap 的另一半）也会命中，Initialize 把
+			 * L->first_shared 覆盖成它、num_vehicles=1；随后旧的坏成员清理循环从
+			 * first_shared 沿 next_shared 只看到它便结束，真正物理环头与 orders==nullptr
+			 * 坏成员都没被处理。之后运行时 R3RSwapOrdersKeepingSharedRing() 对
+			 * "first_shared != this 且 previous_shared == nullptr" 的环头调
+			 * RemoveFromShared()，在 vehicle.cpp:4812 写空指针 +0x68 崩溃
+			 * （crash-20261224T054418Z.log）。 */
+			robin_hood::unordered_flat_map<const OrderList *, std::vector<Vehicle *>> r3r_holders;
 			for (Vehicle *v : Vehicle::Iterate()) {
-				si_v = v;
-				if (v->orders != nullptr && v->PreviousShared() == nullptr) {
-					/* OrderList was saved as such, only recalculate not saved values */
-					v->orders->Initialize(v);
-				}
+				if (v->orders != nullptr) r3r_holders[v->orders].push_back(v);
 			}
-
-			/* R3R (第 622 轮, KI-851): 修复旧存档里被换主时遗留的共享环坏成员。
-			 * 换段头/换链头的裸 orders swap 会把旧持有者留在环上而 orders 变成
-			 * 别的表/空（crash-20261223T151230Z/154600Z.log 的 `0x0, <表>` 断言
-			 * 即来自这里）。这类存档读入后下一次 CheckCaches 必崩，这里把
-			 * `orders != this` 的环成员摘掉。 */
 			for (OrderList *ol : OrderList::Iterate()) {
-				for (Vehicle *v = ol->GetFirstSharedVehicle(); v != nullptr; ) {
-					if (v->orders == ol) {
-						v = v->NextShared();
+				auto it = r3r_holders.find(ol);
+				if (it == r3r_holders.end() || it->second.empty()) {
+					/* 没有任何车辆持有该表：清掉可能残留的环头。 */
+					if (ol->GetFirstSharedVehicle() != nullptr || ol->GetNumVehicles() != 0) {
+						ol->first_shared = nullptr;
+						ol->num_vehicles = 0;
+					}
+					continue;
+				}
+				std::vector<Vehicle *> &holders = it->second;
+				std::sort(holders.begin(), holders.end(), [](const Vehicle *a, const Vehicle *b) {
+					return a->index.base() < b->index.base();
+				});
+				std::vector<Vehicle *> ordered;
+				ordered.reserve(holders.size());
+				auto r3r_add_holder = [&](Vehicle *v) {
+					if (v == nullptr) return;
+					if (std::find(holders.begin(), holders.end(), v) == holders.end()) return;
+					if (std::find(ordered.begin(), ordered.end(), v) != ordered.end()) return;
+					ordered.push_back(v);
+				};
+				/* 先沿用旧环序（从旧 first_shared 沿 next_shared 走，有环保护）。 */
+				Vehicle *walk = ol->GetFirstSharedVehicle();
+				for (size_t guard = 0; walk != nullptr && guard < 1024; guard++) {
+					const size_t before = ordered.size();
+					r3r_add_holder(walk);
+					if (ordered.size() == before) {
+						/* 已收录过或不是本表持有者：继续走一步，避免在环上停住。 */
+						Vehicle *const next = walk->NextShared();
+						if (next == walk) break;
+						walk = next;
 						continue;
 					}
-					/* 临时把 orders 指回 ol，RemoveFromShared() 才能对正确的表记账。 */
-					OrderList *const saved = v->orders;
-					v->orders = ol;
-					v->RemoveFromShared();
-					v->orders = saved;
-					v = ol->GetFirstSharedVehicle();
+					walk = walk->NextShared();
+				}
+				/* 再把所有 orders==ol 但脱环的持有者按 index 序追加进环。
+				 * 旧机制借用中的脱环持有者（r3r_orders_borrowed）不是共享排程成员，
+				 * 保持原样不入环，免得把"借用"误判成共享排程。 */
+				for (Vehicle *v : holders) {
+					if (std::find(ordered.begin(), ordered.end(), v) == ordered.end() && v->r3r_orders_borrowed) continue;
+					r3r_add_holder(v);
+				}
+				for (size_t i = 0; i < ordered.size(); i++) {
+					ordered[i]->previous_shared = (i > 0) ? ordered[i - 1] : nullptr;
+					ordered[i]->next_shared = (i + 1 < ordered.size()) ? ordered[i + 1] : nullptr;
+				}
+				si_v = ordered[0];
+				/* 注意：Initialize 会重算 first_shared/num_vehicles 并登记订单目的地；
+				 * 重建后的环已自洽，且每张表只在这里调用一次。 */
+				ordered[0]->orders->Initialize(ordered[0]);
+			}
+			/* 不持有任何排程表的车不得留在共享环上（旧存档里的坏环成员）。 */
+			for (Vehicle *v : Vehicle::Iterate()) {
+				if (v->orders == nullptr) {
+					v->previous_shared = nullptr;
+					v->next_shared = nullptr;
 				}
 			}
 		}

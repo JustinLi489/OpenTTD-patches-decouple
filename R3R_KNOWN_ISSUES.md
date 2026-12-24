@@ -35380,3 +35380,95 @@ tick 探针不会触发；要么用 `R3R_UNPAUSE` 这类开关，要么让玩家
   `zipfile.testzip()` OK、反斜杠 0 条、包内 exe md5 与 `build-release/openttd.exe` 一致；
   临时目录 `_pkg_v114alpha` 已清理；发行记录 `R3R_release_v1.1.4alpha_memo.md`（本地、gitignored）。
 - **未做**：未推送 `origin`；未运行 exe 冒烟（GUI 需人工启动）。
+
+
+## 第 626 轮：KI-853 车库卡死复发 / 站台出站信号异常置绿与挂接位移 / v1.1.4alpha 沿用崩溃存档再次崩溃（2026-12-24，已实现 + 已编译）
+
+- **玩家报告（针对 R3R-v1.1.4alpha）**：
+  1. 第 623 轮 KI-852/KI-853 的列车被卡在车库现象再次出现，几乎一模一样；怀疑只堵了
+     `CheckNextTrainTile`，`TryLongReserveChooseTrainTrackFromReservationEnd` 等其他
+     `ChooseTrainTrack` 入口未动（第 623 轮备忘 §3.7 已标注）。
+  2. 列车从北进入站台去挂接时，站台南边的出站信号灯会被异常置绿；之前同样注意到列车从北
+     进入站台挂接时有一小段向南位移，站台南边出站信号灯同样被异常置绿，似乎会导致后续列车
+     寻路紊乱并最终撞毁。
+  3. R3R-v1.1.4alpha 又产出一份游戏崩溃（继续之前的崩溃存档开启的会话），询问现行版本是否
+     仍有该问题。
+- 第 3 项根因（已证实，符号化 `crash-20261224T054418Z.log`）：载入 `crash-20261223T154600Z.sav`
+  后 28675 state ticks 崩溃于 `Vehicle::RemoveFromShared`（vehicle.cpp:4812，写空+0x68），
+  调用栈 `R3RSwapOrdersKeepingSharedRing -> R3RMoveSegmentOwner -> R3RFlipChainBySegments ->
+  TryTrainCouple -> Couple -> TrainCoupleHandler`。v1.1.4 KI-851 裸 swap 留下的坏共享环
+  （旧持有者在环上 orders==null、新持有者 orders==L 但脱环）进入 alpha；alpha 读档修复先对
+  每个 `orders!=null && prev==null` 的车调 `Initialize(v)`，脱环持有者把 `first_shared` 覆盖
+  成自己、`num_vehicles=1`，随后旧清理循环从它走 next 立即结束，坏环未修复。**现行版本
+  v1.1.4alpha/HEAD 确实存在该问题**。修法：`vehicle_sl.cpp` 读档按 OrderList 重建共享环并
+  每表只 Initialize 一次；`orders==nullptr` 车清空环链接；旧机制 borrowed 脱环持有者不入环。
+- 第 2 项根因（已定位，代码侧三处）：①`R3RRespaceChainAfterEdit()` 用 `TrainController()`
+  逐像素补缝（向南小幅位移来源），但 `TrainController/ChooseTrainTrack` 带完整订路/信号/
+  清预留副作用（单轨 PBS 快捷分支置绿、TryReserveRailTrack、CheckNextTrainTile、
+  TrainMovedChangeSignal、ClearPathReservation、TrainEnterStation 等）；②
+  `R3RReleaseChainReservations()` 释放普通轨只用 Track 级 `UnreserveRailTrack()`，不像
+  `UnreserveRailTrackdir()` 那样复位 PBS 信号红，留下幽灵绿灯（couple/couple-settled/waiter
+  清扫均用）；③第 544 轮 §46 记录的 R-544-A 未实施：挂接订单单轨信号先置绿，预留止于
+  信号前只 MarkDirty 不复位红（现有 18967 仅在完全无预留前进时复位）。修法：释放改用
+  `UnreserveRailTrackdir`；respace 期间 `_r3r_respacing` 禁止全部订路/信号/预留/进站/卡住
+  副作用；挂接订单 `ChooseTrainTrack` 返回时若置绿信号格无预留则复位红。
+- 第 1 项根因（已定位）：①第 623 轮 `CheckNextTrainTile` 只查 parked-waiting/act-waiting，
+  遗漏提前配对锚点订单（`OT_GOTO_STATION`）与等待区路点（prep-blocks/hold-couple）；②
+  `TrainController` 直调 `ChooseTrainTrack` / `TryLongReserve` 等多入口无统一闸门；
+  ③`R3RShouldWaitForCouplePair` 与 `R3RIsParkedWaiting` 对库内非车库型 GOTO_COUPLE 的 depot
+  豁免，加上 `CheckTrainStayInDepot` 先在库内留下/放行、track 切换后才被速度闸门按住，形成
+  库门口冻结与未配对先铺出库预留。修法：统一 `R3RCoupleRouteBookingRefused()` 四门并接到
+  `CheckNextTrainTile`/`TryLongReserveChooseTrainTrackFromReservationEnd`/`ChooseTrainTrack`
+  （命中时只选轨不订路）；非车库型 GOTO_COUPLE 取消 depot 豁免，`CheckTrainStayInDepot`
+  未配对时留在库内等锁；车库型挂接与普通订单不变。
+- 构建：手补 MSVC 环境后 `ninja -C build -j2 openttd.exe`，`NINJA_RC=0`，0 error/0 warning；
+  `build\openttd.exe` 2026-12-24 14:45:09（53 623 296 B，`R3R-v1.1.4alpha-1-g3409b0cb7-m`）；
+  发布树未编。状态：已实现 + 已编译（内测树）；游戏内复测待做。
+  备忘 `R3R_round626_stuck_depot_signal_crash_memo.md`。
+
+
+### 第 626 轮续（2026-12-24）：KI-853 复发（运动入库后再出库）—— 提前配对锚点=车库卡死在库门口
+
+- **玩家反馈**：第 626 轮首版修法未修好问题 1；补充「它与之前的不同点是，之前列车为从车库内停运/停止到启动，此次为列车运动入库之后再出库」。问题 3 玩家未实测（估计用不上）。
+- **根因（已定位）**：
+  1. `R3RCouplePrepBlocksMovement()` 的 `here==0` 分支在**车库锚点**（"前往车库"被设为提前配对锚点）上车头 tile 一进库格/`track==TRACK_BIT_DEPOT` 就判真；`R3RCouplePrepHoldsSpeed()` 只豁免站台锚点（第 623 轮修法）⇒ `R3RShouldWaitForCouplePair()` 把 `cur_speed=0; j=0`，车跨不过入库像素门槛、`VehicleEnterDepot()` 永不触发、订单不推进 ⇒ 冻在库门口（库内不可见/库外不可见）。
+  2. 库内完成锚点订单后 `here==1` 的 `cur_speed==0 && FrontAtAnchorTile(anchor=depot)` 在库格上恒真；`CheckTrainStayInDepot()` 出库把车头 track 切回普通轨后，速度闸门又把车清零 ⇒ 冻在库门口。
+  3. `CheckIfTrainNeedsService()` 的 KI-220 守卫只认 WAIT_COUPLE/GOTO_COUPLE，不认提前配对窗口 ⇒ 窗口内车被自动检修改写成 GOTO_DEPOT（"运动入库"）。
+- **修法（仅 `src\train_cmd.cpp`）**：`R3RCouplePrepBlocksMovement()` 的 `here==0` 对 `OT_GOTO_DEPOT` 锚点直接放行（入库交给原生车库逻辑）；`CheckTrainStayInDepot()` 出库前遇到 `R3RCouplePrepBlocksMovement(v)` 为真时留在库内等锁（清库旗）；`CheckIfTrainNeedsService()` KI-220 守卫加 `R3RTrainInCouplePrepWindow(v)` 跳过自动检修。未碰 `.h`。
+- **构建**：`ninja -C build -j2 openttd.exe`，`[3/3] Linking`，`NINJA_RC=0`，0 error/0 warning，`build\openttd.exe` 2026-12-24 15:08:46（53 623 296 B）。内测树，发布树未编。
+- **复测判据**：车库锚点时列车入库后留在库内等锁（可见），锁建立后正常出库；取消提前配对行为不变；提前配对窗口内不再被自动检修拉去车库；普通车自动检修/手动回库/车库型挂接不变。
+- 状态：已实现 + 已编译（内测树）；游戏内复测待做。备忘 `R3R_round626_stuck_depot_signal_crash_memo.md` §8。
+
+
+### 第 626 轮再修正（2026-12-24 15:26）：回退误诊修法 + 修正"运动入库后再出库"的提前配对冻结
+
+- **玩家纠正**：「你搞错了，当时的情况是这样的（无用甚至有害的修复要回退）：列车前往车库等待调节班次，随后出库前往车站再提前配对。而之前的场景是列车本身在车库里，启动后执行的命令就是出库前往车站提前配对。」
+- **回退**：§8 三处"车库锚点=点 A 在库内等锁"修法（`R3RCouplePrepBlocksMovement` here==0 特判、`CheckTrainStayInDepot` 提前配对窗口扣留、`CheckIfTrainNeedsService` 跳过窗口）全部回退；第 626 轮首版三处有害改动（`R3RShouldWaitForCouplePair` 与 `R3RIsParkedWaiting` 的库内豁免被删、`CheckTrainStayInDepot` 的"GOTO_COUPLE 无锁留库"闸门）也恢复为 0.73.5/第 623 轮口径。问题 2/3 的修法保留。
+- **真正根因**：提前配对窗口的扣留没对**库格/库门口**放行（第 623 轮只豁免了"站台锚点 here==0 且 cur_speed!=0"）：
+  1. 入库途中车头 tile 刚进库格时 `R3RCouplePrepFrontAtAnchorTile` 对车库锚点判真、`R3RCouplePrepHoldsSpeed` 又把速度清零 ⇒ 列车停在入库门槛（前节已 `TRACK_BIT_DEPOT`+Hidden、后节在库外），`VehicleEnterDepot()` 永不触发，库内/库外都看不到；
+  2. 出库时 `here==1` 的 `cur_speed==0 && FrontAtAnchorTile(锚点)` 在库格上恒真（`CheckTrainStayInDepot` 刚把 `cur_speed` 清 0 并切回普通轨）⇒ 速度闸门/路线闸门把车钉死在库门口。
+- **修法（仅 `src\train_cmd.cpp`）**：`R3RCouplePrepBlocksMovement()` 开头加库格放行——自身或运动前端 `track==TRACK_BIT_DEPOT` / `IsRailDepotTile(tile)` 时直接 `return false`（`R3RCouplePrepHoldsSpeed` 随之不扣速度），入库/出库按原生逻辑完成；离库后其他格的锚点扣留规则不变。
+- **构建**：`ninja -C build -j2 openttd.exe`，`[3/3] Linking`，`NINJA_RC=0`，0 error/0 warning，`build\openttd.exe` 2026-12-24 15:26:26（53 623 296 B）。内测树，发布树未编。
+- **复测判据**：同款"前往车库等待调节班次→出库前往车站→提前配对"调度（锚点无论为前往车库或前往车站）能完整入库并在车库窗口可见、等待结束正常出库到站台；站台锚点等锁规则、普通列车入库/出库/停车、库内 GOTO_COUPLE 出库不变。备忘 `R3R_round626_stuck_depot_signal_crash_memo.md` §9。
+
+
+### 第 626 轮再修正二（2026-12-24 15:41）：KI-853 复发真根因 —— 库内建锁时 `R3REnsureCouplePair()` 留下库格预留旗，出库闸门永久自锁
+
+- **玩家现场更正**：列车仍在亚空间内（车库窗口有显示）、已向外铺设预留、速度 0、**不是 Stuck**；调度 = 前往车库等待调节班次 → 随后出库前往车站再提前配对（运动入库后再出库）。
+- **根因（已定位）**：`R3REnsureCouplePair()` 在配对锁刚建立、`cur_speed == 0` 时会"踢一脚" `TryPathReserveWithResultFlags(coupler,false,false)`。若此刻车在库内（`TRACK_BIT_DEPOT`）：四道路线闸门全放行 → `TryPathReserveCore()` 先 `SetDepotReservation(tile,true)` 暂订库格、随后普通寻路成功订出库外整段预留并返回 OK（失败才清库旗）→ 库旗留下；库内车走停驶分支永不消费这条预留，下一 tick 起 `CheckTrainStayInDepot()` 的 `exit_blocked = ... || HasDepotReservation(v->tile)` 恒真 → 直接 `return true`，**不标 Stuck**、速度保持 0、track 仍 `TRACK_BIT_DEPOT`（车库窗口照常显示）→ 与玩家描述的四条特征完全一致。第 623 轮旧场景无配对对象、锁从未建立，故未踩中。
+- **修法（仅 `src\train_cmd.cpp`）**：该"踢一脚"在库内跳过：`if (coupler->cur_speed == 0 && coupler->track != TRACK_BIT_DEPOT && !IsRailDepotTile(coupler->tile))`。库内订路/库旗/出库由同 tick 稍后的 `CheckTrainStayInDepot()` 自己完成（成功即离库，库旗随尾车离格收回）。
+- **构建**：`ninja -C build -j2 openttd.exe`，`[3/3] Linking`，`NINJA_RC=0`，0 error/0 warning，`build\openttd.exe` 2026-12-24 15:41:42（53 623 296 B）。内测树，发布树未编。
+- **复测判据**：库内建锁后列车正常出库（不再"库内可见+向外有预留+速度0+非Stuck"）；站台锁建立起步、库内 GOTO_COUPLE、普通列车出入库不变。备忘 `R3R_round626_stuck_depot_signal_crash_memo.md` §10。
+
+
+### 第 626 轮收口（2026-12-24 15:52）：玩家确认修复生效；回退失败尝试；回归检查
+
+- **玩家验收**：「这次修复生效了，请你把之前无用的与有害的更改回退，然后检查此次修复是否可能引入回归。在这些都就绪之后，把变更提交」。
+- **最终保留的改动**：
+  1. 问题 1（KI-853 复发）真修法：`R3REnsureCouplePair()` 的"踢一脚"在库内跳过（`coupler->track != TRACK_BIT_DEPOT && !IsRailDepotTile(coupler->tile)`）。
+  2. 问题 2（站台出站信号异常置绿 / 挂接向南小位移）：`R3RReleaseChainReservations()` 普通轨改用 `UnreserveRailTrackdir()` 复位 PBS 信号红；`_r3r_respacing` 仅重排期间屏蔽 `ChooseTrainTrack`/`TrainController` 的订路/信号/清预留/进站/卡住副作用；`ChooseTrainTrack` 的 `OT_GOTO_COUPLE` R-544-A 复位守卫。
+  3. 问题 3（v1.1.4alpha 旧崩溃存档再次崩溃）：`src\sl\vehicle_sl.cpp` 读档按 OrderList 重建共享环并每表只 `Initialize()` 一次。
+- **本次回退的失败尝试（问题 1 的旧修法）**：删除 `R3RCoupleRouteBookingRefused()` 统一闸门；`CheckNextTrainTile()` 恢复第 623 轮两门判据；`TryLongReserveChooseTrainTrackFromReservationEnd()` 去掉闸门；`ChooseTrainTrack()` 的 `r3r_nobook` 仅保留 `_r3r_respacing`；`R3RCouplePrepBlocksMovement()` 恢复 HEAD（删除 §9 库格放行块与 here==0 变更）；清理已回退改动残留注释。§8 三处与首版库内豁免删除已在 §9 回退。
+- **回归检查**：问题 1 修复只影响"配对锁建立当 tick 且车在库内"；库外列车、手动停止车、库内正常出库（`CheckTrainStayInDepot()` 自行完成）与站台等待区起步路径均不变。`_r3r_respacing` 唯一调用点是 `Couple()` 后补缝。R-544-A 只作用于 `OT_GOTO_COUPLE`。`vehicle_sl.cpp` 对健康共享环保持原环序并等效只调一次 `Initialize()`，仅修复坏环/脱环持有者（旧机制 borrowed 脱环持有者不入环）。未碰 `.h`、未改存档格式。
+- **构建**：`ninja -C build -j2 openttd.exe`，`[3/3] Linking`，`NINJA_RC=0`，0 error/0 warning，`build\openttd.exe` 2026-12-24 15:51:56（53 623 296 B）。发布树未编。
+- **状态**：已实现 + 已编译（内测树）+ 玩家对问题 1 修复确认生效；已提交。备忘 `R3R_round626_stuck_depot_signal_crash_memo.md` §11。
