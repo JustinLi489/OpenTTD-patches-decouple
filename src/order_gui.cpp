@@ -1726,6 +1726,12 @@ void DrawOrderString(const Vehicle *v, const Order *order, int order_index, int 
 			const VehicleOrderID prep_user = R3RCouplePrepAnchorUser(list, static_cast<VehicleOrderID>(order_index));
 			if (prep_user != INVALID_VEH_ORDER_ID) {
 				AppendStringInPlace(line, STR_ORDER_R3R_PREP_FOR_COUPLE_SUFFIX, prep_user + 1);
+				/* R3R (第 623 轮, KI-852): 锚点行同样显示它提前继承的临时挂接分组
+				 * （属性属于未来那条挂接命令；窗口内该身份已生效）。 */
+				const Order *const prep_order = list->GetOrderAt(prep_user);
+				if (R3RHasTemporaryCoupleGroup(prep_order)) {
+					AppendStringInPlace(line, STR_ORDER_COUPLE_TEMP_GROUP_SUFFIX, CoupleTempGroupLabel(prep_order));
+				}
 			}
 		}
 	}

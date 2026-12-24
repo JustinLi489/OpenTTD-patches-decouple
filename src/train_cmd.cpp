@@ -823,6 +823,9 @@ int GetTileMarginInFrontOfTrain(const Train *v, int x_pos, int y_pos)
 static const Order *R3RCouplePrepWindowOrder(const Train *v, bool *at_anchor, const Order **anchor_order, uint *here_out = nullptr);
 static bool R3RCouplePrepAtWaypointAnchor(const Train *v);
 static bool R3RCouplePrepStationHold(const Train *v);
+/* R3R (第 623 轮, KI-853): 前向声明，供 CheckNextTrainTile() 直接补 R3R 路线闸门用。 */
+static bool R3RIsParkedWaiting(Train *consist, const char **reason);
+static bool R3RShouldActAsWaitingForCouple(const Train *v);
 
 /**
  * R3R: Does this train have to stop with its front at the waypoint it is
@@ -9881,6 +9884,10 @@ static int R3RRespaceChainAfterEdit(Train *head, const char *tag)
 	return moved + stretched;
 }
 
+/* R3R (第 624 轮, KI-854): 定义在文件后段（见 R3RChainAllWagonsSegmented），
+ * 这里先声明，供 R3RChainCanStillDecouple() / R3RAdvanceAfterDecouple() 使用。 */
+static bool R3RChainAllWagonsSegmented(const Train *t);
+
 /**
  * R3R: does the train carry a real wagon behind its head? That is the native
  * "locomotive + wagons" shape the decouple fallback may still split; a train
@@ -9922,6 +9929,27 @@ static bool R3RHasWagonBehindEngine(const Train *v)
  * @param v Train whose order index is stepped forward.
  * @return Number of orders stepped over (0 = the index was left untouched).
  */
+/**
+ * R3R (第 624 轮, KI-854): 这半条链此刻是否还能再触发一次 DECOUPLE？
+ *
+ * 判据与解挂闸门里的 `nothing_to_release || non_segment_chain` 逐字同源：
+ *  - 非段链（第 429 轮 KI-624：直接跳过该命令）⇒ 不能触发；
+ *  - 除链头段之外没有别的段，且不是"发动机 + 未分段车厢"的原生可解形态 ⇒ 无物可解。
+ * 供 R3RAdvanceAfterDecouple() 判断"解挂后的落点 DECOUPLE 该不该跨过"：
+ * 能触发时绝不跨（连续多条解挂的每条都要独立求值，见第 186 轮续玩家拍板 ④）。
+ * @param v 半条链的链头。
+ * @return true 表示该链还能触发 DECOUPLE。
+ */
+static bool R3RChainCanStillDecouple(Train *v)
+{
+	if (v == nullptr) return false;
+	if (!R3RChainAllWagonsSegmented(v)) return false;
+	const bool nothing_to_release =
+			GetSegmentHeadFromRear(v, 1) == nullptr &&
+			!(v->IsEngine() && !R3RIsCarOnlyFormation(v) && R3RHasWagonBehindEngine(v));
+	return !nothing_to_release;
+}
+
 static uint R3RSkipUnfireableDecoupleOrder(Train *v)
 {
 	if (v->GetNumOrders() == 0) return 0;
@@ -9963,8 +9991,14 @@ static uint R3RSkipUnfireableDecoupleOrder(Train *v)
  *    wagon, the locomotive picking its consist up), and re-running it would lock
  *    the index on the order forever.
  *
- * Both halves then run R3RSkipUnfireableDecoupleOrder(): whoever is alone cannot
- * fire a DECOUPLE any more, and resting on one is the known stranding shape.
+ * Both halves then step over a DECOUPLE they land on only when the half really
+ * cannot fire a decouple any more (R3RChainCanStillDecouple(); whoever is alone
+ * cannot fire a DECOUPLE and resting on one is the known stranding shape).
+ * A half which can still decouple keeps the index on the DECOUPLE: consecutive
+ * DECOUPLE orders are each evaluated independently (player ruling of round 186,
+ * point A). R3R (第 624 轮, KI-854): unconditionally calling
+ * R3RSkipUnfireableDecoupleOrder() here swallowed the second DECOUPLE of a
+ * "two decouple orders in a row" schedule and only one decouple happened.
  *
  * @param half The chain head of the half to advance.
  * @param driving_orders The schedule the merged consist was running.
@@ -10009,7 +10043,15 @@ static void R3RAdvanceAfterDecouple(Train *half, OrderList *driving_orders, Vehi
 			}
 		}
 	}
-	R3RSkipUnfireableDecoupleOrder(half);
+	/* R3R (第 624 轮, KI-854): 只有这半条链确实再也无法触发解挂时才把落点跨过
+	 * DECOUPLE。以前无条件调用会把「连续多条解挂」里紧跟其后的第二条也一起吃掉
+	 * （玩家报告「连续执行两次解挂命令，但实际上只会进行一次解挂动作」），
+	 * 违背第 186 轮续玩家拍板 ④「连续多条解挂 = 每条独立求值」。
+	 * 能触发时索引就停在 decouple_idx + 1（下一条 DECOUPLE），由下一 tick 的解挂
+	 * 闸门（当前 real 就是 OT_DECOUPLE ∧ 停稳在合法位置）独立求值。 */
+	if (!R3RChainCanStillDecouple(half)) {
+		R3RSkipUnfireableDecoupleOrder(half);
+	}
 	half->cur_timetable_order_index = half->cur_real_order_index;
 	/* The index moved: repaint the order window (the replaced Increment call did that too). */
 	InvalidateVehicleOrder(half, 0);
@@ -10984,6 +11026,79 @@ static std::vector<R3RArticRoleState> R3RCaptureArticRoles(Train *chain)
 }
 
 /**
+ * R3R (第 622 轮, KI-851): 车辆当前是否挂在一张原生共享排程的环上
+ * (`AddToShared()` 建立的 previous_shared/next_shared 链，含单成员环)。
+ */
+static bool R3RIsOnSharedOrderRing(const Vehicle *v)
+{
+	return v->orders != nullptr &&
+			(v->PreviousShared() != nullptr || v->NextShared() != nullptr ||
+			 v->orders->GetFirstSharedVehicle() == v);
+}
+
+/**
+ * R3R (第 622 轮, KI-851): 把 @p from 在共享环里的**槽位**交给 @p to，不新建/不销毁表。
+ *
+ * 调用前置条件：@p from 确实在它 `orders` 的环上，@p to 的环链接为空。
+ * 做法是先 `to->AddToShared(from)` 插在 from 之后，再让 from 离环；from 位于
+ * 环首/环中/环尾/唯一成员四种情形下 to 都会精确接替它的位置，`first_shared`
+ * 与 `num_vehicles` 由既有接口自动维护。
+ */
+static void R3RTransferSharedRingSlot(Vehicle *from, Vehicle *to)
+{
+	to->AddToShared(from);
+	from->RemoveFromShared();
+}
+
+/**
+ * R3R (第 622 轮, KI-851): 交换两辆车的 `orders`，同时交换原生共享排程的环槽位。
+ *
+ * 崩溃现场（crash-20261223T151230Z / 154600Z.log，参数 `0x0, 0x<表>`）：
+ * 克隆时选了「共享排程」的列车（`CmdCloneVehicle(share_orders=true)` ⇒ `CO_SHARE`）
+ * 是原生共享环成员；库内单组反序 / 折叠修正换段头时 `R3RRelocateFrontIdentity()`
+ * 与 `R3RMoveSegmentOwner()` 直接 `std::swap(a->orders, b->orders)`，旧持有者仍
+ * 留在环上而 `orders` 变成另一节车的（通常是 nullptr）⇒ 下一次
+ * `OrderList::DebugCheckSanity()` 在 `v->orders == this` 断言。
+ * 这里把「环槽位」视作随排程指针一起交接：交换前先把仍在环上的旧持有者的位置
+ * 让给接手者，再换指针。
+ */
+static void R3RSwapOrdersKeepingSharedRing(Vehicle *a, Vehicle *b)
+{
+	if (a == b) return;
+	const bool a_ring = R3RIsOnSharedOrderRing(a);
+	const bool b_ring = R3RIsOnSharedOrderRing(b);
+	if (a_ring && !b_ring) {
+		R3RTransferSharedRingSlot(a, b);
+	} else if (!a_ring && b_ring) {
+		R3RTransferSharedRingSlot(b, a);
+	} else if (a_ring && b_ring) {
+		/* 拆分 a 是否在环上还有邻居（决定 detach 后表是否仍有人）。 */
+		const bool a_has_other = a->PreviousShared() != nullptr || a->NextShared() != nullptr ||
+				a->orders->GetFirstSharedVehicle() != a;
+		const bool b_has_other = b->PreviousShared() != nullptr || b->NextShared() != nullptr ||
+				b->orders->GetFirstSharedVehicle() != b;
+		if (a_has_other) {
+			/* 先摘 a（a 的表仍有人），再把 b 的环槽位交给空闲的 a，最后把 b 接进 a 原表。 */
+			OrderList *const a_ol = a->orders;
+			a->RemoveFromShared();
+			R3RTransferSharedRingSlot(b, a);
+			b->AddToShared(a_ol->GetFirstSharedVehicle());
+		} else if (b_has_other) {
+			/* 与上对称。 */
+			OrderList *const b_ol = b->orders;
+			b->RemoveFromShared();
+			R3RTransferSharedRingSlot(a, b);
+			a->AddToShared(b_ol->GetFirstSharedVehicle());
+		} else {
+			/* 两张表当前各只有一辆车在环上：连续两次槽位交接（见 KI-851 备忘 §2.3）。 */
+			R3RTransferSharedRingSlot(a, b);
+			R3RTransferSharedRingSlot(b, a);
+		}
+	}
+	std::swap(a->orders, b->orders);
+}
+
+/**
  * R3R (KI-187): 把"段的身份/责任数据"从旧段头搬到新段头。
  *
  * 段的身份载体是段头(★ 车;链头段恒为链头):命令主人与段优先级都定义在
@@ -11016,8 +11131,10 @@ static void R3RMoveSegmentOwner(Train *from, Train *to)
 	/* 只有"旧段头确实带着责任"时才值得落一行,并且走边沿闸门(KI-14 口径):
 	 * 挂车死循环下每 tick 都会翻转+回滚,直写会刷屏。 */
 
-	/* 排程所有权(route A 借用制:主人保留自己的指针,链头只借用)。 */
-	std::swap(to->orders, from->orders);
+	/* 排程所有权(route A 借用制:主人保留自己的指针,链头只借用)。
+	 * R3R (第 622 轮, KI-851): 必须连同原生共享环槽位一起交接，否则旧段头
+	 * 留在环上而 orders 被换走（DebugCheckSanity `0x0, <表>` 断言）。 */
+	R3RSwapOrdersKeepingSharedRing(from, to);
 	std::swap(to->orders_backup, from->orders_backup);
 	std::swap(to->orders_backup_real_index, from->orders_backup_real_index);
 	std::swap(to->orders_backup_implicit_index, from->orders_backup_implicit_index);
@@ -11578,7 +11695,8 @@ static void R3RRelocateFrontIdentity(Train *from, Train *to, bool owner_moved_by
 	 * 用 swap 而非"搬走",在"to 空手接手"的正常情形与直搬等价,异常情形(两边都有表)
 	 * 也不丢表。 */
 	if (!owner_moved_by_flip) {
-		std::swap(to->orders, from->orders);
+		/* R3R (第 622 轮, KI-851): 共享排程环槽位随 orders 一起交接。 */
+		R3RSwapOrdersKeepingSharedRing(from, to);
 		std::swap(to->orders_backup, from->orders_backup);
 		std::swap(to->orders_backup_real_index, from->orders_backup_real_index);
 		std::swap(to->orders_backup_implicit_index, from->orders_backup_implicit_index);
@@ -14004,6 +14122,30 @@ static bool R3RCouplePrepBlocksMovement(const Train *v)
 }
 
 /**
+ * R3R (第 623 轮, KI-853): 移动闸门（速度清零）版的点 A 扣留判据。
+ *
+ * 与路线闸门 R3RCouplePrepBlocksMovement() 的唯一区别：站台锚点且车还在驶入站台时
+ * （here==0 且 cur_speed!=0）不扣速度。原写法在车头 tile 刚跨进锚点站台格那一刻就把
+ * cur_speed/subspeed/j 清零，抢在原生站台刹车（VehicleEnterTile_Station 的 x<stop 限速
+ * 与 x==stop 到达）之前把列车钉死在站台格边界；锚点紧邻车库时车体 sprite 还压在雨棚下
+ * 看不见、车库窗口又因 moving_front->track 已切回普通轨而不再列出它，正是玩家看到的
+ * "卡在车库亚空间传送门"。放行后原生站台停车标逻辑会把车停到站台；停稳后仍由
+ * R3RCouplePrepStationHold()（OT_LEAVESTATION 门）与 here==1 分支扣住等锁。
+ * 路线闸门保持逐字不变（仍按 tile 拒绝继续订路）。
+ */
+static bool R3RCouplePrepHoldsSpeed(const Train *v)
+{
+	if (!R3RCouplePrepBlocksMovement(v)) return false;
+	if (v->cur_speed == 0) return true;
+	bool at_anchor = false;
+	const Order *anchor = nullptr;
+	uint here = 0;
+	if (R3RCouplePrepWindowOrder(v, &at_anchor, &anchor, &here) == nullptr || anchor == nullptr) return true;
+	if (here == 0 && anchor->IsType(OT_GOTO_STATION)) return false;
+	return true;
+}
+
+/**
  * R3R (第 581 轮, C3/C4): the station order which is a preparation anchor must not
  * be left until the pair lock exists -- "进入等待配对状态一律扣住不给发车".
  * The train therefore keeps its OT_LEAVESTATION order and stands at the platform.
@@ -14104,8 +14246,10 @@ static bool R3RShouldWaitForCouplePair(const Train *v)
 		return v->track != TRACK_BIT_DEPOT;
 	}
 	/* R3R (第 581 轮, D8): 提前配对窗口内没有锁时同样不许起步 —— 这是"回滚到
-	 * 挂接命令之前的状态"的落地方式：不动订单索引，就地停住并继续扫描。 */
-	return R3RCouplePrepBlocksMovement(v);
+	 * 挂接命令之前的状态"的落地方式：不动订单索引，就地停住并继续扫描。
+	 * R3R (第 623 轮, KI-853): 站台锚点驶入站台途中的 here==0 交给原生站台刹车
+	 * （见 R3RCouplePrepHoldsSpeed()），不许在站台格边界硬清零速度。 */
+	return R3RCouplePrepHoldsSpeed(v);
 }
 
 /** R3R (第 277 轮, KI-437 / F-437-D): 等待区路点栅栏的进程内状态。
@@ -14956,6 +15100,15 @@ static void CheckNextTrainTile(Train *moving_front)
 	if (moving_front->track == TRACK_BIT_DEPOT) return;
 
 	Train *consist = moving_front->First();
+
+	/* R3R (第 623 轮, KI-853): 挂接/等待挂接在没有配对锁时不许在这条"提前铺一格预留"的
+	 * 捷径上订路。CheckNextTrainTile() 直接调 ChooseTrainTrack()，绕过了
+	 * TryPathReserveWithResultFlags() 里的 R3R 路线闸门；现场：车站等待分配的列车领到
+	 * 以"前往车站挂接"开头的池表，本 tick current_order 从 OT_NOTHING 变成 GOTO_COUPLE、
+	 * valid_order 仍为 false ⇒ TrainLocoHandler 末尾调到这里 ⇒ ChooseTrainTrack 的挂接
+	 * 寻路因无快照失败、普通寻路兜底按 dest_tile 把预留铺出车站。 */
+	const char *r3r_ctt_reason = nullptr;
+	if (R3RIsParkedWaiting(consist, &r3r_ctt_reason) || R3RShouldActAsWaitingForCouple(consist)) return;
 
 	/* Exit if we are currently in a waiting order */
 	if (consist->current_order.IsType(OT_WAITING)) return;
@@ -15884,6 +16037,13 @@ struct R3RMovingBlockState {
 	Trackdir  td;
 };
 static std::map<uint32_t, R3RMovingBlockState> _r3r_moving_block;
+
+/* R3R (第 625 轮, KI-855): 挂接机车前瞻重建节流表（键 = 链头索引，值 = 上次重建的 tick；
+ * 0 = 从未）。原先是 `TrainLocoHandler()` 内的函数级 static；它跨 tick 决定"本 tick 是否
+ * 重建 lookahead"（真实制动 + 挂接订单 + lookahead 为空时，每车 32 tick 至多重建一次）。
+ * lookahead 的有无会改变限速分支；中途加入的客户端从空表开始会立刻重建，而服务端可能
+ * 仍在节流窗口内跳过 ⇒ 两端限速/制动分叉。提升到文件级以接入 R3DS 存读与同步校验和。 */
+static std::unordered_map<uint32_t, uint32_t> _r3r_la_rebuild_tick;
 
 /**
  * R3R (第 564 轮, KI-782): 本车的移动闭塞预留是否已经"不够长"、该续订了。
@@ -20221,6 +20381,16 @@ enum R3RDesyncStateKind : uint8_t {
 	 * 校验和：否则中途加入的客户端读档后表为空，下一站会把服务端已记录的订单清掉
 	 * 再重写，两端订单表/索引分叉。 */
 	R3RDSK_RECOUPLE_RANGE_PREPARED = 20, ///< key = OrderList index; recouple-run range has started its trip record
+	/* R3R (第 625 轮, KI-855): 耦合寻路节流表 `_r3r_couple_scan_state`（yapf_rail.cpp）。
+	 * key = 车辆索引，tick = 上次空搜索的 tick，b = holding。它决定本 tick 是否跳过耦合寻路
+	 * （跳过 ⇒ 上层保持现状；不跳过且搜索失败 ⇒ 撤预留/标 stuck/降级普通寻路），
+	 * 中途加入或读档后若从空表开始会与服务端分叉，必须存读并进校验和。 */
+	R3RDSK_COUPLE_SCAN_STATE      = 21, ///< key = vehicle, tick = empty_tick, b = holding
+	/* R3R (第 625 轮, KI-855): 挂接机车前瞻重建节流表 `_r3r_la_rebuild_tick`。
+	 * key = 链头索引，tick = 上次重建 lookahead 的 tick（0 = 从未）。真实制动 + 挂接订单 +
+	 * lookahead 为空时决定本 tick 是否重建前瞻；两端一个重建一个跳过会让 lookahead
+	 * 存在性/限速分支分叉。 */
+	R3RDSK_LA_REBUILD_TICK        = 22, ///< key = head vehicle, tick = last lookahead rebuild tick
 };
 
 static constexpr uint32_t R3R_ROUTE_PLAN_HEADER = 0xFFFFFFFFu;
@@ -20275,6 +20445,12 @@ static const NamedSaveLoad _r3r_desync_state_desc[] = {
 /* R3R (第 557 轮, M3): L1 轨迹层的读写端在 yapf_rail.cpp，同样用手写 extern
  * （沿用本文件既有的跨文件通信做法，见 yapf_rail.cpp 上方那段说明）。 */
 extern void R3RRoutePlanClear();
+/* R3R (第 625 轮, KI-855): 耦合寻路节流表的读写端同样在 yapf_rail.cpp。 */
+extern void R3RCoupleScanStateClear();
+extern size_t R3RCoupleScanStateCount();
+extern bool R3RCoupleScanStateAt(size_t index, uint32_t *veh, uint64_t *empty_tick, bool *holding);
+extern void R3RCoupleScanStateLoad(uint32_t veh, uint64_t empty_tick, bool holding);
+extern void R3RCoupleScanStatePruneNonHead();
 extern size_t R3RRoutePlanCount();
 extern bool R3RRoutePlanAt(size_t index, uint32_t *veh);
 extern bool R3RRoutePlanGetDest(uint32_t veh, uint32_t *dest);
@@ -20327,6 +20503,10 @@ void R3RSessionStateReset()
 	_r3r_couple_partial_reserve.clear();
 	_r3r_loop_memo.clear();
 	_r3r_moving_block.clear();
+	/* R3R (第 625 轮, KI-855): 耦合寻路节流表（yapf_rail.cpp）与挂接前瞻重建节流表
+	 * 都是跨 tick 会话态，已纳入 R3DS（kind 21/22）、读档前必须清空。 */
+	R3RCoupleScanStateClear();
+	_r3r_la_rebuild_tick.clear();
 	R3RRoutePlanClear();
 	/* R3R (第 560 轮, M6, D13): 既有答案本现在随存档走，读档前必须清空 ——
 	 * 否则同进程换档时，上一局残留的行会与读回来的行混在一起。 */
@@ -20441,6 +20621,16 @@ static void R3RPruneNonHeadSessionRows()
 			uint32_t veh = 0;
 			if (!R3RRoutePlanAt(j, &veh)) break;
 			if (not_head(VehicleID((uint16_t)veh))) R3RRoutePlanDrop(VehicleID((uint16_t)veh), "not-head");
+		}
+	}
+	/* R3R (第 625 轮, KI-855): 耦合寻路节流表（键 = 车辆）与挂接前瞻重建节流表（键 = 链头）
+	 * 同属跨 tick 会话态，两端按同一条判据、同一时机清理。 */
+	R3RCoupleScanStatePruneNonHead();
+	for (auto it = _r3r_la_rebuild_tick.begin(); it != _r3r_la_rebuild_tick.end(); ) {
+		if (not_head(VehicleID((uint16_t)it->first))) {
+			it = _r3r_la_rebuild_tick.erase(it);
+		} else {
+			++it;
 		}
 	}
 }
@@ -20741,6 +20931,26 @@ void Save_R3DS()
 		R3RAppendDesyncRow(slt, i, R3RDSK_RECOUPLE_RANGE_PREPARED, (uint32_t)k);
 	}
 
+	/* kind 21：耦合寻路节流表（第 625 轮, KI-855）。std::map 键序确定。 */
+	for (size_t j = 0; j < R3RCoupleScanStateCount(); j++) {
+		uint32_t veh = 0;
+		uint64_t empty_tick = 0;
+		bool holding = false;
+		if (!R3RCoupleScanStateAt(j, &veh, &empty_tick, &holding)) break;
+		R3RAppendDesyncRow(slt, i, R3RDSK_COUPLE_SCAN_STATE, veh, 0, holding ? 1u : 0u, 0, empty_tick);
+	}
+
+	/* kind 22：挂接机车前瞻重建节流表（第 625 轮, KI-855）。unordered_map 先收集 key 排序。 */
+	{
+		std::vector<uint32_t> la_keys;
+		la_keys.reserve(_r3r_la_rebuild_tick.size());
+		for (const auto &kv : _r3r_la_rebuild_tick) la_keys.push_back(kv.first);
+		std::sort(la_keys.begin(), la_keys.end());
+		for (const uint32_t k : la_keys) {
+			R3RAppendDesyncRow(slt, i, R3RDSK_LA_REBUILD_TICK, k, 0, 0, 0, (uint64_t)_r3r_la_rebuild_tick[k]);
+		}
+	}
+
 	/* R3R (第 537 轮续, L-11): 体检 —— 凡是被写进存档、却不在校验和视野里的 kind，
 	 * 都是"两端分叉但检不出"的候选。只在联机时有意义：单机 `UpdateStateChecksum()`
 	 * 整个函数早退，`_r3r_checksum_kinds` 恒 0，那样会把所有 kind 都算成缺失。
@@ -20898,6 +21108,16 @@ void Load_R3DS()
 				/* R3R (第 621 轮): key = OrderList 池编号。读档即恢复该排程已开始
 				 * 记录重连运行行程的状态，下一站只在区间里追加，不再清空旧记录。 */
 				_r3r_recouple_range_prepared.insert((uint64_t)rec.key);
+				break;
+
+			case R3RDSK_COUPLE_SCAN_STATE:
+				/* R3R (第 625 轮, KI-855): key = 车辆索引，tick = empty_tick，b = holding。 */
+				R3RCoupleScanStateLoad(rec.key, (uint64_t)rec.tick, rec.b != 0);
+				break;
+
+			case R3RDSK_LA_REBUILD_TICK:
+				/* R3R (第 625 轮, KI-855): key = 链头索引，tick = 上次重建 tick。 */
+				_r3r_la_rebuild_tick[rec.key] = (uint32_t)rec.tick;
 				break;
 
 			default:
@@ -21128,7 +21348,9 @@ void R3RUpdateStateChecksum()
 			| (1u << (uint32_t)R3RDSK_COUPLE_PARTIAL_RESERVE)
 			| (1u << (uint32_t)R3RDSK_LOOP_MEMO)
 			| (1u << (uint32_t)R3RDSK_MOVING_BLOCK)
-			| (1u << (uint32_t)R3RDSK_RECOUPLE_RANGE_PREPARED);
+			| (1u << (uint32_t)R3RDSK_RECOUPLE_RANGE_PREPARED)
+			| (1u << (uint32_t)R3RDSK_COUPLE_SCAN_STATE)
+			| (1u << (uint32_t)R3RDSK_LA_REBUILD_TICK);
 	/* R3R (第 565 轮, KI-783): **`R3RDSK_ROUTE_PLAN`(18) 与 `R3RDSK_ANSWER_BOOK`(19)
 	 * 刻意不在这里**。
 	 *
@@ -21265,6 +21487,28 @@ void R3RUpdateStateChecksum()
 	 * 直接改变模拟状态，必须进校验和。btree_set 有序遍历即可。 */
 	for (const uint64_t k : _r3r_recouple_range_prepared) {
 		UpdateStateChecksum((k << 8) ^ 0x32);
+	}
+	/* R3R (第 625 轮, KI-855): 耦合寻路节流表决定本 tick 是否真的跑耦合寻路
+	 * （跳过 ⇒ 保持现状；真搜失败 ⇒ 撤预留/标 stuck），必须进校验和。
+	 * std::map 按车辆索引有序，直接按下标遍历即确定顺序。 */
+	for (size_t j = 0; j < R3RCoupleScanStateCount(); j++) {
+		uint32_t veh = 0;
+		uint64_t empty_tick = 0;
+		bool holding = false;
+		if (!R3RCoupleScanStateAt(j, &veh, &empty_tick, &holding)) break;
+		UpdateStateChecksum(((uint64_t)veh << 40) ^ ((uint64_t)holding << 32) ^
+				(empty_tick & 0xFFFFFFFFULL) ^ 0x33);
+	}
+	/* R3R (第 625 轮, KI-855): 挂接机车前瞻重建节流表影响 lookahead 存在性/限速分支，
+	 * 必须进校验和。unordered_map 先收集 key 排序再遍历。 */
+	{
+		std::vector<uint32_t> la_keys;
+		la_keys.reserve(_r3r_la_rebuild_tick.size());
+		for (const auto &kv : _r3r_la_rebuild_tick) la_keys.push_back(kv.first);
+		std::sort(la_keys.begin(), la_keys.end());
+		for (const uint32_t k : la_keys) {
+			UpdateStateChecksum(((uint64_t)k << 40) ^ (uint64_t)_r3r_la_rebuild_tick[k] ^ 0x34);
+		}
 	}
 	for (const VehicleID id : _r3r_couple_autoreserve)   UpdateStateChecksum(((uint64_t)id.base() << 8) ^ 0x14);
 	for (const auto &kv : _r3r_couple_commit_fail) {
@@ -21802,6 +22046,9 @@ void R3RWriteDesyncSummary(std::string &out)
 	/* R3R (第 560 轮, M6, D13): 既有答案本规模。它同样随存档走（D7），两端规模不一致
 	 * 就说明入档/读档路径有问题。 */
 	fmt::format_to(std::back_inserter(out), "  session: answer_book={}\n", R3RAnswerCount());
+	/* R3R (第 625 轮, KI-855): 耦合寻路节流表与挂接前瞻重建节流表的规模。 */
+	fmt::format_to(std::back_inserter(out), "  session: couple_scan={} la_rebuild_tick={}\n",
+			R3RCoupleScanStateCount(), _r3r_la_rebuild_tick.size());
 	{
 		size_t used = 0;
 		for (const auto &kv : _r3r_moving_block) {
@@ -25225,8 +25472,7 @@ static bool TrainLocoHandler(Train *consist, bool mode)
 		if (_settings_game.vehicle.train_braking_model == TBM_REALISTIC &&
 				consist->lookahead == nullptr && consist->cur_speed > 0 &&
 				consist->current_order.IsType(OT_GOTO_COUPLE) && !consist->current_order.GetCoupleIsDepot()) {
-			static std::unordered_map<uint32_t, uint32_t> r3r_la_rebuild_tick;
-			uint32_t &r3r_la_last = r3r_la_rebuild_tick[consist->index.base()];
+			uint32_t &r3r_la_last = _r3r_la_rebuild_tick[consist->index.base()];
 			if (r3r_la_last == 0 || (uint32_t)_tick_counter - r3r_la_last >= 32) {
 				r3r_la_last = (uint32_t)_tick_counter;
 				FillTrainReservationLookAhead(consist);

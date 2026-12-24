@@ -673,6 +673,42 @@ bool R3RCoupleAllowed(const Train *coupler, const Train *target)
 	return R3RCoupleAllowedIgnoringPair(coupler, target);
 }
 
+/**
+ * R3R (第 623 轮, KI-852): 提前配对窗口内链头"临时属于"的挂接分组。
+ *
+ * 窗口内列车跑的是锚点/中间命令（不是 OT_GOTO_COUPLE 本身），但配对扫描已经按
+ * 未来那条挂接命令（带合法锚点的 OT_GOTO_COUPLE）的目的地与临时分组在找对象；
+ * 显示/身份读取也应继承同一条未来挂接命令的临时挂接分组。
+ * 判据与 train_cmd.cpp 的 R3RCouplePrepWindowOrder() 同构：
+ * here = (cur - anchor + num) % num < span = (couple - anchor + num) % num（含锚点本身）。
+ */
+static CoupleGroupID R3RGetCouplePrepWindowTempGroup(const Train *head)
+{
+	const OrderList *const ol = head->GetEffectiveOrders();
+	if (ol == nullptr) return INVALID_COUPLE_GROUP;
+	const uint num = ol->GetNumOrders();
+	if (num < 2) return INVALID_COUPLE_GROUP;
+	const uint cur = head->cur_real_order_index;
+	if (cur >= num) return INVALID_COUPLE_GROUP;
+
+	for (uint step = 1; step < num; step++) {
+		const VehicleOrderID cidx = static_cast<VehicleOrderID>((cur + step) % num);
+		const Order *const couple = ol->GetOrderAt(cidx);
+		if (couple == nullptr || !couple->IsType(OT_GOTO_COUPLE)) continue;
+		if (!couple->HasCouplePrepAnchor()) continue;
+		if (!R3RCouplePrepAnchorValid(ol, cidx)) continue;
+
+		const uint anchor = couple->GetCouplePrepAnchor();
+		const uint span = (cidx + num - anchor) % num;
+		const uint here = (cur + num - anchor) % num;
+		if (here < span) {
+			const CoupleGroupID group = couple->GetCoupleTempGroup();
+			return R3RIsValidCoupleGroup(group) ? group : INVALID_COUPLE_GROUP;
+		}
+	}
+	return INVALID_COUPLE_GROUP;
+}
+
 CoupleGroupID R3RGetTempCoupleGroup(const Train *v)
 {
 	if (v == nullptr) return INVALID_COUPLE_GROUP;
@@ -705,7 +741,15 @@ CoupleGroupID R3RGetTempCoupleGroup(const Train *v)
 	if (couple_order == nullptr && (head->current_order.IsType(OT_GOTO_COUPLE) || head->current_order.IsType(OT_WAIT_COUPLE))) {
 		couple_order = &head->current_order;
 	}
-	if (couple_order == nullptr) return INVALID_COUPLE_GROUP;
+	if (couple_order == nullptr) {
+		/* R3R (第 623 轮, KI-852): 提前配对窗口内继承未来挂接命令的临时挂接分组。
+		 * 当前条本身不是挂接/等待挂接时（锚点或中间命令）才回落到窗口。 */
+		const Order *const cur_list_order = (ol != nullptr) ? ol->GetOrderAt(head->cur_real_order_index) : nullptr;
+		const bool on_couple_order = head->current_order.IsType(OT_GOTO_COUPLE) || head->current_order.IsType(OT_WAIT_COUPLE) ||
+				(cur_list_order != nullptr && (cur_list_order->IsType(OT_GOTO_COUPLE) || cur_list_order->IsType(OT_WAIT_COUPLE)));
+		if (!on_couple_order) return R3RGetCouplePrepWindowTempGroup(head);
+		return INVALID_COUPLE_GROUP;
+	}
 
 	/* A group the order names but which no longer exists counts as "none". */
 	const CoupleGroupID group = couple_order->GetCoupleTempGroup();

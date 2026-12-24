@@ -2896,6 +2896,58 @@ static void R3RCoupleScanResult(const Train *v, bool found)
 	}
 }
 
+/*
+ * R3R (第 625 轮, KI-855): 耦合寻路节流表（`_r3r_couple_scan_state`）的跨文件接口。
+ *
+ * 这张表是**跨 tick 会话态**：它决定 `YapfTrainCoupleChooseTrack()` 本 tick 是直接返回
+ * `INVALID_TRACK`（节流跳过）还是真的搜索。跳过时上层 `ChooseTrainTrack` 保持现状
+ * （不撤预留、不标 stuck、不降级普通寻路）；未跳过而搜索失败时会
+ * `FreeTrainTrackReservation() + MarkTrainAsStuck()` 或降级普通寻路。
+ * 中途加入的客户端 / 读档后该表为空，服务端在 8 tick 窗口内可能仍 `holding=true`
+ * ⇒ 两端对预留/stuck 的处理分叉。因此必须随 R3DS 存读、进同步校验和、读档清空。
+ *
+ * 接口用普通类型（veh/empty_tick/holding）避免跨 TU 暴露结构体；不改 .h（手写 extern
+ * 声明沿用本文件与 train_cmd.cpp 既有的跨文件通信做法）。
+ */
+void R3RCoupleScanStateClear()
+{
+	_r3r_couple_scan_state.clear();
+	_r3r_couple_skipped_tick.clear();
+}
+
+size_t R3RCoupleScanStateCount()
+{
+	return _r3r_couple_scan_state.size();
+}
+
+bool R3RCoupleScanStateAt(size_t index, uint32_t *veh, uint64_t *empty_tick, bool *holding)
+{
+	auto it = _r3r_couple_scan_state.begin();
+	for (size_t k = 0; k < index && it != _r3r_couple_scan_state.end(); k++) ++it;
+	if (it == _r3r_couple_scan_state.end()) return false;
+	if (veh != nullptr) *veh = (uint32_t)it->first;
+	if (empty_tick != nullptr) *empty_tick = it->second.empty_tick;
+	if (holding != nullptr) *holding = it->second.holding;
+	return true;
+}
+
+void R3RCoupleScanStateLoad(uint32_t veh, uint64_t empty_tick, bool holding)
+{
+	_r3r_couple_scan_state[(int)veh] = R3RCoupleScanState{empty_tick, holding};
+}
+
+void R3RCoupleScanStatePruneNonHead()
+{
+	for (auto it = _r3r_couple_scan_state.begin(); it != _r3r_couple_scan_state.end(); ) {
+		const Vehicle *const v = Vehicle::GetIfValid(VehicleID((uint16_t)it->first));
+		if (v == nullptr || v->First() != v) {
+			it = _r3r_couple_scan_state.erase(it);
+		} else {
+			++it;
+		}
+	}
+}
+
 /**
  * Find the track to take when approaching a waiting consist to couple with.
  * @param v The train to find a track for.

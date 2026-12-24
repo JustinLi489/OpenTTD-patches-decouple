@@ -35193,3 +35193,163 @@ tick 探针不会触发；要么用 `R3R_UNPAUSE` 这类开关，要么让玩家
   `zipfile.testzip()` OK、反斜杠 0 条、包内 exe md5 与 `build-release/openttd.exe` 一致；
   临时目录 `_pkg_v114` 已清理；发行记录 `R3R_release_v1.1.4_memo.md`（本地、gitignored）。
 - **未做**：未推送 `origin`；未运行 exe 冒烟（GUI 需人工启动）；内测树仍为第 621 轮构建版。
+
+## 第 622 轮：v1.1.4 崩溃（order_cmd.cpp:1274 `v->orders == this`，参数 0x0）与 v1.1.3 联机不同步（TILE/VEH_SHIP, seed）（2026-12-24，调查中）
+
+- **玩家报告**：v1.1.4 补丁包产出新的崩溃日志与联机不同步日志，已迁移到 C盘 文档\OpenTTD。
+- **崩溃取证（已落盘）**：`crash-20261223T151230Z.log` 与 `crash-20261223T154600Z.log`
+  两次在同一断言崩溃：`Assertion failed at line 1274 of src\order_cmd.cpp: v->orders == this`，
+  参数 `0x0, <表指针>`（即环上某车 `v->orders == nullptr`），`Within context: 0: CheckCaches: FFFF`；
+  均为 `R3R-v1.1.4`、`Network: server`、`Video driver: dedicated`、dedicated server 带 `WITH_ASSERT`；
+  第二次是载入紧急存档 `crash-20261223T151230Z.sav` 后约 34 分钟复现。`crash-20261223T151225Z.log`
+  为 5 秒前的 `Non-main thread (ottd:game)` 无栈报告（待判是否同源）。
+- **不同步取证（已落盘）**：6 份 `desync-client-20261221T23*.log`（v1.1.3，客户端+服务端成对），
+  服务端 `Desync subframe mismatch: <frame>, TILE, seed`（5 份）或 `<frame>, VEH_SHIP, seed`（1 份）；
+  由 `network_server.cpp:1478-1481` 可知仅 `_random.state[0]` 不同、`_state_checksum.state` 相同；
+  客户端与服务端 `R3R state:` 逐车/逐 session 行完全一致（仅 depot-edit trace 一段差）。
+  `desync-client-20261223T154552Z.log` 为 0 字节（v1.1.4）。
+- **猜测根因（待验证）**：
+  - 崩溃 = 某 R3R 路径把车留在共享环（`first_shared/next_shared`）上却把 `v->orders` 置空，
+    或清 `orders` 前漏 `RemoveFromShared()`；
+  - 不同步 = 客户端与服务端 `_random.state[0]` 消耗次数/位置不一致（TILE 事件处显形），
+    需查 R3R `Random()/RandomRange()/Chance16` 调用与客户端专属路径/非确定遍历。
+- 状态：调查中。备忘 `R3R_v114_crash_desync_round622_memo.md`。
+
+### 第 622 轮 · **KI-851：原生共享排程环 × R3R 段头换主 —— `OrderList::DebugCheckSanity` 以 `0x0, <表>` 断言崩溃（已定位，已实现，已编译）**
+
+- **现场**：`crash-20261223T151230Z.log` 与 `crash-20261223T154600Z.log`（v1.1.4 发行版、专用服务器、
+  `WITH_ASSERT`）：`Assertion failed at line 1274 of src\order_cmd.cpp: v->orders == this`，参数均为
+  `0x0, 0x<表指针>`；`Within context: 0: CheckCaches: FFFF`。第二次由紧急存档重启后复现。
+- **根因（已证实）**：命令日志 `crash-20261223T151230Z.log:340` 有
+  `CmdCloneVehicle | 350, true --> 385`（`share_orders=true` ⇒ `CO_SHARE`，385 与 350 进同一原生共享环），
+  随后 `1979-05-28 16,14` 有 `CmdReverseTrainDirection | 385, true`。`reverse_single_veh` 的铰接/打散组
+  反序在组首即链头时调 `R3RRelocateFrontIdentity(old_head, new_head, false, true)`；其 `!owner_moved_by_flip`
+  块 `std::swap(to->orders, from->orders)`（`train_cmd.cpp:11581`）直接换指针、**不维护共享环**
+  （`previous_shared/next_shared/first_shared/num_vehicles`）：385 留在环上而 `orders` 变成空，
+  new_head 指向共享表却不在环上。`R3RMoveSegmentOwner()`（`:11020`）有同款裸 swap。
+  关联既有未决登记 **KI-470**（修法 D × 原生共享调度交叉场景）；本轮是该交叉场景的首个崩溃实证。
+- **修法**：`src\train_cmd.cpp` 新增文件内 `R3RIsOnSharedOrderRing` /
+  `R3RTransferSharedRingSlot`（`AddToShared(oldOwner)` + `RemoveFromShared()`）/
+  `R3RSwapOrdersKeepingSharedRing`（单方在环 / 双方在环三序列），替换上述两处裸 `std::swap(orders)`。
+  只改 `src\train_cmd.cpp`，未碰 `.h`，不升存档版本。
+- **复测判据**：①同场景（克隆共享排程的铰接/打散组列车在库内单组反序换链头）不再崩溃，
+  `check_caches` 无 `v->orders == this`；②共享排程窗口成员数正确（原共享链仍含 new_head 与原伙伴）；
+  ③`CmdCloneVehicle(share_orders=true)` 的两列分别去挂车/折叠修正换链头后不崩；
+  ④负判据：非共享排程的库内反序换链头、折叠修正 `R3RMoveSegmentOwner` 行为与旧版逐字一致；
+  ⑤`crash-20261223T151230Z.sav` 读档后 `check_caches` 不再断言。
+- 状态：已实现 + 已编译（内测树）；游戏内复测待做。备忘 `R3R_v114_crash_desync_round622_memo.md`。
+- **落地补充（2026-12-24）**：另在 `src\sl\vehicle_sl.cpp` 的 `AfterLoadVehiclesPhase1()` 加读档修复：
+  对每张 OrderList 摘掉环上 `v->orders != ol` 的坏成员（先临时 `v->orders = ol` 让
+  `RemoveFromShared()` 记对账再恢复），让 `crash-20261223T151230Z.sav` 这类已带坏环的旧存档
+  加载后不再于后续 `CheckCaches` 断言。构建：沙箱 `reg.exe` 被拦导致 `vcvars64` 丢 SDK，手工补
+  `INCLUDE`/`LIB` 后 `ninja -C build -j 2 openttd`，`[5/5] Linking` + 补 vehicle_sl 后 `[3/3] Linking`，
+  `NINJA_RC=0`、错误 0、`read_lints` 0、`build\openttd.exe` 2026-12-24 09:37:12 / 53 547 008 B；
+  发布树未编。
+
+## 第 623 轮：提前配对不继承临时挂接分组 / 提前配对与前往挂接的副作用（2026-12-24，已实现，已编译，实测通过）
+
+- **玩家报告**（针对发行版 `R3R-v1.1.4`）：
+  1. 命令1为命令3的前往挂接「提前配对」时，命令1不继承命令3的临时挂接分组（或至少不显示）。
+  2. 例一：车库内出发，命令1=前往车站+为命令3提前配对（车站距车库几格/一个安全停车位），
+     命令2=路点，命令3=去另一车站挂接；列车铺了出库预留但卡在车库"亚空间传送门"
+     （库内库外均不可见），一直尝试配对不成功；取消提前配对即正常出库。
+     例二：车站等待调度分配，排程=1.前往车站挂接 2.…；未配对成功却仍把预留往外铺。
+- 状态：已定位 + 已实现 + 已编译（内测树），游戏内复测待做。备忘 `R3R_couple_prep_pair_round623_memo.md`。
+
+### 第 623 轮 · **KI-852：提前配对不继承/不显示未来挂接命令的临时挂接分组（已定位，已实现，已编译）**
+
+- 现象：命令1（锚点命令，如前往车站）为命令3（`OT_GOTO_COUPLE`）提前配对时，
+  命令1不继承命令3的临时挂接分组，订单/车辆详情/车辆列表等处不显示。
+- 根因（已证实）：`R3RGetTempCoupleGroup()`（`couple_group.cpp`）与详情页
+  `R3RDetailsTempCoupleGroupID()`（`vehicle_gui.cpp`）只读当前有效订单条/`current_order` 副本，
+  窗口内当前条是 `OT_GOTO_STATION` 等锚点命令，读不到未来挂接订单的临时组；订单列表
+  `DrawOrderString()`（`order_gui.cpp`）锚点行只显示"为命令N提前准备配对"后缀、不显示临时组后缀。
+  配对判定侧（`R3REnsureCouplePair` 传未来挂接订单给 3 参 `R3RCoupleAllowedIgnoringPair`）本来就读到了，
+  属显示/身份继承缺口。
+- 修法（仅 .cpp）：`couple_group.cpp` 新增文件内 `R3RGetCouplePrepWindowTempGroup()`
+  （与 `R3RCouplePrepWindowOrder` 同构：`here=(cur-anchor+num)%num < span`，含 `here==0`），
+  `R3RGetTempCoupleGroup()` 在非挂接/等待挂接当前条且当前条无有效临时组时回落读取；
+  `vehicle_gui.cpp` 的 `R3RDetailsTempCoupleGroupID()` 改为直接调用 `R3RGetTempCoupleGroup()`
+  （carrier 规则相同）；`order_gui.cpp` 锚点行在"为命令N提前准备配对"后追加
+  `STR_ORDER_COUPLE_TEMP_GROUP_SUFFIX`（当未来挂接订单带有效临时组）。
+- 复测判据：见备忘 §3.6 第 1 条。
+- 状态：已实现 + 已编译（内测树）；游戏内复测待做。备忘 `R3R_couple_prep_pair_round623_memo.md`。
+
+### 第 623 轮 · **KI-853：提前配对/前往挂接副作用 —— 未配对成功即移动/铺预留、车库出库卡"亚空间传送门"（已定位，已实现，已编译）**
+
+- 现象：见玩家例一/例二；共同点=列车尚未配对成功就铺了走的预留、脚先走。
+- 例一根因（已证实）：`R3RShouldWaitForCouplePair()` 在提前配对窗口内调
+  `R3RCouplePrepBlocksMovement()`；`here==0` 时只要移动前端 `tile` 属锚点站台格即返回 true，
+  `TrainLocoHandler` 当场 `cur_speed=0; j=0`。出库时 `CheckTrainStayInDepot()` 已把
+  `moving_front->track` 切回普通轨并清 `Hidden`，锚点站紧邻车库时车头 tile 一跨进站台格
+  就冻在站台格边界：车体仍在雨棚 sprite 下、车库窗口又因 track 非 `TRACK_BIT_DEPOT` 不再列出
+  = "卡在亚空间传送门、库内库外都看不到"，且状态因 `R3RTrainInCouplePrepWindow` 显示"等待配对车底"。
+  修法：新增文件内 `R3RCouplePrepHoldsSpeed()`，站台锚点 `here==0 && cur_speed!=0` 时放行速度闸门，
+  让原生站台停车标逻辑（`VehicleEnterTile_Station` 的 `x<stop` 限速/`x==stop` 到达 +
+  `R3RCouplePrepAtStationAnchor` 保证 ShouldStopAtStation 为真）把车停到站台；停稳后仍由
+  `R3RCouplePrepStationHold()`（OT_LEAVESTATION 门）与 `here==1` 分支扣住等锁。
+  路线闸门 `R3RCouplePrepBlocksMovement()` 未改。
+- 例二根因（已证实）：`TrainDispatchHandler()` 分配池表时 `current_order.Free()`；
+  同 tick `valid_order` 在 `ProcessOrders()` 前求值仍为 false，`ProcessOrders()` 装上
+  `OT_GOTO_COUPLE` 后 `TrainLocoHandler` 调 `CheckNextTrainTile()`；后者直接
+  `ChooseTrainTrack(..., CTTF_NONE)`，绕过 `TryPathReserveWithResultFlags()` 的 R3R 路线闸门
+  （`R3RIsParkedWaiting` 等）。`ChooseTrainTrack` 的挂接分支因无配对锁/快照失败后，
+  兜底普通 YAPF 按 `dest_tile`（`UpdateOrderDest` 写给 GOTO_COUPLE 的车站格）找到路并铺预留
+  = "没配对成功却把预留往外面铺设"。
+  修法：`CheckNextTrainTile()` 入口增加 `R3RIsParkedWaiting()` / `R3RShouldActAsWaitingForCouple()`
+  命中即 return（`train_cmd.cpp` 顶部加两个 static 前向声明）。
+- 构建：内测树 `ninja -C build -j 2 openttd.exe`，`[6/6] Linking`，`NINJA_RC=0`、错误/警告 0、
+  `read_lints` 0、`build\openttd.exe` 2026-12-24 11:22:53 / 53 549 056 B；发布树未编。
+- 复测判据：见备忘 §3.6 第 2/3/4 条。
+- 状态：已实现 + 已编译（内测树）；游戏内复测待做。备忘 `R3R_couple_prep_pair_round623_memo.md`。
+
+## 第 624 轮：连续两次解挂命令只执行一次解挂（2026-12-24，已实现，已编译）
+
+### 第 624 轮 · **KI-854：连续两条 OT_DECOUPLE 只发生一次解挂动作（已定位，已实现，已编译）**
+
+- **玩家报告**：「列车连续执行两次解挂命令，但实际上只会进行一次解挂动作。注意，你可能需要检查KI表有关事项，防止引入回归」。
+- 背景：第 623 轮（KI-852/KI-853）实测通过后提出。
+- **根因（已证实）**：`R3RAdvanceAfterDecouple()`（`src\train_cmd.cpp`）把保留 `driving_orders`
+  的那半索引设到 `decouple_idx + 1` 后**无条件**调用 `R3RSkipUnfireableDecoupleOrder(half)`；
+  后者遇 `OT_DECOUPLE` 就连续 `IncrementRealOrderIndex()` 直到非 DECOUPLE ⇒ 连续两条解挂时
+  第二条被当成"不可触发"一起跨过（只执行第一次解挂）。
+  违背第 186 轮续（2026-10-01，KI-281/KI-282）玩家拍板 ④「连续多条解挂 = 每条独立求值」。
+- **修法（仅 `src\train_cmd.cpp`）**：新增文件内 `R3RChainCanStillDecouple(Train*)`
+  （判据与解挂闸门 `nothing_to_release || non_segment_chain` 同源：非段链 ⇒ false；
+  `GetSegmentHeadFromRear(v,1)==nullptr && !(engine && !caronly && wagonBehind)` ⇒ false）；
+  `R3RAdvanceAfterDecouple()` 改为 `if (!R3RChainCanStillDecouple(half)) R3RSkipUnfireableDecoupleOrder(half);`
+  ⇒ 能触发的半链索引停在 `decouple_idx+1`（下一条 DECOUPLE），由下一 tick 解挂闸门
+  （当前 real 就是 `OT_DECOUPLE` ∧ 停稳合法位置）独立求值；不能触发时照旧跨过。
+  闸门本体、耦合落点 `COUPLE-SKIP-DECOUPLE`（KI-278）、非段链整段跳过（KI-624）、
+  空气区间跳过（KI-541）均未改。`R3RChainAllWagonsSegmented` 前向声明加在文件前部。
+- 构建：内测树 `ninja -C build -j 2 openttd.exe`，`[3/3] Linking`，`NINJA_RC=0`、错误/警告 0、
+  `read_lints` 0、`build\openttd.exe` 2026-12-24 12:02:41 / 53 549 056 B；发布树未编。
+- 复测判据：见备忘 §2.5（两次/三次连续解挂逐条解出；只剩一段/非段链仍跳过不僵死；
+  单条解挂、KI-278、KI-541 行为不变）。
+- 状态：已实现 + 已编译（内测树）；游戏内复测待做。备忘 `R3R_double_decouple_round624_memo.md`。
+
+## 第 625 轮：v1.1.4 之后改动的联机不同步审计（2026-12-24，已修 + 已编译）
+
+### 第 625 轮 · **KI-855：两张影响模拟的跨 tick 会话表未入 R3DS 存档/校验和（已修，已编译）**
+
+- **玩家要求**：「检查联机不同步的隐患并修复，然后编译版本号为 R3R-v1.1.4alpha 的发行版，然后打包」。
+- **新改动（第 622~624 轮）审计**：无新增不同步源（无新增随机数调用/存档字段/进程局部状态；
+  GUI 只读；共享排程环交接为确定性操作）。详见备忘 §2.1。
+- **发现（既有隐患，已修）**：
+  1. `_r3r_couple_scan_state`（`yapf_rail.cpp:2821`，键 = 车辆索引，值 `{empty_tick, holding}`）：
+     决定本 tick 是否跳过耦合寻路。跳过 ⇒ 上层保持现状；未跳过且搜索失败 ⇒
+     `FreeTrainTrackReservation + MarkTrainAsStuck` / 普通寻路降级。中途加入/读档后该表为空而
+     服务端在 8 tick 窗口内可能 `holding=true` ⇒ 预留/stuck 分叉。
+  2. `r3r_la_rebuild_tick`（`train_cmd.cpp` `TrainLocoHandler` 内函数级 static map，键 = 链头）：
+     真实制动 + 挂接订单 + `lookahead==nullptr` 时决定是否 `FillTrainReservationLookAhead()`
+     （32 tick 节流）；客户端空表会立刻重建而服务端跳过 ⇒ lookahead 存在性/限速分叉。
+- **修法（仅 .cpp，不升存档版本）**：新增 R3DS kind
+  `R3RDSK_COUPLE_SCAN_STATE = 21`（key=veh, tick=empty_tick, b=holding）与
+  `R3RDSK_LA_REBUILD_TICK = 22`（key=链头, tick=重建 tick）；`yapf_rail.cpp` 导出
+  `R3RCoupleScanStateClear/Count/At/Load/PruneNonHead`；`train_cmd.cpp` 提升
+  `_r3r_la_rebuild_tick` 为文件级，接入 `R3RSessionStateReset` / `R3RPruneNonHeadSessionRows` /
+  `Save_R3DS` / `Load_R3DS` / `R3RUpdateStateChecksum`（覆盖率位集与遍历）/ desync 摘要
+  `session: couple_scan=N la_rebuild_tick=N`。
+- 构建与打包见发行记录 `R3R_release_v1.1.4alpha_memo.md`。
+- 状态：已实现 + 已编译（内测树 + 发布树 `build-release`）；备忘
+  `R3R_mp_desync_audit_round625_memo.md`。

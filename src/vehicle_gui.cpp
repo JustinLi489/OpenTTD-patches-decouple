@@ -3516,31 +3516,10 @@ struct VehicleDetailsWindow : Window {
 	static CoupleGroupID R3RDetailsTempCoupleGroupID(const Vehicle *v)
 	{
 		if (v == nullptr || v->type != VehicleType::Train) return INVALID_COUPLE_GROUP;
-		const Train *head = Train::From(v->First());
-		if (head == nullptr) return INVALID_COUPLE_GROUP;
-
-		/* Same carrier lookup as R3RGetCoupleGroupCarrier(): walk back to the
-		 * segment front marker, defaulting to the chain head. */
-		const Train *self_carrier = head;
-		for (const Vehicle *p = v; p != nullptr; p = p->Previous()) {
-			const Train *tp = Train::From(p);
-			if (tp->IsSegmentFront()) { self_carrier = tp; break; }
-		}
-		if (self_carrier != head) return INVALID_COUPLE_GROUP;
-
-		auto read_order = [](const Order *o) -> CoupleGroupID {
-			if (o == nullptr) return INVALID_COUPLE_GROUP;
-			if (!o->IsType(OT_GOTO_COUPLE) && !o->IsType(OT_WAIT_COUPLE)) return INVALID_COUPLE_GROUP;
-			const CoupleGroupID g = o->GetCoupleTempGroup();
-			return R3RIsValidCoupleGroup(g) ? g : INVALID_COUPLE_GROUP;
-		};
-
-		const OrderList *const ol = head->GetEffectiveOrders();
-		if (ol != nullptr) {
-			const CoupleGroupID g = read_order(ol->GetOrderAt(head->cur_real_order_index));
-			if (g != INVALID_COUPLE_GROUP) return g;
-		}
-		return read_order(&head->current_order);
+		/* R3R (第 623 轮, KI-852): 与 R3RGetTempCoupleGroup() 共用同一口径
+		 * （含提前配对窗口内继承未来挂接命令的临时挂接分组）。carrier 规则一致：
+		 * 只有承载订单的链头/段头段持有临时身份。 */
+		return R3RGetTempCoupleGroup(Train::From(v));
 	}
 
 	/**

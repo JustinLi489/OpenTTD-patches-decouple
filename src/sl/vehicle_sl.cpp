@@ -367,6 +367,26 @@ void AfterLoadVehiclesPhase1(bool part_of_load)
 					v->orders->Initialize(v);
 				}
 			}
+
+			/* R3R (第 622 轮, KI-851): 修复旧存档里被换主时遗留的共享环坏成员。
+			 * 换段头/换链头的裸 orders swap 会把旧持有者留在环上而 orders 变成
+			 * 别的表/空（crash-20261223T151230Z/154600Z.log 的 `0x0, <表>` 断言
+			 * 即来自这里）。这类存档读入后下一次 CheckCaches 必崩，这里把
+			 * `orders != this` 的环成员摘掉。 */
+			for (OrderList *ol : OrderList::Iterate()) {
+				for (Vehicle *v = ol->GetFirstSharedVehicle(); v != nullptr; ) {
+					if (v->orders == ol) {
+						v = v->NextShared();
+						continue;
+					}
+					/* 临时把 orders 指回 ol，RemoveFromShared() 才能对正确的表记账。 */
+					OrderList *const saved = v->orders;
+					v->orders = ol;
+					v->RemoveFromShared();
+					v->orders = saved;
+					v = ol->GetFirstSharedVehicle();
+				}
+			}
 		}
 	}
 
