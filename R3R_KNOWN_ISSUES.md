@@ -35492,3 +35492,14 @@ tick 探针不会触发；要么用 `R3R_UNPAUSE` 这类开关，要么让玩家
   库内不踢的修复均确定性、无随机调用、无新增会话/存档状态 ⇒ 无新增不同步源。
 - **构建**：`ninja -C build -j2 openttd.exe`，`[5/5] Linking`，`NINJA_RC=0`，0 error/0 warning。
   备忘 `R3R_round626_stuck_depot_signal_crash_memo.md` §12。
+
+
+### 第 626 轮发行：提交 + 发行版 R3R-v1.1.4beta（2026-12-24）
+
+- **玩家要求**：「我希望编译版本号为R3R-v1.1.4beta的发行版并打包」，随后「在编译发行版之前，请先检查联机不同步的隐患」。
+- **联机不同步审计**：发现并修复 `vehicle_sl.cpp` 读档共享链重建按 index 重排隐患（见上条审计），提交 `061e4205a9`。
+- **提交 / 标签**：`16ba4bb76d`（问题 1/2/3 修复与回退）+ `061e4205a9`（联机审计修法）；附注标签 `R3R-v1.1.4beta` 打在 `061e4205a9`。
+- **版本号**：`build-release/generated/rev.cpp` 为 `R3R-v1.1.4beta`、hash `061e4205a92693aa742f9d2a61f7be10436d6365`；exe 串 `R3R-v1.1.4beta` 1 次、`R3R-v1.1.4alpha` 0 次。
+- **发行版构建**：`ninja -C build-release -t clean`（清 1245 文件）后全量重编；手工补 MSVC 14.51.36231 + Windows Kits 10.0.26100.0 环境；日志 `build-release/R3R_v114beta_build.log`，`build-release/R3R_v114beta.done` = `NINJA_EXIT=0`，`[991/991] Linking CXX executable openttd.exe`，错误/警告 0；`build-release/openttd.exe` 2026-12-24 16:53:32，24 120 832 B，md5 `0f0c81a60ac25d903afaf41b3e55b09b`；探针串均 0。
+- **语言文件**：66 个 `.lng` 已全部替换，`simplified_chinese.lng`/`english.lng` md5 与 v1.1.4 相同。
+- **发布包**：`R3R-v1.1.4beta-win64-2026-12-24.zip`（19 016 195 B，md5 `9a37a3a3ae7607f51bb5ed02c422d9b3`），顶层 `OpenTTD-R3R-v1.1.4beta/`，149 条目（137 文件 + 12 目录）；由 v1.1.4alpha 包替换 exe 与 lang 生成；`testzip()` None、反斜杠 0 条、包内 exe md5 与 build-release 一致。发行记录 `R3R_release_v1.1.4beta_memo.md`。
