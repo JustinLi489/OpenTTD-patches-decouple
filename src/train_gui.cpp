@@ -18,6 +18,7 @@
 #include "zoom_func.h"
 #include "settings_type.h"
 #include "core/backup_type.hpp"
+#include <unordered_set> // R3R (第 629 轮, KI-862): expanded cargo-flow wagons.
 
 #include "table/strings.h"
 
@@ -251,6 +252,17 @@ typedef std::vector<CargoSummaryItem> CargoSummary;
 /** Reused container of cargo details */
 static CargoSummary _cargo_summary;
 
+/* R3R (第 629 轮, KI-862): which wagons have their cargo origin-destination flows
+ * expanded. Keyed by the base vehicle index of the articulated group (the `v`
+ * of the draw loop, whose id is stable while the window is open). Default is
+ * collapsed: one line showing only how much cargo this wagon carries. */
+static std::unordered_set<uint32_t> _r3r_expanded_cargo_wagons;
+
+static bool R3RIsCargoFlowExpanded(const Vehicle *v)
+{
+	return v != nullptr && _r3r_expanded_cargo_wagons.find(v->index.base()) != _r3r_expanded_cargo_wagons.end();
+}
+
 /**
  * Draw the details cargo tab for the given vehicle at the given position
  *
@@ -267,9 +279,11 @@ static void TrainDetailsCargoTab(const CargoSummaryItem *item, int left, int rig
 	} else if (item->amount == 0) {
 		str = GetString(STR_VEHICLE_DETAILS_CARGO_EMPTY);
 	} else if (FreightWagonMult(item->cargo) > 1) {
-		str = GetString(STR_VEHICLE_DETAILS_CARGO_FROM_MULT, item->cargo, item->amount, item->source, _settings_game.vehicle.freight_trains);
+		/* R3R (第 629 轮, KI-862): 收起状态只显示“这节车厢装了多少”，来源与目的地
+		 * 展开后按货包逐条显示。 */
+		str = GetString(STR_VEHICLE_DETAILS_CARGO_AMOUNT_MULT, item->cargo, item->amount, _settings_game.vehicle.freight_trains);
 	} else {
-		str = GetString(STR_VEHICLE_DETAILS_CARGO_FROM, item->cargo, item->amount, item->source);
+		str = GetString(STR_VEHICLE_DETAILS_CARGO_AMOUNT, item->cargo, item->amount);
 	}
 	DrawString(left, right, y, str, TextColour::LightBlue);
 }
@@ -611,19 +625,17 @@ static void GetCargoSummaryOfArticulatedVehicle(const Train *v, CargoSummary &su
 }
 
 /**
- * R3R (第 620 轮): number of lines the cargo tab uses for one articulated vehicle.
+ * R3R (第 629 轮, KI-862): number of lines the cargo tab uses for one articulated vehicle.
  *
- * A loaded cargo item with known flows (source -> destination) is drawn in the same
- * style as the station waiting-cargo view: one "from" line and one "to" line per
- * flow (reusing STR_STATION_VIEW_FROM / STR_STATION_VIEW_TO). Everything else keeps
- * the old single line.
+ * Collapsed (default): each cargo item is one line (amount only). Expanded: one line
+ * per source -> destination flow. Mirrors R3RDrawCargoTabLine() row for row.
  */
-static uint R3RGetCargoTabLineCount(const CargoSummary &summary)
+static uint R3RGetCargoTabLineCount(const CargoSummary &summary, bool expanded)
 {
 	uint lines = 0;
 	for (const CargoSummaryItem &item : summary) {
 		if (IsValidCargoType(item.cargo) && item.amount > 0 && !item.flows.empty()) {
-			lines += static_cast<uint>(item.flows.size()) * 2;
+			lines += expanded ? static_cast<uint>(item.flows.size()) : 1;
 		} else {
 			lines += 1;
 		}
@@ -631,26 +643,43 @@ static uint R3RGetCargoTabLineCount(const CargoSummary &summary)
 	return std::max<uint>(1, lines);
 }
 
+/** R3R (第 629 轮, KI-862): build the one-line "from A to B" string of one flow. */
+static std::string R3RGetCargoFlowString(const CargoSummaryItem *item, const CargoSummaryFlow *flow)
+{
+	const bool src_any = (flow->source == StationID::Invalid());
+	const bool dst_any = (flow->destination == StationID::Invalid());
+	if (src_any && dst_any) {
+		return GetString(STR_VEHICLE_DETAILS_CARGO_FLOW_ANY_ANY, item->cargo, flow->amount);
+	} else if (src_any) {
+		return GetString(STR_VEHICLE_DETAILS_CARGO_FLOW_FROM_ANY, item->cargo, flow->amount, flow->destination);
+	} else if (dst_any) {
+		return GetString(STR_VEHICLE_DETAILS_CARGO_FLOW_TO_ANY, item->cargo, flow->amount, flow->source);
+	}
+	return GetString(STR_VEHICLE_DETAILS_CARGO_FLOW, item->cargo, flow->amount, flow->source, flow->destination);
+}
+
 /**
- * R3R (第 620 轮): draw one line (by flattened line index) of the cargo tab for one
- * articulated vehicle. Mirrors R3RGetCargoTabLineCount() row for row.
+ * R3R (第 629 轮, KI-862): draw one line (by flattened line index) of the cargo tab
+ * for one articulated vehicle. Mirrors R3RGetCargoTabLineCount() row for row.
  */
-static void R3RDrawCargoTabLine(const CargoSummary &summary, uint line, int left, int right, int y)
+static void R3RDrawCargoTabLine(const CargoSummary &summary, uint line, int left, int right, int y, bool expanded)
 {
 	for (const CargoSummaryItem &item : summary) {
 		if (IsValidCargoType(item.cargo) && item.amount > 0 && !item.flows.empty()) {
-			const uint count = static_cast<uint>(item.flows.size()) * 2;
+			const uint count = expanded ? static_cast<uint>(item.flows.size()) : 1;
 			if (line < count) {
-				const CargoSummaryFlow &flow = item.flows[line / 2];
-				const bool to = (line % 2) == 1;
-				const StationID st = to ? flow.destination : flow.source;
-				StringID str;
-				if (to) {
-					str = (st == StationID::Invalid()) ? STR_STATION_VIEW_TO_ANY : STR_STATION_VIEW_TO;
+				const Dimension arrow = GetSpriteSize(SPR_ARROW_DOWN);
+				const int arrow_y = y + std::max(0, ((int)GetCharacterHeight(FontSize::Normal) - (int)arrow.height) / 2);
+				int text_left = left;
+				if (!expanded) {
+					DrawSprite(SPR_ARROW_RIGHT, PAL_NONE, left, arrow_y);
+					text_left += arrow.width + 2;
+					TrainDetailsCargoTab(&item, text_left, right, y);
 				} else {
-					str = (st == StationID::Invalid()) ? STR_STATION_VIEW_FROM_ANY : STR_STATION_VIEW_FROM;
+					if (line == 0) DrawSprite(SPR_ARROW_DOWN, PAL_NONE, left, arrow_y);
+					text_left += arrow.width + 2;
+					DrawString(text_left, right, y, R3RGetCargoFlowString(&item, &item.flows[line]), TextColour::LightBlue);
 				}
-				DrawString(left, right, y, GetString(str, item.cargo, flow.amount, st));
 				return;
 			}
 			line -= count;
@@ -710,8 +739,9 @@ int GetTrainDetailsWndVScroll(VehicleID veh_id, TrainDetailsWindowTabs det_tab)
 	} else {
 		for (const Train *v = Train::Get(veh_id); v != nullptr; v = v->GetNextVehicle()) {
 			GetCargoSummaryOfArticulatedVehicle(v, _cargo_summary);
-			/* R3R (第 620 轮): 货物页按来源/目的地分行，行数必须与 DrawTrainDetails 同源。 */
-			num += (det_tab == TDW_TAB_CARGO) ? R3RGetCargoTabLineCount(_cargo_summary) : std::max(1u, (unsigned)_cargo_summary.size());
+			/* R3R (第 629 轮, KI-862): 货物页默认每节车一行装载量，展开后按货包分行；
+			 * 行数必须与 DrawTrainDetails 同源。 */
+			num += (det_tab == TDW_TAB_CARGO) ? R3RGetCargoTabLineCount(_cargo_summary, R3RIsCargoFlowExpanded(v)) : std::max(1u, (unsigned)_cargo_summary.size());
 
 			uint length = GetLengthOfArticulatedVehicle(v);
 			if (length > (uint)ScaleSpriteTrad(TRAIN_DETAILS_MAX_INDENT)) num++;
@@ -757,6 +787,7 @@ void DrawTrainDetails(const Train *v, const Rect &r, int vscroll_pos, uint16_t v
 		uint8_t line_number = 0;
 		for (; v != nullptr && vscroll_pos > -vscroll_cap; v = v->GetNextVehicle()) {
 			GetCargoSummaryOfArticulatedVehicle(v, _cargo_summary);
+			const bool r3r_cargo_expanded = R3RIsCargoFlowExpanded(v);
 
 			/* Draw sprites */
 			uint dx = 0;
@@ -789,7 +820,7 @@ void DrawTrainDetails(const Train *v, const Rect &r, int vscroll_pos, uint16_t v
 
 			int sprite_width = std::max<int>(dx, ScaleSpriteTrad(TRAIN_DETAILS_MIN_INDENT)) + WidgetDimensions::scaled.hsep_normal;
 			Rect dr = r.Indent(sprite_width, rtl);
-			uint num_lines = (det_tab == TDW_TAB_CARGO) ? R3RGetCargoTabLineCount(_cargo_summary) : std::max(1u, (unsigned)_cargo_summary.size());
+			uint num_lines = (det_tab == TDW_TAB_CARGO) ? R3RGetCargoTabLineCount(_cargo_summary, r3r_cargo_expanded) : std::max(1u, (unsigned)_cargo_summary.size());
 			for (uint i = 0; i < num_lines;) {
 				if (vscroll_pos <= 0 && vscroll_pos > -vscroll_cap) {
 					int py = r.top - line_height * vscroll_pos + text_y_offset;
@@ -798,7 +829,7 @@ void DrawTrainDetails(const Train *v, const Rect &r, int vscroll_pos, uint16_t v
 					}
 					switch (det_tab) {
 						case TDW_TAB_CARGO:
-							R3RDrawCargoTabLine(_cargo_summary, i, dr.left, dr.right, py);
+							R3RDrawCargoTabLine(_cargo_summary, i, dr.left, dr.right, py, r3r_cargo_expanded);
 							break;
 
 						case TDW_TAB_INFO:
@@ -932,4 +963,63 @@ void DrawTrainDetails(const Train *v, const Rect &r, int vscroll_pos, uint16_t v
 			DrawString(r.left, r.right, y + text_y_offset, GetString(STR_VEHICLE_INFO_FEEDER_CARGO_VALUE, feeder_share));
 		}
 	}
+}
+
+/**
+ * R3R (第 629 轮, KI-862): click on the cargo tab to expand/collapse the origin-destination
+ * flows of the clicked wagon. Coordinates mirror DrawTrainDetails() exactly, including the
+ * optional separate sprite row and the scroll offset. Returns true when the state changed
+ * (the caller should repaint, and OnPaint recomputes the scrollbar line count).
+ */
+bool R3RTrainDetailsCargoRowClick(VehicleID veh_id, Rect r, int vscroll_pos, uint16_t vscroll_cap, Point pt)
+{
+	const Vehicle *const vv = Vehicle::GetIfValid(veh_id);
+	if (vv == nullptr || vv->type != VehicleType::Train) return false;
+	const Train *const first = Train::From(vv);
+	const int line_height = r.Height();
+	if (line_height <= 0 || pt.y < r.top || pt.y > r.bottom) return false;
+	const int click_row = (pt.y - r.top) / line_height;
+	if (click_row < 0 || click_row >= (int)vscroll_cap) return false;
+
+	int scroll = vscroll_pos;
+	for (const Train *cur = first; cur != nullptr; cur = cur->GetNextVehicle()) {
+		if (scroll <= -(int)vscroll_cap) break;
+		GetCargoSummaryOfArticulatedVehicle(cur, _cargo_summary);
+
+		uint dx = 0;
+		const Train *u = cur;
+		do {
+			Point offset;
+			const int width = u->GetDisplayImageWidth(&offset);
+			dx += width;
+			u = u->Next();
+		} while (u != nullptr && u->IsArticGroupMember());
+		const bool separate_sprite_row = (dx > (uint)ScaleSpriteTrad(TRAIN_DETAILS_MAX_INDENT));
+		if (separate_sprite_row) scroll--;
+
+		const bool expanded = R3RIsCargoFlowExpanded(cur);
+		const uint num_lines = R3RGetCargoTabLineCount(_cargo_summary, expanded);
+		bool can_expand = false;
+		for (const CargoSummaryItem &item : _cargo_summary) {
+			if (IsValidCargoType(item.cargo) && item.amount > 0 && !item.flows.empty()) {
+				can_expand = true;
+				break;
+			}
+		}
+		for (uint i = 0; i < num_lines; i++) {
+			if (scroll <= 0 && scroll > -(int)vscroll_cap && -scroll == click_row) {
+				if (!can_expand) return false;
+				const uint32_t key = cur->index.base();
+				if (expanded) {
+					_r3r_expanded_cargo_wagons.erase(key);
+				} else {
+					_r3r_expanded_cargo_wagons.insert(key);
+				}
+				return true;
+			}
+			scroll--;
+		}
+		if (R3RDetailsWholeConsistCapacity(cur)) break;
+	}
+	return false;
 }

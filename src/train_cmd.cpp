@@ -8711,6 +8711,119 @@ bool R3RReturnDispatchPool(Vehicle *veh)
 }
 
 /**
+ * R3R (第 629 轮, KI-863): leave an assigned schedule and return to the train's own schedule.
+ *
+ * The button on the end row of the orders window offers this when the train is a
+ * follower (`IsR3RFollower()`: running a schedule assigned to it, either a dispatch
+ * pool schedule or a schedule borrowed from the coupled control segment). Borrowing
+ * is layered: own orders -> dispatch pool table (possibly parked in r3r_pool_orders
+ * while a couple borrow is active) -> r3r_follow_orders. Exiting must unwind all
+ * layers cleanly:
+ *  - release the dispatch pool slot when a pool schedule was active or parked
+ *    (r3r_follow_pool + r3r_follow_orders, or r3r_pool_orders);
+ *  - clear r3r_follow_orders / r3r_follow_owner / r3r_follow_pool / r3r_pool_orders
+ *    and the pool progress slots;
+ *  - restore the train's own table (orders, or orders_backup for legacy saves)
+ *    and its own progress (bookmark + 1 after a pool assignment, matching the
+ *    normal R3RReturnDispatchPool D-4 rule; plain bookmark for a couple borrow);
+ *  - make the chain head the control segment again so a later couple/decouple
+ *    commit point does not immediately borrow the old control segment's schedule;
+ *  - drop the stale current_order/lookahead and refresh the order window.
+ */
+CommandCost CmdR3RExitAssignedSchedule(DoCommandFlags flags, uint32_t veh_index)
+{
+	if (!Vehicle::IsValidID(VehicleID(veh_index))) return CMD_ERROR;
+	Vehicle *const veh = Vehicle::Get(VehicleID(veh_index));
+	if (veh == nullptr || veh->type != VehicleType::Train || !veh->IsPrimaryVehicle()) return CMD_ERROR;
+	CommandCost ret = CheckOwnership(veh->owner);
+	if (ret.Failed()) return ret;
+
+	Train *const v = Train::From(veh->First());
+	if (v == nullptr) return CMD_ERROR;
+	const bool has_follow = (v->r3r_follow_orders != nullptr);
+	const bool has_borrow = (v->r3r_orders_borrowed || v->r3r_follow_pool || v->r3r_pool_orders != nullptr);
+	if (!has_follow && !has_borrow) return CMD_ERROR;
+	if (!flags.Test(DoCommandFlag::Execute)) return CommandCost();
+
+	/* Where the borrowed tables come from, before the pointers are cleared. */
+	const bool running_pool = (v->r3r_follow_pool && v->r3r_follow_orders != nullptr);
+	OrderList *const pool_table = running_pool ? v->r3r_follow_orders : v->r3r_pool_orders;
+	const bool had_pool = (pool_table != nullptr);
+	const uint32_t pool_schedule = had_pool ? pool_table->index.base() : Station::R3R_DISPATCH_NO_SCHEDULE;
+
+	/* Own table. 修法 D keeps it in orders; legacy saves may still have it parked in
+	 * orders_backup with the borrowed list in orders. */
+	OrderList *own = nullptr;
+	if (v->orders_backup != nullptr) {
+		own = v->orders_backup;
+		v->orders = own;
+		v->orders_backup = nullptr;
+	} else {
+		own = v->orders;
+	}
+
+	const VehicleOrderID bk = v->orders_backup_real_index;
+	const VehicleOrderID bk_impl = v->orders_backup_implicit_index;
+	const VehicleOrderID bk_tt = v->orders_backup_timetable_index;
+
+	/* Unwind every borrow layer. */
+	v->r3r_follow_orders = nullptr;
+	v->r3r_follow_owner = VehicleID::Invalid();
+	v->r3r_follow_pool = false;
+	v->r3r_pool_orders = nullptr;
+	v->r3r_pool_real_index = INVALID_VEH_ORDER_ID;
+	v->r3r_pool_implicit_index = INVALID_VEH_ORDER_ID;
+	v->r3r_pool_timetable_index = INVALID_VEH_ORDER_ID;
+	v->r3r_orders_borrowed = false;
+
+	/* Own progress. */
+	VehicleOrderID real = bk;
+	VehicleOrderID impl = bk_impl;
+	VehicleOrderID tt = bk_tt;
+	if (had_pool) {
+		/* Same D-4 rule as R3RReturnDispatchPool(): resume at the order after the
+		 * waiting-dispatch stop the assignment was claimed at. */
+		const VehicleOrderID next = (bk == INVALID_VEH_ORDER_ID) ? 0 : static_cast<VehicleOrderID>(bk + 1);
+		real = next;
+		impl = next;
+		if (tt == INVALID_VEH_ORDER_ID) tt = next;
+	} else {
+		if (tt == INVALID_VEH_ORDER_ID) tt = real;
+	}
+	const uint own_num = (own != nullptr) ? own->GetNumOrders() : 0;
+	if (own_num == 0 || real == INVALID_VEH_ORDER_ID || real >= own_num) real = 0;
+	if (own_num == 0 || impl == INVALID_VEH_ORDER_ID || impl >= own_num) impl = 0;
+	if (own_num == 0 || tt == INVALID_VEH_ORDER_ID || tt >= own_num) tt = real;
+	v->cur_real_order_index = real;
+	v->cur_implicit_order_index = impl;
+	v->cur_timetable_order_index = tt;
+	v->orders_backup_real_index = real;
+	v->orders_backup_implicit_index = impl;
+	v->orders_backup_timetable_index = INVALID_VEH_ORDER_ID;
+
+	/* Make the head the control segment so the next couple/decouple commit point does
+	 * not immediately borrow the old control segment's schedule again. */
+	v->r3r_priority = 1;
+	R3RRenumberPriorities(v);
+	R3RBorrowControlTraitsLive(v, "exit-assigned");
+
+	v->current_order.Free();
+	v->SetDestTile(INVALID_TILE);
+	v->DeleteUnreachedImplicitOrders();
+	v->lookahead.reset();
+	InvalidateVehicleOrder(v, 0);
+
+	/* Release the dispatch pool slot after the pointers are clean. */
+	if (pool_schedule != Station::R3R_DISPATCH_NO_SCHEDULE) {
+		for (Station *st : Station::Iterate()) {
+			if (st->R3RDispatchPoolRelease(pool_schedule)) break;
+		}
+		InvalidateWindowClassesData(WindowClass::R3RSchedule);
+	}
+	return CommandCost();
+}
+
+/**
  * R3R (couple priority, route A): make the consist's chain head execute the
  * command owner's schedule.
  *

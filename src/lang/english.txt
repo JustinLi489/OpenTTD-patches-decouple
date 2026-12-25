@@ -4917,6 +4917,12 @@ STR_VEHICLE_DETAILS_TRAIN_TOTAL_CAPACITY_MULT                   :{LTBLUE}{CARGO_
 STR_VEHICLE_DETAILS_CARGO_EMPTY                                 :{LTBLUE}Empty
 STR_VEHICLE_DETAILS_CARGO_FROM                                  :{LTBLUE}{CARGO_LONG} from {STATION}
 STR_VEHICLE_DETAILS_CARGO_FROM_MULT                             :{LTBLUE}{CARGO_LONG} from {STATION} (x{NUM})
+STR_VEHICLE_DETAILS_CARGO_AMOUNT                                :{LTBLUE}{CARGO_LONG}
+STR_VEHICLE_DETAILS_CARGO_AMOUNT_MULT                           :{LTBLUE}{CARGO_LONG} (x{NUM})
+STR_VEHICLE_DETAILS_CARGO_FLOW                                  :{LTBLUE}{CARGO_LONG} from {STATION} to {STATION}
+STR_VEHICLE_DETAILS_CARGO_FLOW_FROM_ANY                         :{LTBLUE}{CARGO_LONG} from unknown station to {STATION}
+STR_VEHICLE_DETAILS_CARGO_FLOW_TO_ANY                           :{LTBLUE}{CARGO_LONG} from {STATION} to any station
+STR_VEHICLE_DETAILS_CARGO_FLOW_ANY_ANY                          :{LTBLUE}{CARGO_LONG} from unknown station to any station
 
 STR_VEHICLE_DETAIL_TAB_CARGO                                    :{BLACK}Cargo
 STR_VEHICLE_DETAILS_TRAIN_CARGO_TOOLTIP                         :{BLACK}Show details of cargo carried
@@ -4975,7 +4981,7 @@ STR_ORDERS_END_NAMED_ASSIGNED_SCHEDULE                          :a schedule assi
 # Couple / decouple order strings (OpenTTD decouple feature)
 STR_ORDER_DECOUPLE                                              :{BLACK}Decouple
 STR_ORDER_DECOUPLE_BUTTON                                       :{BLACK}Decouple
-STR_ORDER_DECOUPLE_TOOLTIP                                      :{BLACK}Add a decouple order. The train decouples at the preceding station or depot. Select the order afterwards to choose the segment boundary: automatic (last coupled-on segment), release a number of trailing segments, or split between two numbered segments (releasing everything behind them)
+STR_ORDER_DECOUPLE_TOOLTIP                                      :{BLACK}Add a decouple order. The train decouples at the preceding station or depot. Select the order afterwards to choose the segment boundary: automatic (release the last coupled-on segment), release the last N segments, or split between two numbered segments (releasing everything behind them)
 STR_ORDER_GO_TO_COUPLE                                          :Go to and couple onto consist
 STR_ORDER_GO_TO_COUPLE_STATION                                  :Go to and couple onto consist at {STATION}
 STR_ORDER_GO_TO_COUPLE_DEPOT                                    :Go to and couple onto consist at {DEPOT}
@@ -4984,7 +4990,7 @@ STR_ORDER_GO_TO_COUPLE_BUTTON                                   :{BLACK}Go to an
 STR_ORDER_WAIT_COUPLE                                           :Wait for coupling
 STR_ORDER_WAIT_COUPLE_BUTTON                                    :{BLACK}Wait for coupling
 STR_ORDER_DECOUPLE_DETAILS                                      :Release last {COMMA} segments
-STR_ORDER_DECOUPLE_DETAILS_AUTO                                 :Decouple rear segment
+STR_ORDER_DECOUPLE_DETAILS_AUTO                                 :Decouple last segment
 STR_ORDER_DECOUPLE_DETAILS_HEAD                                 :Split between segment {COMMA} and {COMMA}
 STR_ORDER_DECOUPLE_BOUNDARY                                     :{BLACK}Decouple boundary
 STR_ORDER_DECOUPLE_BOUNDARY_TOOLTIP                             :{BLACK}Choose where this decouple order cuts the train: automatic (release the last coupled-on segment), release the last N segments, or split between segment n and segment n+1 (releasing everything behind it)
@@ -5091,6 +5097,10 @@ STR_ORDERS_DELETE_TOOLTIP                                       :{BLACK}Delete t
 STR_ORDERS_DELETE_ALL_TOOLTIP                                   :{BLACK}Delete all orders
 STR_ORDERS_STOP_SHARING_BUTTON                                  :{BLACK}Stop sharing
 STR_ORDERS_STOP_SHARING_TOOLTIP                                 :{BLACK}Stop sharing the order list. Ctrl+Click to additionally delete all orders for this vehicle
+STR_ORDERS_R3R_EXIT_ASSIGNED_SCHEDULE                           :{BLACK}Leave assigned schedule
+STR_ORDERS_R3R_EXIT_ASSIGNED_TOOLTIP                            :{BLACK}Leave the schedule currently assigned to this train and return to its own schedule. If it runs a dispatch pool schedule, its slot is released as well
+STR_ORDERS_R3R_MANUAL_ASSIGN_SCHEDULE                           :{BLACK}Manually assign schedule
+STR_ORDERS_R3R_MANUAL_ASSIGN_TOOLTIP                            :{BLACK}Open the schedule pool to manually assign one of its schedules to this train
 
 STR_ORDERS_GO_TO_BUTTON                                         :{BLACK}Go To
 STR_ORDER_GO_TO_NEAREST_DEPOT                                   :Go to nearest depot
@@ -6378,7 +6388,7 @@ STR_BADGE_CONFIG_NAME                                           :Name
 STR_BADGE_FILTER_ANY_LABEL                                      :Any {STRING}
 STR_ORDER_DECOUPLE_QUERY_TAIL                                  :Release last N segments...
 STR_ORDER_DECOUPLE_QUERY_HEAD                                  :Split between segment N and segment N+1...
-STR_ORDER_DECOUPLE_TAIL_VALUE_CAPTION                          :Number of trailing segments to release (0 counts as 1)
+STR_ORDER_DECOUPLE_TAIL_VALUE_CAPTION                          :Number of last segments to release (0 counts as 1)
 STR_ORDER_DECOUPLE_HEAD_VALUE_CAPTION                          :Head segment to split after (0 counts as 1)
 
 STR_DEPOT_CHAIN_LOOSE                                          :Loose chain

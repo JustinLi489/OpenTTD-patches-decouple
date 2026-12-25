@@ -41,6 +41,8 @@
 #include "scope.h"
 #include "zoom_func.h"
 #include "order_cmd.h"
+#include "r3r_schedule_gui.h"
+#include "train_cmd.h"
 #include "group_cmd.h"
 #include "core/backup_type.hpp"
 #include "core/string_consumer.hpp"
@@ -1513,9 +1515,27 @@ void DrawOrderString(const Vehicle *v, const Order *order, int order_index, int 
 
 		case OT_DECOUPLE: {
 			switch (order->GetDecoupleBoundaryMode()) {
-				case DecoupleBoundaryMode::Auto:
-					AppendStringInPlace(line, STR_ORDER_DECOUPLE_DETAILS_AUTO);
+				case DecoupleBoundaryMode::Auto: {
+					/* R3R (第 629 轮, KI-864): 不再显示模糊的“解挂尾部段”。Auto 实际解下
+					 * 最后一个耦合段，即切在倒数第二段与最后一段之间；有车辆时按原生
+					 * “在第 n 段与第 n+1 段之间解挂”表述显示实际切点（两段链即“第 1 段与
+					 * 第 2 段”），无车辆（无主排程编辑器）或段数不足时用“解挂最后一段”。 */
+					uint coupled = 0;
+					if (v != nullptr && v->type == VehicleType::Train) {
+						const Train *head = Train::From(v->First());
+						if (head != nullptr) {
+							for (const Train *t = head->GetNextVehicle(); t != nullptr; t = t->GetNextVehicle()) {
+								if (t->IsSegmentFront()) coupled++;
+							}
+						}
+					}
+					if (coupled > 0) {
+						AppendStringInPlace(line, STR_ORDER_DECOUPLE_DETAILS_HEAD, coupled, coupled + 1);
+					} else {
+						AppendStringInPlace(line, STR_ORDER_DECOUPLE_DETAILS_AUTO);
+					}
 					break;
+				}
 
 				case DecoupleBoundaryMode::TailSegments:
 					AppendStringInPlace(line, STR_ORDER_DECOUPLE_DETAILS, order->GetDecoupleBoundaryValue());
@@ -2636,6 +2656,25 @@ private:
 	}
 
 	/**
+	 * R3R (第 629 轮, KI-863): click on the end-row schedule action button.
+	 *  - assigned schedule (`IsR3RFollower()`): exit it and return to the own schedule;
+	 *  - own schedule: open the schedule pool to manually assign a schedule to this train.
+	 */
+	void OrderClick_R3RScheduleAction()
+	{
+		if (this->vehicle == nullptr || this->vehicle->type != VehicleType::Train) return;
+		if (this->selected_order != this->GetNumOrdersOfHost()) return;
+		const Vehicle *const r3r_head = this->vehicle->First();
+		if (r3r_head == nullptr || !r3r_head->IsFrontEngine()) return;
+		if (r3r_head->IsR3RFollower()) {
+			Command<Commands::ExitR3RSchedule>::Post(STR_ERROR_CAN_T_DO_THIS, r3r_head->index.base());
+		} else {
+			ShowR3RScheduleWindow(r3r_head->owner, r3r_head->index);
+		}
+		this->UpdateButtonState();
+	}
+
+	/**
 	 * Handle the click on the refit button.
 	 * If ctrl is pressed, cancel refitting, else show the refit window.
 	 * @param i Selected refit command.
@@ -2951,6 +2990,22 @@ public:
 				nwi->SetStringTip(STR_ORDERS_DELETE_ALL_BUTTON, STR_ORDERS_DELETE_ALL_TOOLTIP);
 			} else {
 				nwi->SetStringTip(STR_ORDERS_DELETE_BUTTON, STR_ORDERS_DELETE_TOOLTIP);
+			}
+		}
+
+		/* R3R (第 629 轮, KI-863): end row selected on a train -> offer the R3R schedule
+		 * action button: leave an assigned schedule, or manually assign a schedule. */
+		if (NWidgetStacked *r3r_sched_sel = this->GetWidget<NWidgetStacked>(WID_O_SEL_R3R_SCHED_ACTION); r3r_sched_sel != nullptr) {
+			const bool show_r3r_sched_action = (this->vehicle->type == VehicleType::Train &&
+					this->selected_order == this->GetNumOrdersOfHost());
+			r3r_sched_sel->SetDisplayedPlane(show_r3r_sched_action ? 1 : 0);
+			if (show_r3r_sched_action) {
+				const Vehicle *const r3r_head = this->vehicle->First();
+				const bool r3r_assigned = (r3r_head != nullptr && r3r_head->IsR3RFollower());
+				if (NWidgetCore *btn = this->GetWidget<NWidgetCore>(WID_O_R3R_SCHED_ACTION); btn != nullptr) {
+					btn->SetStringTip(r3r_assigned ? STR_ORDERS_R3R_EXIT_ASSIGNED_SCHEDULE : STR_ORDERS_R3R_MANUAL_ASSIGN_SCHEDULE,
+							r3r_assigned ? STR_ORDERS_R3R_EXIT_ASSIGNED_TOOLTIP : STR_ORDERS_R3R_MANUAL_ASSIGN_TOOLTIP);
+				}
 			}
 		}
 
@@ -4066,6 +4121,10 @@ public:
 
 			case WID_O_STOP_SHARING:
 				this->OrderClick_StopSharing();
+				break;
+
+			case WID_O_R3R_SCHED_ACTION:
+				this->OrderClick_R3RScheduleAction();
 				break;
 
 			case WID_O_NON_STOP:
@@ -5542,6 +5601,11 @@ static constexpr std::initializer_list<NWidgetPart> _nested_orders_train_widgets
 				NWidget(WWT_PUSHTXTBTN, Colours::Grey, WID_O_STOP_SHARING), SetMinimalSize(100, 12), SetFill(1, 0),
 														SetStringTip(STR_ORDERS_STOP_SHARING_BUTTON, STR_ORDERS_STOP_SHARING_TOOLTIP), SetResize(1, 0),
 			EndContainer(),
+			NWidget(NWID_SELECTION, Colours::Invalid, WID_O_SEL_R3R_SCHED_ACTION),
+				NWidget(WWT_PANEL, Colours::Grey), SetMinimalSize(100, 12), SetFill(1, 0), SetResize(1, 0), EndContainer(),
+				NWidget(WWT_PUSHTXTBTN, Colours::Grey, WID_O_R3R_SCHED_ACTION), SetMinimalSize(100, 12), SetFill(1, 0),
+														SetStringTip(STR_ORDERS_R3R_MANUAL_ASSIGN_SCHEDULE, STR_ORDERS_R3R_MANUAL_ASSIGN_TOOLTIP), SetResize(1, 0),
+			EndContainer(),
 			NWidget(NWID_BUTTON_DROPDOWN, Colours::Grey, WID_O_GOTO), SetMinimalSize(100, 12), SetFill(1, 0),
 													SetStringTip(STR_ORDERS_GO_TO_BUTTON, STR_ORDERS_GO_TO_TOOLTIP_EXTRA), SetResize(1, 0),
 		EndContainer(),
@@ -5707,6 +5771,11 @@ static constexpr std::initializer_list<NWidgetPart> _nested_orders_widgets = {
 													SetStringTip(STR_ORDERS_DELETE_BUTTON, STR_ORDERS_DELETE_TOOLTIP), SetResize(1, 0),
 			NWidget(WWT_PUSHTXTBTN, Colours::Grey, WID_O_STOP_SHARING), SetMinimalSize(100, 12), SetFill(1, 0),
 													SetStringTip(STR_ORDERS_STOP_SHARING_BUTTON, STR_ORDERS_STOP_SHARING_TOOLTIP), SetResize(1, 0),
+		EndContainer(),
+		NWidget(NWID_SELECTION, Colours::Invalid, WID_O_SEL_R3R_SCHED_ACTION),
+			NWidget(WWT_PANEL, Colours::Grey), SetMinimalSize(100, 12), SetFill(1, 0), SetResize(1, 0), EndContainer(),
+			NWidget(WWT_PUSHTXTBTN, Colours::Grey, WID_O_R3R_SCHED_ACTION), SetMinimalSize(100, 12), SetFill(1, 0),
+													SetStringTip(STR_ORDERS_R3R_MANUAL_ASSIGN_SCHEDULE, STR_ORDERS_R3R_MANUAL_ASSIGN_TOOLTIP), SetResize(1, 0),
 		EndContainer(),
 		NWidget(NWID_BUTTON_DROPDOWN, Colours::Grey, WID_O_GOTO), SetMinimalSize(100, 12), SetFill(1, 0),
 											SetStringTip(STR_ORDERS_GO_TO_BUTTON, STR_ORDERS_GO_TO_TOOLTIP_EXTRA), SetResize(1, 0),
@@ -5928,6 +5997,9 @@ private:
 		this->GetWidget<NWidgetStacked>(WID_O_SEL_MGMT)->SetDisplayedPlane(0);
 		this->GetWidget<NWidgetStacked>(WID_O_SEL_BOTTOM_MIDDLE)->SetDisplayedPlane(0);
 		this->GetWidget<NWidgetStacked>(WID_O_SEL_SHARED)->SetDisplayedPlane(0);
+		if (NWidgetStacked *r3r_sched_sel = this->GetWidget<NWidgetStacked>(WID_O_SEL_R3R_SCHED_ACTION); r3r_sched_sel != nullptr) {
+			r3r_sched_sel->SetDisplayedPlane(0); // R3R (round 629): no vehicle -> no schedule assignment action.
+		}
 
 		this->SetWidgetDisabledState(WID_O_TIMETABLE_VIEW, true);
 		this->SetWidgetDisabledState(WID_O_OCCUPANCY_TOGGLE, true);

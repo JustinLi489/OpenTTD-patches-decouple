@@ -4912,6 +4912,12 @@ STR_VEHICLE_DETAILS_TRAIN_TOTAL_CAPACITY_MULT                   :{LTBLUE}- {CARG
 STR_VEHICLE_DETAILS_CARGO_EMPTY                                 :{LTBLUE}空
 STR_VEHICLE_DETAILS_CARGO_FROM                                  :{LTBLUE}{CARGO_LONG} (来自 {STATION})
 STR_VEHICLE_DETAILS_CARGO_FROM_MULT                             :{LTBLUE}{CARGO_LONG} (来自 {STATION} (x{NUM}))
+STR_VEHICLE_DETAILS_CARGO_AMOUNT                                :{LTBLUE}{CARGO_LONG}
+STR_VEHICLE_DETAILS_CARGO_AMOUNT_MULT                           :{LTBLUE}{CARGO_LONG} (x{NUM})
+STR_VEHICLE_DETAILS_CARGO_FLOW                                  :{LTBLUE}{CARGO_LONG} 来自 {STATION} 前往 {STATION}
+STR_VEHICLE_DETAILS_CARGO_FLOW_FROM_ANY                         :{LTBLUE}{CARGO_LONG} 来自 不明的车站 前往 {STATION}
+STR_VEHICLE_DETAILS_CARGO_FLOW_TO_ANY                           :{LTBLUE}{CARGO_LONG} 来自 {STATION} 前往 任何车站
+STR_VEHICLE_DETAILS_CARGO_FLOW_ANY_ANY                          :{LTBLUE}{CARGO_LONG} 来自 不明的车站 前往 任何车站
 
 STR_VEHICLE_DETAIL_TAB_CARGO                                    :{BLACK}货物
 STR_VEHICLE_DETAILS_TRAIN_CARGO_TOOLTIP                         :{BLACK}显示运载货物的详情
@@ -4970,7 +4976,7 @@ STR_ORDERS_END_NAMED_ASSIGNED_SCHEDULE                          :列车分配得
 # 挂接/解挂命令字符串 (解挂特性)
 STR_ORDER_DECOUPLE                                              :{BLACK}解挂
 STR_ORDER_DECOUPLE_BUTTON                                       :{BLACK}解挂
-STR_ORDER_DECOUPLE_TOOLTIP                                      :{BLACK}添加解挂命令。列车将在前一车站或车库解挂。之后选中该命令可设置解挂段边界：自动（解下最后一段耦合段）、解挂尾部若干段，或在第 n 段与第 n+1 段之间切开（将其后段全部解走）
+STR_ORDER_DECOUPLE_TOOLTIP                                      :{BLACK}添加解挂命令。列车将在前一车站或车库解挂。之后选中该命令可设置解挂段边界：自动（解下最后一段耦合段）、解挂最后 N 段，或在第 n 段与第 n+1 段之间切开（将其后段全部解走）
 STR_ORDER_GO_TO_COUPLE                                          :前往并挂接车组
 STR_ORDER_GO_TO_COUPLE_STATION                                  :前往 {STATION} 并挂接车组
 STR_ORDER_GO_TO_COUPLE_DEPOT                                    :前往 {DEPOT} 并挂接车组
@@ -4978,11 +4984,11 @@ STR_ORDER_GO_TO_COUPLE_CARGO                                    : (载有 {STRIN
 STR_ORDER_GO_TO_COUPLE_BUTTON                                   :{BLACK}前往并挂接
 STR_ORDER_WAIT_COUPLE                                           :等待挂接
 STR_ORDER_WAIT_COUPLE_BUTTON                                    :{BLACK}等待挂接
-STR_ORDER_DECOUPLE_DETAILS                                      :解挂尾部 {COMMA} 段
-STR_ORDER_DECOUPLE_DETAILS_AUTO                                 :解挂尾部段
+STR_ORDER_DECOUPLE_DETAILS                                      :解挂最后 {COMMA} 段
+STR_ORDER_DECOUPLE_DETAILS_AUTO                                 :解挂最后一段
 STR_ORDER_DECOUPLE_DETAILS_HEAD                                 :在第 {COMMA} 段与第 {COMMA} 段之间解挂
 STR_ORDER_DECOUPLE_BOUNDARY                                     :{BLACK}解挂边界
-STR_ORDER_DECOUPLE_BOUNDARY_TOOLTIP                             :{BLACK}选择该解挂命令的切割位置：自动 / 解挂尾部 N 段 / 在第 n 段与第 n+1 段之间切开（将其后段全部解走）
+STR_ORDER_DECOUPLE_BOUNDARY_TOOLTIP                             :{BLACK}选择该解挂命令的切割位置：自动 / 解挂最后 N 段 / 在第 n 段与第 n+1 段之间切开（将其后段全部解走）
 STR_ORDER_COUPLE_ANY                                            :挂接任意
 STR_ORDER_COUPLE_EMPTY                                          :挂接空车
 STR_ORDER_COUPLE_FULL                                           :挂接满载
@@ -5087,6 +5093,10 @@ STR_ORDERS_DELETE_TOOLTIP                                       :{BLACK}删除�
 STR_ORDERS_DELETE_ALL_TOOLTIP                                   :{BLACK}删除全部调度
 STR_ORDERS_STOP_SHARING_BUTTON                                  :{BLACK}退出共享调度计划
 STR_ORDERS_STOP_SHARING_TOOLTIP                                 :{BLACK}退出共享调度计划。 按住 Ctrl 键单击可以同时清除此运输工具的调度计划。
+STR_ORDERS_R3R_EXIT_ASSIGNED_SCHEDULE                           :{BLACK}退出分配排程
+STR_ORDERS_R3R_EXIT_ASSIGNED_TOOLTIP                            :{BLACK}退出当前分配给这列车的排程，回到列车自有排程；若当前跑的是调度池排程，同时归还其所占坑位
+STR_ORDERS_R3R_MANUAL_ASSIGN_SCHEDULE                           :{BLACK}手动分配排程
+STR_ORDERS_R3R_MANUAL_ASSIGN_TOOLTIP                            :{BLACK}打开排程池，手动把其中一份排程分配给这列车
 
 STR_ORDERS_GO_TO_BUTTON                                         :{BLACK}前往
 STR_ORDER_GO_TO_NEAREST_DEPOT                                   :前往最近的车库
@@ -6372,9 +6382,9 @@ STR_BADGE_CONFIG_FILTERS                                        :{WHITE}筛选�
 STR_BADGE_CONFIG_PREVIEW                                        :预览图
 STR_BADGE_CONFIG_NAME                                           :名称
 STR_BADGE_FILTER_ANY_LABEL                                      :{STRING}：所有
-STR_ORDER_DECOUPLE_QUERY_TAIL                                  :解挂尾部 N 段…
+STR_ORDER_DECOUPLE_QUERY_TAIL                                  :解挂最后 N 段…
 STR_ORDER_DECOUPLE_QUERY_HEAD                                  :在第 N 段与第 N+1 段之间解挂…
-STR_ORDER_DECOUPLE_TAIL_VALUE_CAPTION                          :要解挂的尾部段数（0 视同 1）
+STR_ORDER_DECOUPLE_TAIL_VALUE_CAPTION                          :要解挂的最后段数（0 视同 1）
 STR_ORDER_DECOUPLE_HEAD_VALUE_CAPTION                          :从车头数起在第几段后切开（0 视同 1）
 
 STR_DEPOT_CHAIN_LOOSE                                          :散链

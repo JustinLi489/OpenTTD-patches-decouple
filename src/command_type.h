@@ -807,6 +807,7 @@ enum class Commands : uint16_t {
 	MoveR3RLooseOrder,                      ///< R3R (第 421 轮): reorder the orders of an ownerless schedule
 	DuplicateR3RLooseOrder,                 ///< R3R (第 421 轮): duplicate an order of an ownerless schedule
 	ModifyR3RLooseOrder,                    ///< R3R (第 424 轮): modify one order of an ownerless schedule
+	ExitR3RSchedule,                        ///< R3R (第 629 轮): leave an assigned (borrowed / dispatch-pool) schedule and return to the train's own schedule
 
 	End,                                    ///< Must ALWAYS be on the end of this list!! (period)
 };

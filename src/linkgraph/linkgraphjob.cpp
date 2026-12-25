@@ -333,7 +333,8 @@ void Path::Fork(Path *base, uint cap, int free_cap, uint dist)
 {
 	this->capacity = std::min(base->capacity, cap);
 	this->free_capacity = std::min(base->free_capacity, free_cap);
-	this->distance = base->distance + dist;
+	/* R3R (第 629 轮, KI-861): 转车绕远惩罚是大惩罚值，路径距离用饱和加法防溢出。 */
+	this->distance = (base->distance > UINT_MAX - dist) ? UINT_MAX : base->distance + dist;
 	assert(this->distance > 0);
 	if (this->GetParent() != base) {
 		this->Detach();

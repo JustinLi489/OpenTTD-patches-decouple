@@ -82,6 +82,8 @@ enum OrderWidgets : WidgetID {
 	WID_O_OCCUPANCY_LIST,            ///< Occupancy list panel.
 	WID_O_OCCUPANCY_TOGGLE,          ///< Toggle display of occupancy measures.
 	WID_O_SEL_OCCUPANCY_TOGGLE,      ///< R3R (round 427, KI-618): #NWID_SELECTION widget holding #WID_O_OCCUPANCY_TOGGLE, so a window without a vehicle can hide the button completely.
+	WID_O_R3R_SCHED_ACTION,          ///< R3R (round 629): leave assigned schedule / manually assign schedule button.
+	WID_O_SEL_R3R_SCHED_ACTION,      ///< R3R (round 629): #NWID_SELECTION holding the R3R schedule action button or an empty spacer.
 };
 
 /** Widgets of the #R3RScheduleEditorWindow class (R3R, round 421, C-8 / E-2). */

@@ -17,6 +17,40 @@
 
 typedef btree::btree_map<NodeID, Path *> PathViaMap;
 
+/* R3R (第 629 轮, KI-861): 对"转车后离终点更远"的路线加较大惩罚，但保留其作为兜底。
+ *
+ * 玩家口径：货物经 B 从 A 往 C 终到，若 B 到 C 的距离比 A 到 C 远，则给这条转车路线加较大
+ * 惩罚（不鼓励走）；货物没有别的路可走时仍可沿这条路走。
+ *
+ * 实现：MCF 的 Dijkstra 在工作线程里按边 `DistanceAnno` 选路。这里在松弛一条边
+ * `from -> to` 时，向上回溯当前路径（`source_node -> ... -> from`），若任一中间节点 B
+ * 满足 `dist(B, to) > dist(source_node, to)`，就给这条边的代价再加一个有限的大惩罚。
+ * - 对 A→B→C：松弛 B→C 时回溯到 B，检查的正是“B 到 C 是否比 A 到 C 远”。
+ * - 用 `DistanceMaxPlusManhattan`，与 linkgraph 其他距离口径一致，且只读坐标、O(路径长度)。
+ * - 惩罚有限且加法饱和：没有别的路时该路径仍然存在，只是更贵（兜底）。
+ * - 全程在 linkgraph job 线程运行；主线程 FinaliseJob 不做任何新增工作。 */
+static constexpr uint R3R_LINKGRAPH_DETOUR_PENALTY = 1u << 24;
+
+static inline uint R3RSaturatingAdd(uint a, uint b)
+{
+	return (a > UINT_MAX - b) ? UINT_MAX : a + b;
+}
+
+/** R3R (第 629 轮, KI-861): does extending @p path (to @p next_node) pass through any
+ *  intermediate node which is farther from @p next_node than the path's origin is? */
+template <class Tannotation>
+static bool R3RPathTransferDetours(LinkGraphJob &job, NodeID source_node, Tannotation *path, NodeID next_node)
+{
+	if (path == nullptr || path->GetParent() == nullptr) return false;
+	const TileIndex next_xy = job[next_node].XY();
+	const uint direct_dist = DistanceMaxPlusManhattan(job[source_node].XY(), next_xy);
+	for (Path *p = path; p != nullptr; p = p->GetParent()) {
+		if (p->GetNode() == source_node) break;
+		if (DistanceMaxPlusManhattan(job[p->GetNode()].XY(), next_xy) > direct_dist) return true;
+	}
+	return false;
+}
+
 /**
  * This is a priority queue item for Tannotation annotation values and IDs
  */
@@ -286,13 +320,13 @@ bool DistanceAnnotation::IsBetter(const DistanceAnnotation *base, uint,
 		/* If both paths have capacity left, compare their distances.
 		 * If the other path has capacity left and this one hasn't, the
 		 * other one's better (thus, return true). */
-		return this->free_capacity > 0 ? (base->distance + dist < this->distance) : true;
+		return this->free_capacity > 0 ? (R3RSaturatingAdd(base->distance, dist) < this->distance) : true;
 	} else {
 		/* If the other path doesn't have capacity left, but this one has,
 		 * the other one is worse (thus, return false).
 		 * If both paths are out of capacity, do the regular distance
 		 * comparison. */
-		return this->free_capacity > 0 ? false : (base->distance + dist < this->distance);
+		return this->free_capacity > 0 ? false : (R3RSaturatingAdd(base->distance, dist) < this->distance);
 	}
 }
 
@@ -314,7 +348,7 @@ bool CapacityAnnotation::IsBetter(const CapacityAnnotation *base, uint cap,
 	if (min_cap == this_cap) {
 		/* If the capacities are the same and the other path isn't disconnected
 		 * choose the shorter path. */
-		return base->distance == UINT_MAX ? false : (base->distance + dist < this->distance);
+		return base->distance == UINT_MAX ? false : (R3RSaturatingAdd(base->distance, dist) < this->distance);
 	} else {
 		return min_cap > this_cap;
 	}
@@ -412,8 +446,13 @@ void MultiCommodityFlow::Dijkstra(NodeID source_node, PathVector &paths, Dijkstr
 			}
 
 			Tannotation *dest = local_paths + to;
-			if (dest->IsBetter(source, capacity, capacity - edge.Flow(), edge.DistanceAnno())) {
-				dest->Fork(source, capacity, capacity - edge.Flow(), edge.DistanceAnno());
+			uint edge_dist = edge.DistanceAnno();
+			/* R3R (第 629 轮, KI-861): 转车绕远惩罚（有限值、可兜底）。 */
+			if (R3RPathTransferDetours(job, source_node, source, to)) {
+				edge_dist = R3RSaturatingAdd(edge_dist, R3R_LINKGRAPH_DETOUR_PENALTY);
+			}
+			if (dest->IsBetter(source, capacity, capacity - edge.Flow(), edge_dist)) {
+				dest->Fork(source, capacity, capacity - edge.Flow(), edge_dist);
 				dest->UpdateAnnotation();
 				if (!dest->GetAnnosSetFlag() || !update_queue_anno(to, dest)) {
 					/* Add new item to queue */

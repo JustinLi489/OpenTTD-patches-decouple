@@ -3349,6 +3349,7 @@ static constexpr std::initializer_list<NWidgetPart> _nested_train_vehicle_detail
 
 extern int GetTrainDetailsWndVScroll(VehicleID veh_id, TrainDetailsWindowTabs det_tab);
 extern void DrawTrainDetails(const Train *v, const Rect &r, int vscroll_pos, uint16_t vscroll_cap, TrainDetailsWindowTabs det_tab);
+extern bool R3RTrainDetailsCargoRowClick(VehicleID veh_id, Rect r, int vscroll_pos, uint16_t vscroll_cap, Point pt);
 extern void DrawRoadVehDetails(const Vehicle *v, const Rect &r);
 extern void DrawShipDetails(const Vehicle *v, const Rect &r);
 extern void DrawAircraftDetails(const Aircraft *v, const Rect &r);
@@ -4124,6 +4125,21 @@ struct VehicleDetailsWindow : Window {
 				this->tab = (TrainDetailsWindowTabs)(widget - WID_VD_DETAILS_CARGO_CARRIED);
 				this->SetDirty();
 				break;
+
+			/* R3R (第 629 轮, KI-862): clicking a wagon in the cargo tab expands/collapses
+			 * its origin-destination flows. */
+			case WID_VD_MATRIX: {
+				if (this->tab != TDW_TAB_CARGO) break;
+				const Vehicle *const v = Vehicle::Get(this->window_number);
+				if (v->type != VehicleType::Train) break;
+				const Rect r = this->GetWidget<NWidgetBase>(WID_VD_MATRIX)->GetCurrentRect()
+						.Shrink(WidgetDimensions::scaled.matrix, RectPadding::zero)
+						.WithHeight(this->resize.step_height);
+				if (R3RTrainDetailsCargoRowClick(v->index, r, this->vscroll->GetPosition(), this->vscroll->GetCapacity(), pt)) {
+					this->SetDirty();
+				}
+				break;
+			}
 
 			case WID_VD_EXTRA_ACTIONS: {
 				const Vehicle *v = Vehicle::Get(this->window_number);

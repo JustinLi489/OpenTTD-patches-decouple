@@ -35713,3 +35713,36 @@ tick 探针不会触发；要么用 `R3R_UNPAUSE` 这类开关，要么让玩家
   `build\_r628_build.log`：`[8/8] Linking CXX executable openttd.exe`，`RC=0`，0 错 0 警，
   源 14:05:20~14:05:28 → obj 14:06:09~14:06:26 → `build\openttd.exe` 2026-12-25
   14:08:27（53 633 024 B），`ReadLints` 0；发布树未编。
+
+
+## 第 629 轮（2026-12-25）：货物转车惩罚 / 车上货流折叠 / 排程分配切换按钮 / 解挂默许文案
+
+- **KI-861（中，已实现 + 已编译，游戏内复测待做）货物经转车站绕远时加惩罚（兜底仍可达）**：
+  玩家要求：货物经 B 从 A 往 C 终到，若 B 到 C 的距离比 A 到 C 远，则给该转车路线加较大惩罚，
+  不鼓励走，但无其他路时可走；不给主线程增加 2ms 以上负担。
+  **落地**：`src\linkgraph\mcf.cpp` `MultiCommodityFlow::Dijkstra()` 松弛边时新增
+  `R3RPathTransferDetours()` 回溯路径中间节点 B，若 `DistanceMaxPlusManhattan(B,to) >
+  DistanceMaxPlusManhattan(source,to)` 则给 `edge_dist` 加有限大惩罚 `1<<24`（饱和加法）；
+  `DistanceAnnotation/CapacityAnnotation::IsBetter` 与 `Path::Fork` 距离改为饱和加法。
+  全部在 linkgraph 工作线程内完成，`FinaliseJob` 主线程无新增工作。备忘 §2.1/§4。
+- **KI-862（中，已实现 + 已编译，游戏内复测待做）车上客货流默认折叠、展开后一货包一行**：
+  默认每节车只显示装载量；点击车厢行展开/收起 origin-destination，展开时每个 flow 一行
+  “{CARGO_LONG} 来自 A 前往 B”（新串 `STR_VEHICLE_DETAILS_CARGO_FLOW*`）。`src\train_gui.cpp`
+  新增 `_r3r_expanded_cargo_wagons`、行数/绘制展开参数、`R3RTrainDetailsCargoRowClick()`；
+  `src\vehicle_gui.cpp` `WID_VD_MATRIX` 点击接线并刷新。备忘 §2.2/§4。
+- **KI-863（中，已实现 + 已编译，游戏内复测待做）订单结束行增加「退出分配排程 / 手动分配排程」
+  按钮**：`src\widgets\order_widget.h` 新增 `WID_O_R3R_SCHED_ACTION` /
+  `WID_O_SEL_R3R_SCHED_ACTION`；`src\order_gui.cpp` 两套订单窗口第二行加槽，结束行选中且为
+  列车时显示：`IsR3RFollower()` →「退出分配排程」，否则 →「手动分配排程」（打开排程池）。
+  新命令 `Commands::ExitR3RSchedule`（`command_type.h`/`train_cmd.h`/`train_cmd.cpp`
+  `CmdR3RExitAssignedSchedule`）按层清理 `r3r_follow_orders/r3r_follow_pool/r3r_pool_orders/
+  r3r_orders_borrowed`、归还调度池坑位、恢复自有表与索引（有池层按 D-4 `bk+1`，纯耦合借用按
+  书签）、链头置控制段并刷新；`R3RScheduleEditorWindow` 固定隐藏该按钮。备忘 §2.3/§4。
+- **KI-864（低，已实现 + 已编译，游戏内复测待做）解挂边界默认文案去模糊化**：
+  `src\order_gui.cpp` 默认 Auto 在列车有挂接段时按原生切分表述显示
+  `在第 {coupled} 段与第 {coupled+1} 段之间解挂`（2 段链即“第 1 段与第 2 段”），否则
+  「解挂最后一段」；中英文“尾部/trailing”统一改“最后/last”。备忘 §2.4/§4。
+- **本轮构建**：手补 MSVC 环境后 `ninja -C build -j4 openttd.exe`，日志
+  `build\_r629_inc_check.log`：`[435/435] Linking CXX executable openttd.exe`，`RC=0`，
+  0 错 0 警；新串在 `build\generated\table\strings.h`，exe 含 `exit-assigned`；
+  `build\openttd.exe` 2026-12-25 15:41:56（53 633 024 B），`ReadLints` 0；发布树未编。
