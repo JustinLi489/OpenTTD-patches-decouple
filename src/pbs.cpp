@@ -2274,6 +2274,28 @@ static bool R3RReservationHeldBySelf(TileIndex tile, Track track)
 bool R3RStationPlatformReservationIsAir(TileIndex tile)
 {
 	if (!HasStationRail(tile) || !HasStationReservation(tile)) return false;
+	/* R3R (第 628 轮, KI-858): 已经停在这条站台上的列车（多段解挂后各自独立成链的
+	 * 车段）把站台整格位当作脚下的既有预留：整条站台的预留位是"有车在站台上"的
+	 * 保护位，不是别人独占的路线。旧判据只给挂接寻路（GOTO_COUPLE + 配对锁）放行，
+	 * 于是三段链解挂后停在中间站台上的第 2 段重新订出站路径时，ReserveRailStationPlatform()
+	 * 看到前方的站台格仍被预留就整条路径失败（前后都是预留、自己还踩着预留），
+	 * 速度 0 且不置 Stuck（解挂互锁先扣住/重试），强制通过信号也无效。
+	 * 仅对"本链有车正站在这条站台线上"成立；从站外进站的列车不满足，仍按原生失败。 */
+	if (r3r_resv_actor != VehicleID::Invalid()) {
+		const Vehicle *const actor = Vehicle::GetIfValid(r3r_resv_actor);
+		if (actor != nullptr && actor->type == VehicleType::Train) {
+			const Train *const head = Train::From(actor)->First();
+			if (head != nullptr && IsRailStationTile(tile)) {
+				const Axis axis = GetRailStationAxis(tile);
+				for (const Train *w = head; w != nullptr; w = w->Next()) {
+					if (!IsRailStationTile(w->tile)) continue;
+					if (!IsCompatibleTrainStationTile(w->tile, tile)) continue;
+					if (axis == Axis::X ? TileY(w->tile) != TileY(tile) : TileX(w->tile) != TileX(tile)) continue;
+					return true;
+				}
+			}
+		}
+	}
 	return R3RReservationHeldByCouplePartner(tile) || R3RReservationHeldBySelf(tile, INVALID_TRACK);
 }
 

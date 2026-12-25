@@ -1000,7 +1000,10 @@ CargoMaskedStationIDVector OrderList::GetNextStoppingStation(const Vehicle *v, C
 static bool R3RCouplePrepAnchorTypeAllowed(const Order *o)
 {
 	if (o == nullptr) return false;
-	return o->IsType(OT_GOTO_STATION) || o->IsType(OT_GOTO_WAYPOINT) || o->IsType(OT_GOTO_DEPOT);
+	/* R3R (第 628 轮, KI-860 玩家要求): 提前配对只允许锚在前往车站/车库上；
+	 * 路点作锚点不安全，禁止设置（已有存档里的旧路点锚点也会被 R3RCouplePrepAnchorValid
+	 * 判为无效并在执行/显示层忽略）。 */
+	return o->IsType(OT_GOTO_STATION) || o->IsType(OT_GOTO_DEPOT);
 }
 
 /** R3R (第 581 轮): is @p o one of the order types forbidden inside the window? */

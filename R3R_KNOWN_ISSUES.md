@@ -35670,3 +35670,46 @@ tick 探针不会触发；要么用 `R3R_UNPAUSE` 这类开关，要么让玩家
   `build\openttd.exe` 2026-12-25 13:15:41（53 627 392 B），`ReadLints` 0；发布树未动。
 - **复测**：A 挂 B 后链头名称应取 B 的控制段权威名（无自定义名则回退分组名/列车 N）；
   `R3R_627.log` 出现 `NAME627 ... ctrl=2 inherit=..`。
+
+
+## 第 628 轮（2026-12-25）：三段链二次解挂失败 / 提前配对抢停 / 路点禁用提前配对
+
+- **KI-858（高）三段链第一段脱离后第二段无法脱离**：玩家报告，一条链有三个段，依次在 1-2、2-3
+  之间解开后，第 1、2 段依次需要脱离；第 1 段成功脱离后，第 2 段不能脱离：速度为 0，
+  movingfront 方向正确（脱离方向），未置 Stuck，手动调头与强制通过信号均无效。玩家猜测与
+  "列车前后都是别人的预留、还踩着预留"有关。
+  **已修（2026-12-25，内测树已编，游戏内复测待做）**，两条根因叠加：
+  ① **解挂互锁互等**：`R3RPlatformClearForConsist()` 旧实现要求整条到发线除本链外无车；
+  三链两刀后段 2 的旧 seam（等段 1）与段 3 的新 seam（等段 2）相互等待，段 2 永远
+  `platform-busy`（`R3RDecoupleInterlockWait()` 只清零速度、不置 Stuck）。改为沿运动前端
+  行进方向只检查当前格与前方站台格（同格只算像素上位于行进方向前方的车），后方车不再
+  阻挡；前方车/原前车未驶离仍拦截，无方向时退回原双向整线检查。
+  ② **站台整格预留自锁**：解挂后同站台仍保留整格站台预留（KI-427 只在整线无车时清），
+  段 2 重新订出站路径时 `ReserveRailStationPlatform()` 见站台格已订而
+  `R3RStationPlatformReservationIsAir()` 只给 GOTO_COUPLE + 配对锁放行 ⇒ 普通离站订单
+  路径预留失败。改为：当前寻路车本链有任何一节正站在同一站台线上（同站、同轴、同轴垂直
+  坐标一致且兼容）时，该站台整格位视为自己脚下的既有预留（air，只记 `r3r_air_path`
+  不写地图）；站外列车仍按原生冲突失败。
+  改动仅 `src\train_cmd.cpp`（`R3RPlatformClearForConsist`）、`src\pbs.cpp`
+  （`R3RStationPlatformReservationIsAir`）。备忘 `R3R_three_bugs_round628_memo.md` §2.1/§4。
+- **KI-859（中）提前配对命令列车一停车就进入配对状态**：玩家报告，执行提前配对锚点命令的列车
+  只要一停下就立刻进入配对状态，不管是否到位；期望是列车到达命令目的地之后再进入配对状态。
+  **已修（2026-12-25，内测树已编，游戏内复测待做）**：`R3RCouplePrepWindowOrder()` 在
+  `here==0`（执行锚点命令）从出发起就返回窗口，导致配对扫描/建锁/状态显示提前生效，
+  且 `R3RCouplePrepBlocksMovement()` 以车头踩进锚点站台格为停住判据。
+  新增 `R3RCouplePrepAnchorArrived()`（车站 = 已进入装卸/待发车/等待状态；车库 = 整车在
+  目标库内；路点已禁用恒 false）与 `R3RCouplePrepActiveWindowOrder()`（`here==0` 必须已到位）；
+  配对扫描 `R3REnsureCouplePair()`、锁校验 `R3RValidateCouplePairOrderState()`、状态显示
+  `R3RTrainInCouplePrepWindow()` 与 `R3RCouplePrepBlocksMovement()` 的 `here==0` 分支全部
+  改用「已到位」判据；`R3RCouplePrepWindowOrder()` 本体保留供途中强制锚点站台停车。
+  改动仅 `src\train_cmd.cpp`。备忘 §2.2/§4。
+- **KI-860（中）路点不应允许提前配对**：玩家要求提前配对只用于「前往车站」与「前往车库」，
+  路点（OT_GOTO_WAYPOINT）上不允许设置提前配对（不安全）。
+  **已修（2026-12-25，内测树已编，游戏内复测待做）**：`src\order_cmd.cpp`
+  `R3RCouplePrepAnchorTypeAllowed()` 移除 OT_GOTO_WAYPOINT（旧存档路点锚点自动失效/忽略）；
+  `src\order_gui.cpp` 两个订单窗口挑锚点时拒绝路点行、不提交 `MOF_COUPLE_PREP_PAIR`。
+  备忘 §2.3/§4。
+- **本轮构建**：手补 MSVC 环境后 `ninja -C build -j2 openttd.exe`，日志
+  `build\_r628_build.log`：`[8/8] Linking CXX executable openttd.exe`，`RC=0`，0 错 0 警，
+  源 14:05:20~14:05:28 → obj 14:06:09~14:06:26 → `build\openttd.exe` 2026-12-25
+  14:08:27（53 633 024 B），`ReadLints` 0；发布树未编。

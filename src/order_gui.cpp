@@ -3852,7 +3852,12 @@ public:
 					const VehicleOrderID armed = this->couple_prep_armed;
 					this->couple_prep_armed = INVALID_VEH_ORDER_ID;
 					if (sel < this->GetNumOrdersOfHost()) {
-						this->ModifyOrder(armed, MOF_COUPLE_PREP_PAIR, static_cast<uint16_t>(sel + 1));
+						/* R3R (第 628 轮, KI-860): 路点不能当提前配对锚点。 */
+						const Order *const anchor_order = this->GetOrder(sel);
+						if (anchor_order != nullptr &&
+								(anchor_order->IsType(OT_GOTO_STATION) || anchor_order->IsType(OT_GOTO_DEPOT))) {
+							this->ModifyOrder(armed, MOF_COUPLE_PREP_PAIR, static_cast<uint16_t>(sel + 1));
+						}
 					}
 					this->UpdateButtonState();
 					break;
@@ -6383,8 +6388,14 @@ public:
 					const VehicleOrderID armed = this->couple_prep_armed;
 					this->couple_prep_armed = INVALID_VEH_ORDER_ID;
 					if (valid_row) {
-						this->selected = armed;
-						this->ModifySelectedOrder(MOF_COUPLE_PREP_PAIR, static_cast<uint16_t>(row + 1));
+						/* R3R (第 628 轮, KI-860): 路点不能当提前配对锚点。 */
+						const Order *const anchor_order = (this->GetSchedule() != nullptr)
+								? this->GetSchedule()->GetOrderAt(row) : nullptr;
+						if (anchor_order != nullptr &&
+								(anchor_order->IsType(OT_GOTO_STATION) || anchor_order->IsType(OT_GOTO_DEPOT))) {
+							this->selected = armed;
+							this->ModifySelectedOrder(MOF_COUPLE_PREP_PAIR, static_cast<uint16_t>(row + 1));
+						}
 					}
 					this->UpdateParameterWidgets();
 					this->UpdateButtonStates();

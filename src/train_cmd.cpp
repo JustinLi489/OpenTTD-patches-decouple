@@ -823,6 +823,8 @@ int GetTileMarginInFrontOfTrain(const Train *v, int x_pos, int y_pos)
  * R3RCouplePrepWindowOrder 的注释），这里先声明，供"路点停车""订单状态校验"
  * 等早于定义处使用的函数调用。 */
 static const Order *R3RCouplePrepWindowOrder(const Train *v, bool *at_anchor, const Order **anchor_order, uint *here_out = nullptr);
+static const Order *R3RCouplePrepActiveWindowOrder(const Train *v, uint *here_out = nullptr, const Order **anchor_out = nullptr);
+static bool R3RChainFullyInDepot(const Train *v);
 static bool R3RCouplePrepAtWaypointAnchor(const Train *v);
 static bool R3RCouplePrepStationHold(const Train *v);
 /* R3R (第 623 轮, KI-853): 前向声明，供 CheckNextTrainTile() 直接补 R3R 路线闸门用。 */
@@ -3143,11 +3145,47 @@ static btree::btree_map<VehicleID, R3RDecompSeam> _r3r_decomp_seams;
 static bool R3RPlatformClearForConsist(const Train *consist)
 {
 	if (!IsRailStationTile(consist->tile)) return true;
-	const Axis axis = GetRailStationAxis(consist->tile);
-	const DiagDirection forward = AxisToDiagDir(axis);
-	const DiagDirection backward = ReverseDiagDir(forward);
-	if (!IsRailStationPlatformFree(consist, consist->tile, forward)) return false;
-	if (!IsRailStationPlatformFree(consist, consist->tile, backward)) return false;
+	const Train *const mf = consist->GetMovingFront();
+	if (mf == nullptr) return true;
+	const Train *const self_head = consist->First();
+	const Train *const self_mf = mf->First();
+
+	/* R3R (第 628 轮, KI-858): 只检查「我的行进方向前方」的站台格，而不是整条
+	 * 到发线——三段链连续解挂后，后段（段 3）留在同一站台后面，它不是段 2 的
+	 * 障碍；旧判据要求整条到发线只剩本链，于是段 2 等段 3 让开、段 3 又等段 2
+	 * 让开，两段永久互锁（速度 0、不置 Stuck、手动调头/强制通过都无效）。
+	 * 前方的车（含原前车段尚未驶离时）仍然照旧拦截；同格上只把真正在行进方向
+	 * 前方的车算作障碍。站台轴外的方向退化为原来的整条到发线检查。 */
+	const DiagDirection exit = VehicleExitDir(mf->GetMovingDirection(), mf->track);
+	const TileIndexDiffC step_tile = TileIndexDiffCByDiagDir(exit);
+	if (exit == DiagDirection::Invalid || (step_tile.x == 0 && step_tile.y == 0)) {
+		const Axis axis = GetRailStationAxis(consist->tile);
+		const DiagDirection forward = AxisToDiagDir(axis);
+		const DiagDirection backward = ReverseDiagDir(forward);
+		if (!IsRailStationPlatformFree(consist, consist->tile, forward)) return false;
+		if (!IsRailStationPlatformFree(consist, consist->tile, backward)) return false;
+		return true;
+	}
+	const TileIndexDiffC step_px = TileIndexDiffCByDir(mf->GetMovingDirection());
+	const bool have_px_dir = (step_px.x != 0 || step_px.y != 0);
+
+	TileIndex tile = mf->tile;
+	for (;;) {
+		for (const Train *tr : VehiclesOnTile<VehicleType::Train>(tile)) {
+			if (tr->vehstatus.Test(VehState::Crashed)) continue;
+			const Train *const tr_head = tr->First();
+			if (tr_head == nullptr) continue;
+			if (tr_head == self_head || tr_head == self_mf) continue;
+			if (tile != mf->tile) return false;
+			if (!have_px_dir) return false;
+			const int dx = tr->x_pos - mf->x_pos;
+			const int dy = tr->y_pos - mf->y_pos;
+			if (step_px.x * dx + step_px.y * dy >= 0) return false;
+		}
+		const TileIndex next = TileAddWrap(tile, step_tile.x, step_tile.y);
+		if (next == INVALID_TILE || !IsCompatibleTrainStationTile(next, consist->tile)) break;
+		tile = next;
+	}
 	return true;
 }
 
@@ -13774,7 +13812,7 @@ static void R3REnsureCouplePair(Train *v)
 	 * drive the candidate filter (the train itself still runs the anchor order). */
 	const Order *const coupling_order = coupler->current_order.IsType(OT_GOTO_COUPLE)
 			? &coupler->current_order
-			: R3RCouplePrepWindowOrder(coupler, nullptr, nullptr);
+			: R3RCouplePrepActiveWindowOrder(coupler);
 
 	/* R3R (2026-10-26): periodic whole-pool dump of every live pair lock. */
 	
@@ -14093,7 +14131,7 @@ static void R3RValidateCouplePairOrderState(Train *v)
 	/* R3R (第 581 轮, D8): 主动方还可能停在"提前配对窗口"里 —— 那时它跑的不是挂接
 	 * 命令，但锁是合法的，不能因为"当前订单不是挂接命令"就把它拆掉。 */
 	const bool prep_window = head->r3r_couple_target != VehicleID::Invalid() &&
-			R3RCouplePrepWindowOrder(head, nullptr, nullptr) != nullptr;
+			R3RCouplePrepActiveWindowOrder(head) != nullptr;
 	if ((head->r3r_couple_target != VehicleID::Invalid() && (goto_couple || prep_window)) ||
 			(head->r3r_couple_requester != VehicleID::Invalid() && wait_couple)) {
 		return;
@@ -14226,6 +14264,55 @@ static const Order *R3RCouplePrepWindowOrder(const Train *v, bool *at_anchor, co
 }
 
 /**
+ * R3R (第 628 轮, KI-859): 锚点命令是否已经真正「到位」。
+ *
+ * 提前配对必须在到达锚点目的地之后才开始（配对扫描/等锁/状态显示），不能因为
+ * 车在执行锚点命令途中临时停一下（红灯、站台内未到停车标）就进入配对状态。
+ * 判据按订单状态而不是"车头踩进站台格 + 速度为 0"：
+ *  - 车站：已进入装卸/待发车/等待等到达后状态（停到站台停车标之后）；
+ *  - 车库：整车已进入目标车库（R3RChainFullyInDepot）。
+ * 路点锚点已按玩家要求禁用（KI-860），这里返回 false。
+ */
+static bool R3RCouplePrepAnchorArrived(const Train *v, const Order *anchor)
+{
+	if (v == nullptr || anchor == nullptr) return false;
+	switch (anchor->GetType()) {
+		case OT_GOTO_STATION:
+			return v->current_order.IsAnyLoadingType() || v->current_order.IsType(OT_LEAVESTATION) ||
+					v->current_order.IsType(OT_WAITING);
+		case OT_GOTO_DEPOT:
+			return v->track == TRACK_BIT_DEPOT && IsRailDepotTile(v->tile) &&
+					GetDepotIndex(v->tile) == anchor->GetDestination().ToDepotID() &&
+					R3RChainFullyInDepot(v);
+		default:
+			return false;
+	}
+}
+
+/**
+ * R3R (第 628 轮, KI-859): 已真正进入「提前配对窗口」的未来挂接命令。
+ *
+ * 与 R3RCouplePrepWindowOrder() 的差别只有 here==0 这一格：执行锚点命令期间必须
+ * 先到位（R3RCouplePrepAnchorArrived）才算进入窗口。here>=1（锚点订单已完成）与
+ * 旧版一致。供配对扫描、锁校验、状态显示调用；R3RCouplePrepWindowOrder() 本身保持
+ * 不变，供"锚点站台强制停车/扣发车"在到位前使用。
+ */
+static const Order *R3RCouplePrepActiveWindowOrder(const Train *v, uint *here_out, const Order **anchor_out)
+{
+	if (here_out != nullptr) *here_out = 0;
+	if (anchor_out != nullptr) *anchor_out = nullptr;
+	bool at_anchor = false;
+	const Order *anchor = nullptr;
+	uint here = 0;
+	const Order *const couple = R3RCouplePrepWindowOrder(v, &at_anchor, &anchor, &here);
+	if (couple == nullptr) return nullptr;
+	if (here == 0 && !R3RCouplePrepAnchorArrived(v, anchor)) return nullptr;
+	if (here_out != nullptr) *here_out = here;
+	if (anchor_out != nullptr) *anchor_out = anchor;
+	return couple;
+}
+
+/**
  * R3R (第 581 轮, 玩家 2026-12-11): is the moving front still standing on the tile
  * the anchor order points at?
  *
@@ -14278,12 +14365,11 @@ static bool R3RCouplePrepBlocksMovement(const Train *v)
 	if (anchor == nullptr) return false;
 
 	/* here == 0：正在执行锚点订单 X。
-	 *   - 已在锚点目的地格上（等锁）⇒ 扣住；
-	 *   - 还在开往锚点的路上 ⇒ 放行，否则永远到不了点 A。 */
+	 *   - 真正到位之后（车站已停到停车标进入装卸/待发车、车库已整车入库）⇒ 扣住；
+	 *   - 还在开往锚点的路上（包括途中被红灯临时停住）⇒ 放行，否则永远到不了点 A，
+	 *     而且"一停车就进入配对状态"。 */
 	if (here == 0) {
-		if (R3RCouplePrepFrontAtAnchorTile(v, anchor)) return true;
-		/* 车库：整车已进库时也扣住（库内没有"目的地格"可站，用库轴判）。 */
-		return anchor->IsType(OT_GOTO_DEPOT) && v->track == TRACK_BIT_DEPOT;
+		return R3RCouplePrepAnchorArrived(v, anchor);
 	}
 
 	/* here == 1：X 刚判完成、订单已推进到 X+1。这正是玩家报的缺口 ——
@@ -14375,7 +14461,7 @@ bool R3RCouplePrepAtStationAnchor(const Train *v)
 bool R3RTrainInCouplePrepWindow(const Vehicle *v)
 {
 	if (v == nullptr || v->type != VehicleType::Train) return false;
-	return R3RCouplePrepWindowOrder(Train::From(v->First()), nullptr, nullptr) != nullptr;
+	return R3RCouplePrepActiveWindowOrder(Train::From(v->First())) != nullptr;
 }
 
 /**
