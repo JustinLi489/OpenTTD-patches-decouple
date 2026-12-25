@@ -9531,33 +9531,18 @@ static const R3RCoupleEnterStamp *R3RFindCoupleEnterStamp(VehicleID id)
 }
 
 /**
- * R3R (KI-182): the priority stamp of a chain's current couple run.
- * @return tick on which the chain entered the order, or 0 when it is not
- *         running a GOTO_COUPLE order right now (i.e. it has no priority).
+ * R3R (第 630 轮, KI-866): a valid pair lock is never stolen by another
+ * locomotive. Previously R3RCouplePairOutranks() allowed a challenger that had
+ * entered its GOTO_COUPLE order earlier (by tick) to displace an established
+ * holder. In practice a locomotive that had just obtained the lock and was
+ * already running with a reservation could lose it mid-way to another train
+ * whose order started earlier; the loser then froze (no pair partner -> the
+ * no-lock gate stops it) with its old reservation still laid down.
+ * First come, first served by lock acquisition: if a target already has a live
+ * two-sided pair partner, the scan simply skips it. A lock is only released by
+ * its own holder leaving the order / being stopped / being destroyed (or when
+ * one half becomes dangling, which R3RGetCouplePairPartner() reports as free).
  */
-static uint64_t R3RCoupleEnterTick(Train *v)
-{
-	if (v == nullptr) return 0;
-	Train *head = Train::From(v->First());
-	if (head == nullptr || !head->current_order.IsType(OT_GOTO_COUPLE)) return 0;
-	const R3RCoupleEnterStamp *stamp = R3RFindCoupleEnterStamp(head->index);
-	return stamp == nullptr ? 0 : stamp->tick;
-}
-
-/**
- * R3R (KI-182): may @p challenger take a consist which @p holder has locked?
- * Only when the challenger entered its couple order strictly earlier. Equal
- * stamps -- and an unknown stamp on either side -- keep the lock with the
- * holder, i.e. the ordinary scan order decides (the player's "否则看游戏心情
- * 排先后").
- */
-static bool R3RCouplePairOutranks(Train *challenger, Train *holder)
-{
-	const uint64_t mine = R3RCoupleEnterTick(challenger);
-	const uint64_t his = R3RCoupleEnterTick(holder);
-	if (mine == 0 || his == 0) return false;
-	return mine < his;
-}
 
 /**
  * Get the vehicle where the decouple point is.
@@ -13923,9 +13908,16 @@ static void R3REnsureCouplePair(Train *v)
 	 * running coupling order; inside a "prepare the pairing early" window it is the
 	 * *future* coupling order, whose destination and temporary couple group then
 	 * drive the candidate filter (the train itself still runs the anchor order). */
+	/* R3R (第 630 轮, KI-866): an existing lock inside the preparation window must
+	 * be maintained with the full window (superset of the active window), so a
+	 * transient "not yet arrived" evaluation cannot release a live lock and let
+	 * another locomotive take the target. A chain without a lock still only
+	 * starts pairing once the active window says it has arrived (KI-859). */
 	const Order *const coupling_order = coupler->current_order.IsType(OT_GOTO_COUPLE)
 			? &coupler->current_order
-			: R3RCouplePrepActiveWindowOrder(coupler);
+			: (coupler->r3r_couple_target != VehicleID::Invalid()
+					? R3RCouplePrepWindowOrder(coupler, nullptr, nullptr)
+					: R3RCouplePrepActiveWindowOrder(coupler));
 
 	/* R3R (2026-10-26): periodic whole-pool dump of every live pair lock. */
 	
@@ -14071,14 +14063,11 @@ R3RUnpairCoupleTargets(coupler);
 		 * §八.2) while the truth was "there is nothing here to couple onto". The
 		 * accepted set is unchanged: this only stops the lie. */
 		if (!R3RCoupleTargetAtOrderStation(coupler, t, coupling_order)) { continue; }
-		/* Somebody else already locked this consist: first come, first served.
-		 * "First" is the tick the order was entered, not the tick this scan ran,
-		 * so a locomotive which is already on its way to a consist is only
-		 * displaced by one which started its couple earlier. */
-		Train *locker = R3RGetCouplePairPartner(t);
-		if (locker != nullptr) {
-			if (!R3RCouplePairOutranks(coupler, locker)) { continue; }
-		}
+		/* Somebody else already locked this consist: a valid lock is never
+		 * displaced (R3R (第 630 轮, KI-866)). First come, first served by
+		 * lock acquisition; stealing an established lock left the previous
+		 * holder frozen with a stale reservation. */
+		if (R3RGetCouplePairPartner(t) != nullptr) { continue; }
 		if (!R3RCoupleAllowedIgnoringPair(coupler, t, coupling_order)) {
 			/* R3R (第 578 轮, KI-816): 这里必须**无条件**排除，不能只在"目的地也不对"
 			 * 时才排除。
@@ -14244,7 +14233,7 @@ static void R3RValidateCouplePairOrderState(Train *v)
 	/* R3R (第 581 轮, D8): 主动方还可能停在"提前配对窗口"里 —— 那时它跑的不是挂接
 	 * 命令，但锁是合法的，不能因为"当前订单不是挂接命令"就把它拆掉。 */
 	const bool prep_window = head->r3r_couple_target != VehicleID::Invalid() &&
-			R3RCouplePrepActiveWindowOrder(head) != nullptr;
+			R3RCouplePrepWindowOrder(head, nullptr, nullptr) != nullptr;
 	if ((head->r3r_couple_target != VehicleID::Invalid() && (goto_couple || prep_window)) ||
 			(head->r3r_couple_requester != VehicleID::Invalid() && wait_couple)) {
 		return;

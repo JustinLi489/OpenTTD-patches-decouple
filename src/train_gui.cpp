@@ -971,12 +971,15 @@ void DrawTrainDetails(const Train *v, const Rect &r, int vscroll_pos, uint16_t v
  * optional separate sprite row and the scroll offset. Returns true when the state changed
  * (the caller should repaint, and OnPaint recomputes the scrollbar line count).
  */
-bool R3RTrainDetailsCargoRowClick(VehicleID veh_id, Rect r, int vscroll_pos, uint16_t vscroll_cap, Point pt)
+bool R3RTrainDetailsCargoRowClick(VehicleID veh_id, Rect r, int line_height, int vscroll_pos, uint16_t vscroll_cap, Point pt)
 {
 	const Vehicle *const vv = Vehicle::GetIfValid(veh_id);
 	if (vv == nullptr || vv->type != VehicleType::Train) return false;
 	const Train *const first = Train::From(vv);
-	const int line_height = r.Height();
+	/* R3R (第 630 轮续, KI-865): `r` is the whole matrix area and `line_height`
+	 * the row pitch. Previously the caller passed a one-line-tall rect, so every
+	 * click below the first visible row was rejected as out of bounds -- only
+	 * whichever wagon happened to be in the top row could be expanded. */
 	if (line_height <= 0 || pt.y < r.top || pt.y > r.bottom) return false;
 	const int click_row = (pt.y - r.top) / line_height;
 	if (click_row < 0 || click_row >= (int)vscroll_cap) return false;
@@ -985,6 +988,28 @@ bool R3RTrainDetailsCargoRowClick(VehicleID veh_id, Rect r, int vscroll_pos, uin
 	for (const Train *cur = first; cur != nullptr; cur = cur->GetNextVehicle()) {
 		if (scroll <= -(int)vscroll_cap) break;
 		GetCargoSummaryOfArticulatedVehicle(cur, _cargo_summary);
+
+		bool can_expand = false;
+		for (const CargoSummaryItem &item : _cargo_summary) {
+			if (IsValidCargoType(item.cargo) && item.amount > 0 && !item.flows.empty()) {
+				can_expand = true;
+				break;
+			}
+		}
+		const bool expanded = R3RIsCargoFlowExpanded(cur);
+		const uint32_t key = cur->index.base();
+		auto toggle = [&]() -> bool {
+			if (!can_expand) return false;
+			if (expanded) {
+				_r3r_expanded_cargo_wagons.erase(key);
+			} else {
+				_r3r_expanded_cargo_wagons.insert(key);
+			}
+			return true;
+		};
+		auto is_click_row = [&](int s) {
+			return s <= 0 && s > -(int)vscroll_cap && -s == click_row;
+		};
 
 		uint dx = 0;
 		const Train *u = cur;
@@ -995,28 +1020,17 @@ bool R3RTrainDetailsCargoRowClick(VehicleID veh_id, Rect r, int vscroll_pos, uin
 			u = u->Next();
 		} while (u != nullptr && u->IsArticGroupMember());
 		const bool separate_sprite_row = (dx > (uint)ScaleSpriteTrad(TRAIN_DETAILS_MAX_INDENT));
-		if (separate_sprite_row) scroll--;
-
-		const bool expanded = R3RIsCargoFlowExpanded(cur);
-		const uint num_lines = R3RGetCargoTabLineCount(_cargo_summary, expanded);
-		bool can_expand = false;
-		for (const CargoSummaryItem &item : _cargo_summary) {
-			if (IsValidCargoType(item.cargo) && item.amount > 0 && !item.flows.empty()) {
-				can_expand = true;
-				break;
-			}
+		/* R3R (第 630 轮, KI-865): with a separate sprite row, the wagon picture row
+		 * is clickable too (players naturally click the picture, not the tiny text
+		 * line below it). */
+		if (separate_sprite_row) {
+			if (is_click_row(scroll)) return toggle();
+			scroll--;
 		}
+
+		const uint num_lines = R3RGetCargoTabLineCount(_cargo_summary, expanded);
 		for (uint i = 0; i < num_lines; i++) {
-			if (scroll <= 0 && scroll > -(int)vscroll_cap && -scroll == click_row) {
-				if (!can_expand) return false;
-				const uint32_t key = cur->index.base();
-				if (expanded) {
-					_r3r_expanded_cargo_wagons.erase(key);
-				} else {
-					_r3r_expanded_cargo_wagons.insert(key);
-				}
-				return true;
-			}
+			if (is_click_row(scroll)) return toggle();
 			scroll--;
 		}
 		if (R3RDetailsWholeConsistCapacity(cur)) break;

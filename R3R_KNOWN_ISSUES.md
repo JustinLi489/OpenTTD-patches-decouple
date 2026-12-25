@@ -35746,3 +35746,32 @@ tick 探针不会触发；要么用 `R3R_UNPAUSE` 这类开关，要么让玩家
   `build\_r629_inc_check.log`：`[435/435] Linking CXX executable openttd.exe`，`RC=0`，
   0 错 0 警；新串在 `build\generated\table\strings.h`，exe 含 `exit-assigned`；
   `build\openttd.exe` 2026-12-25 15:41:56（53 633 024 B），`ReadLints` 0；发布树未编。
+
+
+## 第 630 轮（2026-12-25）：货包 OD 展开困难 / 配对锁疑似被后来者抢占
+
+- **KI-865（中，已实现 + 已编译，游戏内复测待做）列车详情货物页展开货包 OD 困难**：
+  第一版根因：第 629 轮 `R3RTrainDetailsCargoRowClick()` 只匹配文本行，未匹配跨格贴图额外
+  占用的独立贴图行（`separate_sprite_row`），点击车厢图片行无反应。
+  **复测反馈（玩家）**：只有首节载客车厢才有概率展开，或某一节才能展开，其余都不能。
+  **第二轮根因**：`VehicleDetailsWindow::OnClick()` 的 `WID_VD_MATRIX` 分支传入了
+  `.WithHeight(this->resize.step_height)`（一行高）的矩形，命中函数又用该矩形做 `pt.y`
+  越界检查并按 `r.Height()` 当行高 ⇒ 首行外的点击全部被丢弃；滚动后只有首行那节可展开。
+  **第二轮修法**：`R3RTrainDetailsCargoRowClick()` 增加 `line_height` 参数并接收整块矩阵
+  区域；`src\vehicle_gui.cpp` 改传完整内部矩形 + `resize.step_height`；保留独立贴图行
+  可点。`build\openttd.exe` 2026-12-25 16:56:05（`build\_r630b_build.log`，`[4/4] Linking`，
+  RC=0，0 错 0 警，`ReadLints` 0）。备忘 §2.1/§4。
+- **KI-866（高，已实现 + 已编译，游戏内复测待做）配对锁被后来者抢占，先到者被抢锁后卡住**：
+  根因：`R3REnsureCouplePair()` 扫描允许 `R3RCouplePairOutranks()` 以“进入挂接命令更早”为由
+  把已建立的双向锁抢走，导致先锁定并已起程的列车被拆锁，失去 partner 后被
+  `R3RShouldWaitForCouplePair()` 冻住且旧预留残留；另外提前配对窗口的锁维持逻辑用了
+  `R3RCouplePrepActiveWindowOrder()` 瞬时判据，可能误释放锁并抹掉优先权戳。
+  **修法**（`src\train_cmd.cpp`）：目标已有有效双向锁
+  （`R3RGetCouplePairPartner(t) != nullptr`）时扫描一律跳过，不再抢占；删除无用的
+  `R3RCouplePairOutranks()` / `R3RCoupleEnterTick()`（`_r3r_couple_enter_tick` 表保留兼容）；
+  `R3RValidateCouplePairOrderState()` 与已持锁链的 `coupling_order` 选择改用全窗口
+  `R3RCouplePrepWindowOrder()`；无锁链仍用 `R3RCouplePrepActiveWindowOrder()` 维持 KI-859。
+  备忘 §2.2/§4。
+- **本轮构建**：手补 MSVC 环境后 `ninja -C build -j4 openttd.exe`，日志
+  `build\_r630_build.log`：`[6/6] Linking CXX executable openttd.exe`，`RC=0`，0 错 0 警；
+  `build\openttd.exe` 2026-12-25 16:32:20（53 651 968 B），`ReadLints` 0；发布树未编。
