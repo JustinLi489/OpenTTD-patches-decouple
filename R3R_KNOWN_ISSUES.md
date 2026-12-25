@@ -35970,3 +35970,13 @@ tick 探针不会触发；要么用 `R3R_UNPAUSE` 这类开关，要么让玩家
   4. **已修的一处隐患**：636 的 `R3RGetSegmentStationSets()` 让多段共享同一 `all_stations` 做守卫判断（跨段污染）；638 已改为每段独立 `part` 再去重并入，两边结果逐字确定。
   5. **排除项**：`_r3r_expanded_cargo_wagons`（`train_gui.cpp`）为纯 GUI 状态，不参与模拟；631 的 `order_cmd.cpp` 守卫同样无 RNG（`RandomRange` 全文件 0 命中）。
   - 结论：本批改动**无需额外不同步修复**，按当前树提交。
+
+
+## 第 640 轮（2026-12-25）：R3R-v1.1.4gamma 发行版构建与打包
+
+- **KI-876（发行记录）**：标签 `R3R-v1.1.4gamma` → `c277656802`（附注标签）；产物 `R3R-v1.1.4gamma-win64-2026-12-25.zip`（19 042 483 B，149 条目，顶层 `OpenTTD-R3R-v1.1.4gamma/`，md5 `dd9011430e3078a0c35c2c72c049e247`）。
+  - 版本：`build-release/generated/rev.cpp` `_openttd_revision[] = "R3R-v1.1.4gamma"`、hash `c27765680219b5262a5290e58414f887c34745dc`、modified 0、tagged 1；exe 内 `R3R-v1.1.4gamma` 命中 1、`R3R-v1.1.4beta` 命中 0。
+  - 构建：`build-release` 全量（`ninja -t clean` 1245 文件后 `ninja -C build-release -j2 openttd.exe`），`build-release/R3R_v114gamma_build.log` `[991/991] Linking CXX executable openttd.exe`，`NINJA_EXIT=0`，error/LNK/FAILED/warning 计数 0；`build-release/openttd.exe` 2026-12-25 21:07:17，24 141 824 B，md5 `c888155d09eab3ca532885bd354f69ff`；DEFINES 含 `-DR3R_PROBES_DEFAULT=0`。
+  - 语言：66 个 `.lng` 重生于本次构建并替换进包（与 beta 不同，含 631 新串）；语言包版本 `0x3D5D65EC` == `strings.h` `LANGUAGE_PACK_VERSION`。
+  - 包含改动：`a176743c6e`(627)、`37780ed35d`(628)、`58ffce2b9b`(629)、`acaf6c397c`(630)、`c277656802`(631-639)。
+  - 未推送 `origin`、未运行 exe 冒烟。详见 `R3R_release_v1.1.4gamma_memo.md`。
