@@ -35503,3 +35503,170 @@ tick 探针不会触发；要么用 `R3R_UNPAUSE` 这类开关，要么让玩家
 - **发行版构建**：`ninja -C build-release -t clean`（清 1245 文件）后全量重编；手工补 MSVC 14.51.36231 + Windows Kits 10.0.26100.0 环境；日志 `build-release/R3R_v114beta_build.log`，`build-release/R3R_v114beta.done` = `NINJA_EXIT=0`，`[991/991] Linking CXX executable openttd.exe`，错误/警告 0；`build-release/openttd.exe` 2026-12-24 16:53:32，24 120 832 B，md5 `0f0c81a60ac25d903afaf41b3e55b09b`；探针串均 0。
 - **语言文件**：66 个 `.lng` 已全部替换，`simplified_chinese.lng`/`english.lng` md5 与 v1.1.4 相同。
 - **发布包**：`R3R-v1.1.4beta-win64-2026-12-24.zip`（19 016 195 B，md5 `9a37a3a3ae7607f51bb5ed02c422d9b3`），顶层 `OpenTTD-R3R-v1.1.4beta/`，149 条目（137 文件 + 12 目录）；由 v1.1.4alpha 包替换 exe 与 lang 生成；`testzip()` None、反斜杠 0 条、包内 exe md5 与 build-release 一致。发行记录 `R3R_release_v1.1.4beta_memo.md`。
+
+
+## 第 627 轮续三（2026-12-25，基线 v1.1.4beta）：按玩家补救方案恢复「站台进入段不得有非配对链」
+
+- **背景**：第 627 轮前两版修复（在 `stash@{0}`）未生效并引入二次回归（提前配对窗口出库车被新判据
+  钉死在车库口，日志 `R3R_627.log` 的 `PRESTOP627 ... ord=1`）。玩家裁定：暂存进度、回退到
+  `R3R-v1.1.4beta`（`061e4205a9`），先论证第 528 轮删除 `FindSafeCouplePositionProc()` 的原因（已做：
+  玩家认可的收敛方案 P0+M1，技术理由是消除回溯层用试订把预留软成本硬化成硬否决；但方案 R-528-5
+  把 KI-562 多链头保护标为“有意放弃、以后订单层补”而从未落地，且 `_r3r_couple_path_blocked`
+  清零只在废弃入口、`TryReservePath()` 失败不置假 `path_found` 两处接线漏迁），再由玩家给出补救方案。
+- **玩家补救方案原话（2026-12-25）**：「检测配对者靠近自己的那一端所在格一直到站台靠近自己
+  那边的末端格，在这些格上面必须没有除配对伙伴之外的其它链，否则列车不得起步。注意它与配对锁
+  未建立的不得起步，这两个不得起步的关系应当协调，不要因此引入回归。」
+- **落地（仅 `src\train_cmd.cpp`，基线 v1.1.4beta，未碰 `.h`）**：
+  - 新增 `R3RPlatformApproachBlockedByForeignTrain(v, partner)`：取 partner 链头/链尾中离
+    `v->GetMovingFront()` 更近的为近端；近端在站台则用其格，否则扫 partner 链取最近站台格；
+    沿站台轴找两端并取离自己更近的一端为 `side_end`；从近端格（不同轴线/另一端之外则退回站台锚点格）
+    沿轴走到 `side_end`，逐格检查 `VehiclesOnTile<Train>`，除撞毁车/本链/配对伙伴之外的任何链
+    即判阻断。
+  - `R3RShouldWaitForCouplePair()`：无锁分支逐字保留；有锁时仅当当前订单为非车库型
+    `OT_GOTO_COUPLE` 且 `v->track != TRACK_BIT_DEPOT` 才调用新判据，其余（提前配对窗口的锚点/
+    普通订单、车库型挂接、库内列车）放行，确保两套「不得起步」互斥且不重现第 627 轮二次回归。
+  - 临时诊断日志 `D://sourcecode of JGRPP\R3R_627.log` 追加 `PLATWAIT ...`（每 8 tick 节流、
+    上限 300 行），便于复测确认命中。
+  - **载具名称/编号继承（KI-857）暂缓**（玩家指示）。
+- **构建**：手工 MSVC 环境 `ninja -C build -j 2 openttd.exe`，`[3/3] Linking`，`RC=0`，0 错 0 警，
+  `build\openttd.exe` 2026-12-25 10:24:08（53 620 736 B，版本串 `R3R-v1.1.4beta-m`），
+  `ReadLints` 0，exe 命中 `PLATWAIT`；发布树未动。
+- **复测判据**：①撞车场景配对机车被按住等待（出现 `PLATWAIT`）、第三方离开站台段后自动恢复挂接；
+  ②提前配对「出库→到站→挂接」不卡死；③车库型挂接/库内/普通订单逐字不变；④无锁仍按原规则；
+  ⑤本链与配对伙伴车辆不被误判占格。
+- 备忘：`R3R_v114beta_decouple_identity_round627_memo.md`。
+
+
+## 第 627 轮续四（2026-12-25）：站台段扫描纳入已撞毁列车；名称选举回退定位到 93b90cb70d
+
+- **站台段扫描修正**（玩家 2026-12-25 指示）：「对扫描到的列车，只跳过本链和配对伙伴，
+  已撞毁列车同样是那个地方不安全的证明」。`R3RPlatformApproachBlockedByForeignTrain()`
+  删除 `VehState::Crashed` 跳过，只跳过本链与配对伙伴。内测树已重编（`build\openttd.exe`
+  2026-12-25 10:30:22，53 620 736 B，0 错 0 警，`build\_r627h_build.log`）；发布树未动。
+- **名称选举（KI-857 线索）根因定位**：`93b90cb70d`（2026-12-05，第 538 轮 KI-746/747）给
+  `R3RRenumberPriorities()` 加了“必须 `{1..N}` 排列否则按物理顺序重赋”的校验，但
+  `R3RReelectControlSegment()` 先 `holder->r3r_priority = 0` 再调用它；`0` 不在 `{1..N}` ⇒
+  触发 `compact=false` ⇒ 按物理链顺序重赋 ⇒ holder 拿不到 1、控制段退回物理链头；
+  控制段 = 最小 `r3r_priority`，故 `R3RBorrowControlTraitsLive`/`R3RSyncSegmentTraits`/
+  `R3RSegmentName` 全部按链头取值，表现为名称/车号改回取链头。改动前的 `R3RRenumberPriorities`
+  是纯稳定排序（`0` 最小 ⇒ holder 排 1），重选正确。该提交包含于 v1.0.9 起所有发行版
+  （含 v1.1.4beta）。最小修法建议（未实施，待拍板）：排列校验接受单次 `0` 哨兵，或重选改为
+  “先取出 holder、其余压实后整体后移、再把 holder 置 1”。备忘
+  `R3R_v114beta_decouple_identity_round627_memo.md` 第五轮。
+
+
+## 第 627 轮续五（2026-12-25 10:41）：修复 93b90cb70d 引入的名称选举回归（保留联机同步）
+
+- **背景**：`93b90cb70d`（第 538 轮 KI-741/746/747，修联机不同步）给 `R3RRenumberPriorities()`
+  加了「输入不是 `{1..N}` 排列就按物理链顺序重赋」的校验，而 `R3RReelectControlSegment()`
+  仍是「`holder->r3r_priority = 0; R3RRenumberPriorities(chain);`」⇒ `0` 被当成非法输入 ⇒
+  按物理序重赋 ⇒ holder 拿不到 1、控制段退回链头 ⇒ 名称/车号退回取链头（KI-857 根因）。
+- **修法（仅 `src\train_cmd.cpp` `R3RReelectControlSegment()`，未碰 `.h`）**：不再用 `0` 哨兵，
+  就地把 holder 确定性提升为控制段：
+  - 先用与 `R3RRenumberPriorities()` 同一判据校验现有 pri 是否 `{1..N}` 排列；
+  - 合法排列：`holder = 1`，其余按现有 pri 升序稳定压实 `2..N`；
+  - 非排列：`holder = 1`，其余按物理链序压实 `2..N`（与 `R3RRenumberPriorities()` 兜底同口径）。
+  - `R3RRenumberPriorities()` 本体（KI-741/746/747）、`R3RSettleChainSegments()` 末尾压实、
+    读档重建等均未改动；重选结果是合法 `{1..N}`，settle 末尾稳定排序保持原序。
+- **联机同步**：新逻辑只用两端一致的数据（段集合、现有 pri（入档且进状态校验和 `train_cmd.cpp:21620`）、
+  物理链序、持表段），保持 `{1..N}` 不变量与“陈旧值走物理序”的防失步口径。
+- **构建**：手工 MSVC 环境 `ninja -C build -j 2 openttd.exe`，`[3/3] Linking`，`RC=0`，0 错 0 警
+  （`build\_r627i_build.log`），`build\openttd.exe` 2026-12-25 10:41:12（53 620 736 B），
+  `ReadLints` 0；发布树未动。
+- **复测判据**：①多段被动链/解挂/车库拖动换持表段后，链头显示名称/车号 = 控制段那一套；
+  ②两端 `r3r_priority` 始终 `{1..N}` 且一致；③单段链与 `holder == cur` 场景逐字不变。
+
+
+## 第 627 轮续六（2026-12-25 11:07）：名称继承改为按控制段（排程所有者）选举
+
+- **玩家反馈**：撞毁已修好，但名称选举仍未修好；「排程选举是正常的，只是名称这边非指针性
+  的选举异常」。
+- **根因**：`Couple()` 名称借用块用 `u->name`（等待链物理链头，非指针性），排程交接却用
+  控制段（持表段 `couple_owner`/`R3RGetControlSegment`）。控制段不是等待链链头时（多段被挂链、
+  解挂重排、车库拖动换过持表段），名称退回取链头。上一轮修好 `R3RReelectControlSegment`
+  后控制段与排程所有者对齐，本轮把名称源也对齐过去。
+- **修法**：`src\train_cmd.cpp` `Couple()` 名称块改为取 `R3RGetControlSegment(v)` 的
+  名称：`name_backup` → 活名 `name` → `R3RSegmentSectionName()` → 全部为空时回落 `u->name`；
+  借用簿记（源备份停放 / 链头原名停放 / 复制到 v->name）沿用旧逻辑；新增临时探针
+  `NAME627 ...`（`R3R_627.log`）。
+- **上一轮 reelect 修改**：经复核无害且为“排程所有者 = priority 最小段”的对齐所需，保留。
+- **构建**：`ninja -C build -j 2 openttd.exe`，`[3/3] Linking`，`RC=0`，`build\openttd.exe`
+  2026-12-25 11:07:46（53 627 392 B），`NAME627` 命中，`ReadLints` 0；发布树未动。
+- **复测判据**：①控制段非链头的耦合场景，合并链名称 = 控制段名称；②单段等待链行为不变；
+  ③有偏差时看 `R3R_627.log` 的 `NAME627` 行（ctrl/src/inherit/len）。
+
+
+## 第 627 轮续七（2026-12-25 11:17）：名称源改为「段行 → 活名 → 停放副本」并刷新控制段停放副本
+
+- **玩家疑问**：上一版的 `name_backup → 活名 → 段行` 能否在多次解挂/连挂的多段行为里选对名字
+  （`name_backup` 容易被覆写）。
+- **结论：不能**。`name_backup` 仅在空时写入，改名（`CmdRenameVehicle`）只更新链头活名与控制段
+  段行（`R3RSegmentStoreTraits`），不同步 `name_backup`；且 settle 的
+  `R3RBorrowControlTraitsLive()` 以 `ctrl->name_backup` 非空覆盖链头活名 ⇒ 陈旧副本会把选对的
+  名称改回去；多段行为中 `name_backup` 还会随段头 swap / 被他车拣回 / 留下重复副本。
+- **修法**（`src\train_cmd.cpp` Couple 名称块）：
+  - 控制段当前名称按 `段行 R3RSegmentRecord::name → 活名 name → 停放副本 name_backup` 取
+    （单段无段行落活名；全空回落 `u->name`）；
+  - 继承后刷新控制段停放副本 `ctrl->name_backup = 继承名`（控制段为 u 时刷新 `u->name_backup`），
+    与 settle 的 `R3RBorrowControlTraitsLive()` 对齐，避免被副本陈旧值覆盖。
+  - `NAME627` 探针追加 `src_bk=` 字段。
+- **构建**：`ninja -C build -j 2 openttd.exe` `[3/3] Linking`，`RC=0`，0 错 0 警
+  （`build\_r627k_build.log`），`build\openttd.exe` 2026-12-25 11:16:57（53 627 392 B），
+  `ReadLints` 0；发布树未动。
+- 备忘 `R3R_v114beta_decouple_identity_round627_memo.md` 第八轮。
+
+
+## 第 627 轮续八（2026-12-25 12:12）：名称唯一权威 = 控制段段行（玩家设想落地）
+
+- **玩家设想**：选名一定是控制段的；控制段无自定义名 → 显示列车 N，有分组 → 分组名，
+  有自定义名 → 自定义名；设一个唯一权威，重链选名指向它即可。
+- **落地**：控制段段行 `R3RSegmentRecord::name` 为名称唯一权威（单段链无段行时链头活名
+  为权威）；`name_backup` 降级为历史兜底，不再参与选择。
+  - `src\couple_group.cpp`：新增 `R3RControlSegmentAuthoritativeName()` 与
+    `R3RRenameControlSegment()`（不写头文件，调用方手写 extern）；`R3RSegmentName` 控制段视图
+    返回控制段权威名（显示层已有 自定义名→分组名→列车N 回退）；`R3RSegmentGroupID`/
+    `R3RSegmentUnitNumber` 控制段视图先读控制段段行；`R3RSegmentStoreTraits` 不再用
+    `name_backup` 覆盖控制段行名。
+  - `src\vehicle_cmd.cpp`：`CmdRenameVehicle` 改名/重置直接写控制段段行并同步控制段活名缓存。
+  - `src\train_cmd.cpp`：`Couple()` 只取控制段权威名、无名则清空链头活名；`R3RBorrowControlTraitsLive`
+    / `R3RBorrowControlTraits` / `R3RSyncSegmentTraits` / `R3RSyncHiddenSegmentTraits` /
+    `DecoupleTrain` 名称归还 / `R3RRestoreTrainName` 全部改为段行权威优先、借用中不取回停放名。
+- **构建**：`ninja -C build -j2 openttd.exe` `[5/5] Linking`，`RC=0`，0 错 0 警，
+  `build\openttd.exe` 2026-12-25 12:12:46（53 627 392 B），`ReadLints` 0；发布树未动。
+- **复测判据**：①多段多次解挂/连挂后链头名称 = 控制段段行名（含改名后）；②控制段无名显示
+  分组名/列车 N；③单段链行为不变；④`R3R_627.log` `NAME627` 可核对 inherit/len/ctrl_bk。
+
+
+## 第 627 轮续九（2026-12-25 12:29）：A 车挂 B 仍显示 A 名称 —— 优先级合并前漏打被并入段 ★
+
+- **玩家反馈**：「经历了名称权威归一化之后 A 车去挂 B，显示的还是 A 车的名称，而非期望的 B」。
+- **根因**：`Couple()` 中 `R3RMergePriorities` / `R3RRenumberPriorities(v)` / `R3RReelectControlSegment` 跑在
+  `merged_first->SetSegmentFront()` 之前；`R3RGetSegmentHeads(v)` 只认链头与 ★ 车 ⇒ 段集合只有
+  `[A]`：Merge 抬 A=2 后，Renumber 因不是 `{1..N}` 按物理序压回 A=1（B 仍为 1），Reelect 因
+  `segs.size()<2` 早退，`R3RGetControlSegment(v)` 指向 A ⇒ 名称权威取 A；之后 settle 压实
+  `[A(1),B(1)]` 又按物理序得 A=1/B=2，`R3RBorrowControlTraitsLive` 走 `ctrl==chain` 把链头名恢复成 A。
+  排程执行用 `couple_owner`（来自 passive 列表）所以正确 —— 与玩家「排程正常、名称错」吻合。
+- **修法**：在 `R3RMergePriorities` 前先按同一条件（`R3RIsCarOnlyFormation(u) || TrainHasEngine(merged_first)`）
+  给 `merged_first->SetSegmentFront()`，段集合完整后 B=1/A=2，控制段、名称权威、借用层、settle 一致指向 B。
+  后续 ★/SegmentBack/tail 规范块不动。
+- **构建**：`ninja -C build -j2 openttd.exe` `[3/3] Linking`，`RC=0`，0 错 0 警（`build\_r627o_build.log`），
+  `build\openttd.exe` 2026-12-25 12:29:38（53 627 392 B），`ReadLints` 0；发布树未动。
+- **复测判据**：①A 挂 B 后链头名称/车号 = B；②解挂各回其名；③多段/翻转挂接控制段正确；
+  ④`R3R_627.log` `NAME627` 的 ctrl 为 B。
+
+
+## 第 627 轮续十（2026-12-25 13:15）：A 挂 B 仍显示 A —— non_leading_engines_keep_name 开关整块跳过名称块
+
+- **现场日志**（`R3R_627.log` 13:09）：`C627-ENTRY → C627-PRE → C627-SEAM circ=0 →
+  C627-ORD owner=2 hasEff=1 nonlead=1`，无 `NAME627`。合并成功、接缝正常、排程交接分支已进，
+  但 `non_leading_engines_keep_name == true`，名称块整体被
+  `if (!_settings_game.vehicle.non_leading_engines_keep_name && ...)` 跳过；车号块无此门禁，
+  于是「排程/车号交接了、名字没交接」。
+- **修法**（`src\train_cmd.cpp`，去掉三处该开关门禁；只影响 R3R 段身份路径）：
+  `R3RParkTrainName()` 删除 `if (non_leading...) return;`；`R3RBorrowControlTraitsLive()` 名字块
+  删除外层 `if (!non_leading...)`；`Couple()` 名称块条件改为 `if (r3r_name_ctrl != nullptr)`。
+  另加诊断标记 `C627-PRE/TTCFAIL/SEAM/ORD`（沿用 `R3R_627.log`，问题收口后可删）。
+- **构建**：`ninja -C build -j2 openttd.exe` `RC=0`，0 错 0 警（`build\_r627r_build.log`），
+  `build\openttd.exe` 2026-12-25 13:15:41（53 627 392 B），`ReadLints` 0；发布树未动。
+- **复测**：A 挂 B 后链头名称应取 B 的控制段权威名（无自定义名则回退分组名/列车 N）；
+  `R3R_627.log` 出现 `NAME627 ... ctrl=2 inherit=..`。

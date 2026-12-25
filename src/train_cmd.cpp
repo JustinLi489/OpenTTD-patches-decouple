@@ -64,6 +64,8 @@
 #include "misc_cmd.h"
 #include "tile_cmd.h"
 #include "couple_group.h"
+/* R3R (第 627 轮续八, KI-857): implemented in couple_group.cpp; the control segment's authoritative name (segment row first). */
+extern std::string R3RControlSegmentAuthoritativeName(const Vehicle *chain);
 #include "train_cmd.h"
 #include "vehicle_cmd.h"
 #include "tbtr_template_vehicle_cmd.h"
@@ -4282,7 +4284,10 @@ static bool R3RParkOwnOrderProgress(Train *chain)
 static void R3RParkTrainName(Vehicle *v, bool name_is_borrowed = false)
 {
 	if (v == nullptr) return;
-	if (_settings_game.vehicle.non_leading_engines_keep_name) return;
+	/* R3R (第 627 轮续十, KI-857): 名称身份跟控制段走是 R3R 的段语义，不再受原生
+	 * non_leading_engines_keep_name 开关管辖 —— 该开关打开时名称块原本整块跳过，
+	 * 会出现「排程/车号交接了、名字没交接」（玩家现场 C627-ORD nonlead=1），与
+	 * R3RParkTrainName 也不再对称。停放/返还照常执行。 */
 	/* R3R (第 185 轮 / KI-280): 借来的名字不是"自己的名字"，停成备份会在归还时
 	 * 把别人的名字还回来。 */
 	if (!name_is_borrowed && v->name_backup.empty() && !v->name.empty()) v->name_backup = v->name;
@@ -4293,6 +4298,10 @@ static void R3RParkTrainName(Vehicle *v, bool name_is_borrowed = false)
 static void R3RRestoreTrainName(Vehicle *v)
 {
 	if (v == nullptr || v->name_backup.empty()) return;
+	/* R3R (第 627 轮续八, KI-857): 借用中的链头穿的应是控制段的名字（来自段行权威）；
+	 * 活名空 ≠ 应取回自己的停放名。否则控制段无名时这里会把链头自己的名字复活，
+	 * 把"按控制段选名"又打回链头。 */
+	if (v->r3r_orders_borrowed) return;
 	if (v->name.empty()) {
 		v->name = v->name_backup;
 		v->name_backup.clear();
@@ -6907,17 +6916,20 @@ static void R3RBorrowControlTraits(Train *chain, const char *tag)
 	/* 行里永远不存 GroupID::Invalid()（界面会把它显示成 65535），统一归到"未分组"。 */
 	const GroupID own_group_row = (own_group == GroupID::Invalid()) ? DEFAULT_GROUP : own_group;
 
-	std::string own_name;
-	if (!chain->name_backup.empty()) {
-		own_name = static_cast<std::string_view>(chain->name_backup);
-	} else if (!borrowed) {
-		own_name = static_cast<std::string_view>(chain->name);
-	}
-
 	bool changed = false;
 	if (own_unit != 0 && own_row->unitnumber != own_unit) { own_row->unitnumber = own_unit; changed = true; }
 	if (own_row->group_id != own_group_row) { own_row->group_id = own_group_row; changed = true; }
-	if (!own_name.empty() && !(own_row->name == own_name.c_str())) { own_row->name = own_name; changed = true; }
+	/* R3R (第 627 轮续八, KI-857): 段行是名称的唯一权威 —— 已有名不再改写；仅在空行时
+	 * 用停放副本（或未借用时的活名）补齐。 */
+	if (own_row->name.empty()) {
+		std::string own_name;
+		if (!chain->name_backup.empty()) {
+			own_name = static_cast<std::string_view>(chain->name_backup);
+		} else if (!borrowed) {
+			own_name = static_cast<std::string_view>(chain->name);
+		}
+		if (!own_name.empty()) { own_row->name = own_name; changed = true; }
+	}
 
 	
 }
@@ -6989,7 +7001,9 @@ static void R3RSyncSegmentTraits(Train *chain, const char *tag)
 	 * and dies on address 0 with no assertion (crash 2026-09-28T185855Z, this line).
 	 * TinyString::operator==(const char*) maps that nullptr onto "", and the
 	 * assignment goes through TinyString's implicit string_view conversion. */
-	if (!(traits->name == row->name.c_str())) { row->name = traits->name; changed = true; }
+	/* R3R (第 627 轮续八, KI-857): 控制段段行名称是唯一权威，已有名不再用链头缓存覆盖；
+	 * 仅空行时从缓存（此时已由 R3RBorrowControlTraitsLive 对齐到权威名）补齐。 */
+	if (row->name.empty() && !(traits->name == row->name.c_str())) { row->name = traits->name; changed = true; }
 
 	if (!changed) return;
 }
@@ -7113,12 +7127,13 @@ static void R3RSyncHiddenSegmentTraits(Train *chain, const char *tag)
 		bool changed = false;
 		if (row->unitnumber != unit) { row->unitnumber = unit; changed = true; }
 		if (row->group_id != group) { row->group_id = group; changed = true; }
-		/* TinyString::operator==(const char*) maps its nullptr onto "" (KI-245), and
-		 * the assignment goes through its implicit string_view conversion, so an empty
-		 * parked name leaves the row empty and never dereferences a nullptr. */
-		if (have_parked_name ? !(seg->name_backup == row->name.c_str()) : !(seg->name == row->name.c_str())) {
-			row->name = have_parked_name ? std::string(static_cast<std::string_view>(seg->name_backup)) : std::string(static_cast<std::string_view>(seg->name));
-			changed = true;
+		/* R3R (第 627 轮续八, KI-857): 隐藏段的段行名称同样是唯一权威，已有名不再被
+		 * 停放副本/活字段覆盖；仅空行时用停放副本（无则活名）补齐。 */
+		if (row->name.empty()) {
+			const std::string nm = have_parked_name
+					? std::string(static_cast<std::string_view>(seg->name_backup))
+					: std::string(static_cast<std::string_view>(seg->name));
+			if (!nm.empty()) { row->name = nm; changed = true; }
 		}
 
 		if (!changed) continue;
@@ -7882,8 +7897,17 @@ static Train *R3ROrderListHolderInChain(Train *chain, OrderList *ol)
  * 有该表（孤儿表）时一概不动，因此单段链与非分歧场景逐字节不变。
  *
  * 调用顺序约束：必须在 R3RRenumberPriorities() 之后、R3RSyncDrivingOrders() /
- * Couple() 的借用移交之前 —— 前者保证 rank 连续（压到 0 才是唯一最小），后者保证
- * 下游读到的 owner 就是重发后的那一位。
+ * Couple() 的借用移交之前 —— 前者保证 rank 连续，后者保证下游读到的 owner
+ * 就是重发后的那一位。
+ *
+ * R3R (第 627 轮续五, KI-857): 重发号码牌不再用「先置 0 再调
+ * R3RRenumberPriorities()」的写法 —— KI-741 给后者加了「输入必须是 {1..N}
+ * 排列，否则按物理顺序重赋」的校验，`0` 会被判成非法输入、holder 拿不到 1，
+ * 控制段恒定退回物理链头（名称/车号改回取链头的根因）。现改为在此就地、
+ * 确定性地把 holder 排到 1：输入为合法排列时其余段按现有优先级稳定排序为
+ * 2..N；输入非法（陈旧/重复值）时其余段按物理链序 2..N（与
+ * R3RRenumberPriorities() 的兜底同口径）。只依赖两端一致的数据（段集合、
+ * 现有 pri、物理链序、排程持表者），不引入本端历史 ⇒ 联机两端结果相同。
  *
  * @param chain Head of the consist.
  * @param tag   Probe tag of the calling commit point.
@@ -7910,8 +7934,45 @@ static void R3RReelectControlSegment(Train *chain, const char *tag)
 	Train *const holder = R3ROrderListHolderInChain(chain, ol);
 	if (holder == nullptr || holder == cur) return; /* 号码牌已指对，或表无主 */
 
-	holder->r3r_priority = 0;
-	R3RRenumberPriorities(chain);
+	/* R3R (第 627 轮续五, KI-857): 确定性提升 holder 为控制段（号码牌 1）。
+	 * 不传 0 给 R3RRenumberPriorities()（那会被 KI-741 的 {1..N} 排列校验当成
+	 * 非法输入并按物理顺序重赋，holder 拿不到 1 ⇒ 控制段退回链头）。 */
+	std::vector<uint16_t> have;
+	have.reserve(segs.size());
+	for (Train *s : segs) have.push_back(s->r3r_priority);
+	std::sort(have.begin(), have.end());
+	bool compact = true;
+	for (size_t i = 0; i < have.size(); i++) {
+		if (have[i] != (uint16_t)(i + 1)) { compact = false; break; }
+	}
+
+	if (!compact) {
+		/* 陈旧/重复值不可信：holder 置 1，其余按物理链序压实（与
+		 * R3RRenumberPriorities() 的兜底同口径；物理序两端一致）。 */
+		uint16_t next = 1;
+		holder->r3r_priority = next++;
+		for (Train *s : segs) {
+			if (s != holder) s->r3r_priority = next++;
+		}
+		return;
+	}
+
+	/* 合法排列：holder 置 1，其余按现有优先级升序（无并列）压实为 2..N。 */
+	holder->r3r_priority = 1;
+	uint16_t next = 2;
+	std::vector<Train *> rest;
+	rest.reserve(segs.size() - 1);
+	for (Train *s : segs) {
+		if (s != holder) rest.push_back(s);
+	}
+	while (!rest.empty()) {
+		size_t best = 0;
+		for (size_t i = 1; i < rest.size(); i++) {
+			if (rest[i]->r3r_priority < rest[best]->r3r_priority) best = i;
+		}
+		rest[best]->r3r_priority = next++;
+		rest.erase(rest.begin() + best);
+	}
 }
 
 static void R3RBorrowControlTraitsLive(Train *chain, const char *tag);
@@ -8845,10 +8906,21 @@ static void R3RBorrowControlTraitsLive(Train *chain, const char *tag)
 			unborrowed = true;
 		}
 
-		if (!chain->name_backup.empty() && chain->name != chain->name_backup.c_str()) {
-			chain->name = chain->name_backup;
-			chain->name_backup.clear();
-			unborrowed = true;
+		/* R3R (第 627 轮续八, KI-857): 控制段退回链头自己时，以本段段行为准恢复名字
+		 * （段行权威；无段行/行空才用停放副本）。 */
+		{
+			const R3RSegmentRecord *const own_row = (chain->r3r_segment_id != R3R_SEGMENT_NONE)
+					? R3RSegmentGet(chain->r3r_segment_id) : nullptr;
+			std::string own_name;
+			if (own_row != nullptr && !own_row->name.empty()) own_name = own_row->name;
+			else if (!chain->name_backup.empty()) own_name = std::string(static_cast<std::string_view>(chain->name_backup));
+			if (!own_name.empty()) {
+				if (!(chain->name == own_name.c_str())) {
+					chain->name = own_name;
+					unborrowed = true;
+				}
+				if (!chain->name_backup.empty()) chain->name_backup.clear();
+			}
 		}
 
 		/* R3R (第 194 轮，第 292 轮 / C-3 改口径): 分组**不在**借用层里 —— 它属于段，
@@ -8909,12 +8981,20 @@ static void R3RBorrowControlTraitsLive(Train *chain, const char *tag)
 	 * 二次进入（已在穿借来的名 == 将要借的名）⇒ 自动跳过，仍然不会把借名停成自己的名
 	 * —— 第 185 轮 / KI-280 的意图由此保留，且整块幂等。
 	 * 号侧同理（外层的 chain->unitnumber != ctrl->unitnumber_backup 已提供同一保护）。 */
-	if (!_settings_game.vehicle.non_leading_engines_keep_name && !ctrl->name_backup.empty()) {
-		if (chain->name_backup.empty() && !chain->name.empty() && !(chain->name == ctrl->name_backup.c_str())) {
+	/* R3R (第 627 轮续八, KI-857): 名字取自控制段的**权威名称**（段行 → 活名 → 停放副本），
+	 * 不再直接用 ctrl->name_backup（陈旧副本会把选对的名称改回去）。控制段无名时把链头
+	 * 活名清空，让显示回退「分组名 / 列车 N」。 */
+	{
+		/* R3R (第 627 轮续十, KI-857): 同上，去掉 non_leading_engines_keep_name 门禁 ——
+		 * 名称必须跟控制段权威一致。 */
+		const std::string ctrl_name = R3RControlSegmentAuthoritativeName(ctrl);
+		if (chain->name_backup.empty() && !chain->name.empty() &&
+				(ctrl_name.empty() || !(chain->name == ctrl_name.c_str()))) {
 			chain->name_backup = chain->name;
 		}
-		if (!(chain->name == ctrl->name_backup.c_str())) {
-			chain->name = ctrl->name_backup;
+		if (!((ctrl_name.empty() && chain->name.empty()) || (chain->name == ctrl_name.c_str()))) {
+			if (ctrl_name.empty()) chain->name.clear();
+			else chain->name = ctrl_name;
 			changed = true;
 		}
 	}
@@ -10478,17 +10558,26 @@ static Train *DecoupleTrain(Train *v, bool allow_in_depot = false)
 			 * 的说明）—— 借用态下链头的活名就是控制段那一套，凭 name_backup 非空
 			 * 再"还"一次等于用另一套凭证推翻 settle 刚做完的 (c)。现场签名就是
 			 * `NAME-RESTORE veh=27 side=head`（1726）。u 侧的名取回在上一行，照旧。 */
-			
-		} else if (!v->name_backup.empty()) {
-			v->name = v->name_backup;
+		} else {
+			/* R3R (第 627 轮续八, KI-857): 本段自己的名字由**本段段行**作权威（段行
+			 * → 停放副本），不再让陈旧 name_backup 直接覆盖 settle 刚按控制段对齐的名字。 */
+			std::string own_name;
+			if (v->r3r_segment_id != R3R_SEGMENT_NONE) {
+				const R3RSegmentRecord *const own_row = R3RSegmentGet(v->r3r_segment_id);
+				if (own_row != nullptr && !own_row->name.empty()) own_name = own_row->name;
+			}
+			if (own_name.empty() && !v->name_backup.empty()) own_name = std::string(static_cast<std::string_view>(v->name_backup));
+			if (!own_name.empty()) {
+				if (!(v->name == own_name.c_str())) v->name = own_name;
+			} else if (!u->name.empty() && std::string_view(v->name) == std::string_view(u->name)) {
+				/* R3R (第 181 轮 / KI-277)：「链头本来就没有名字」的借用没法靠停放副本
+				 * 认出来 —— 当时无值可停，name_backup 空着，归还块整支被跳过，链头
+				 * 于是永久顶着别家车底的名字（玩家报的"这个场景根本没有 48 号车"）。
+				 * Couple() 现在不再清空 u->name，因此"活字段仍等于等待方自己的名字"
+				 * 就是这次借用的凭据，把借来的显示名清回"没有名字"（可逆、不丢数据）。 */
+				v->name.clear();
+			}
 			v->name_backup.clear();
-		} else if (!u->name.empty() && std::string_view(v->name) == std::string_view(u->name)) {
-			/* R3R (第 181 轮 / KI-277)：「链头本来就没有名字」的借用没法靠停放副本
-			 * 认出来 —— 当时无值可停，name_backup 空着，归还块整支被跳过，链头
-			 * 于是永久顶着别家车底的名字（玩家报的"这个场景根本没有 48 号车"）。
-			 * Couple() 现在不再清空 u->name，因此"活字段仍等于等待方自己的名字"
-			 * 就是这次借用的凭据，把借来的显示名清回"没有名字"（可逆、不丢数据）。 */
-			v->name.clear();
 		}
 	}
 	/* R3R（2026-09-22，第 292 轮 / KI-463 改口径 C-3）：解挂时两半各自收敛自己的
@@ -12970,6 +13059,26 @@ static void Couple(Train *v, Train *u)
 	 * R3R (KI-187): 被动/主动段列表按**合并后**的实际段头重采。被动侧 = 被并入的
 	 * 车组部分(merged_first 起至链尾),主动侧 = 合并链上其余段头(集合差);折叠
 	 * 修正搬迁段头身份后,只有重采才能指向真正持有排程的那辆车。 */
+	/* R3R (第 627 轮续九, KI-857): **先给被并入段打 ★**，再做优先级合并/压实/重选。
+	 *
+	 * `R3RGetSegmentHeads(v)` 只把链头本身与带 ★ 的车当成段头。★ 原本在下面
+	 * 「u_was_caronly || TrainHasEngine(merged_first)」块才打（那时身份交接与借用
+	 * 已经做完），于是这里的段集合只看到主动方 [A]：`R3RMergePriorities()` 把
+	 * A 抬到 2 之后，`R3RRenumberPriorities()` 看到 segs=[A(pri=2)]（不是 {1..N}），
+	 * 走"按物理顺序重赋"把它压回 1 ⇒ A 与 B 同为 1；之后 settle 的压实看到
+	 * [A(1),B(1)] 又按物理顺序得 A=1、B=2 ⇒ **控制段恒定退回物理链头 A**
+	 * （名/号/分组借用与 R3RControlSegmentAuthoritativeName 全部跟着选错）——
+	 * 玩家现场「A 车去挂 B，显示的还是 A 的名称」。
+	 * 先把 ★ 打上，段集合就是完整的 [A,…] + [B,…]：Merge 后 B=1、A=2 是合法排列，
+	 * Renumber 保持原序、Reelect 能以 B 为控制段、后续 settle 也一致。
+	 * 后面的 SetSegmentFront/SegmentBack/tail 块保持不动（幂等，负责 B 的段右边界）。 */
+	{
+		const bool r3r_merged_caronly = R3RIsCarOnlyFormation(u);
+		if (r3r_merged_caronly || TrainHasEngine(merged_first)) {
+			merged_first->SetSegmentFront();
+		}
+	}
+
 	const std::vector<Train *> passive_segs_now = R3RGetSegmentHeads(merged_first);
 	std::vector<Train *> active_segs_now = R3RGetSegmentHeads(v);
 	active_segs_now.erase(std::remove_if(active_segs_now.begin(), active_segs_now.end(),
@@ -13125,17 +13234,52 @@ static void Couple(Train *v, Train *u)
 		 *
 		 * 注意：name_backup 目前是 NOSAVE（vehicle_base.h:380），耦合状态直接存档
 		 * ⇒ 读档后链头自己的名字取不回来（这是本条留下的已知残留，见 KI-261 备注）。 */
-		if (!_settings_game.vehicle.non_leading_engines_keep_name && !u->name.empty()) {
-			/* R3R (第 185 轮 / KI-280): 名字侧与号侧同一条规则 —— 借用中（was_borrowing，
-			 * 即 v 身上这件名字就是上一次耦合借来的）时【不再寄存】。旧写法只看
-			 * name_backup 是否为空，于是在"链头本来没有名字"的场景里把上一次借来的
-			 * 名字当成它自己的原名停进备份，解挂归还时就把别人的名字还了回来（玩家
-			 * 报的"名字乱传播"）。与下面 10216 的号侧 `if (!was_borrowing)` 完全对称，
-			 * 也与 KI-215"排程只在第一次借用时寄存"同规则。 */
-			const bool head_had_own = !v->name.empty() && !was_borrowing;
-			if (!R3RNameIsBorrowed(u) && u->name_backup.empty()) u->name_backup = u->name;
-			if (head_had_own && v->name_backup.empty()) v->name_backup = v->name;
-			v->name = u->name;
+		/* R3R (第 627 轮续六/续七, KI-857): 车名与排程**同源** —— 取**控制段**（排程归属段）
+		 * 的名称，不再取等待链的物理链头 u（非指针性选举）。
+		 *
+		 * 排程的交接锚点就是控制段（R3RReelectControlSegment 把持表段排到 priority 1 后
+		 * 的 R3RGetControlSegment(v) == couple_owner）。控制段的当前名称按**权威度**取：
+		 *   1) 段行 R3RSegmentRecord::name（正式住所：改名 CmdRenameVehicle → R3RSegmentStoreTraits
+		 *      会立刻写它，每次 settle 的 R3RSyncSegmentTraits/SyncHiddenSegmentTraits 也写它）；
+		 *   2) 活名 name（单段等待链没有段行，或段行尚未同步时）；
+		 *   3) 停放副本 name_backup（最后兜底）。
+		 * 名字源仍然全空时回落到 u->name（与旧行为逐字一致）。
+		 *
+		 * 为什么不能像上一版那样 name_backup 优先：`name_backup` 只是"停放副本"，
+		 * 只在为空时才写入、改名不与它同步（CmdRenameVehicle 只改链头活名与控制段行），
+		 * 且在 name == name_backup 的归还分支里不会被清掉（留下陈旧副本）。多段多次
+		 * 解挂/连挂里它还会随段头迁移 / 被 R3RRecoverSegmentTraits 搬迁。把它当第一
+		 * 来源会取到一个玩家已经改名掉的旧名。 */
+		/* R3R (第 627 轮续八, KI-857): 控制段的**段行**是名称的唯一权威；重链选名
+		 * 只认控制段（排程所有者段）的权威名称。控制段没有自定义名（权威为空）时，
+		 * 链头活名清空，让显示层按既有规则回退「分组名 / 列车 N」，不再沿用链头
+		 * 自己的名字或旧停放副本。 */
+		Train *const r3r_name_ctrl = R3RGetControlSegment(v);
+		const std::string r3r_inherit_name = (r3r_name_ctrl != nullptr)
+				? R3RControlSegmentAuthoritativeName(r3r_name_ctrl) : std::string();
+		const bool r3r_have_inherit_name = !r3r_inherit_name.empty();
+		if (r3r_name_ctrl != nullptr && r3r_name_ctrl->r3r_segment_id != R3R_SEGMENT_NONE && r3r_have_inherit_name) {
+			/* 若权威来自控制段的活名/停放副本（段行尚未同步），立刻写回段行。 */
+			R3RSegmentRecord *const crow = R3RSegmentGet(r3r_name_ctrl->r3r_segment_id);
+			if (crow != nullptr && crow->name.empty()) crow->name = r3r_inherit_name;
+		}
+		if (r3r_name_ctrl != nullptr) {
+			/* R3R (第 627 轮续十, KI-857): 去掉 non_leading_engines_keep_name 门禁 ——
+			 * 玩家现场该开关打开时这里整块跳过 ⇒ 排程/车号交接了、名字没交接。 */
+			if (r3r_name_ctrl != v) {
+				/* R3R (第 185 轮 / KI-280): 借用中（was_borrowing）不寄存链头自己的名字。 */
+				const bool head_had_own = !v->name.empty() && !was_borrowing;
+				if (head_had_own && v->name_backup.empty()) v->name_backup = v->name;
+				if (r3r_have_inherit_name) v->name = r3r_inherit_name;
+				else v->name.clear();
+			} else {
+				/* 控制段就是链头自己：权威名直接作为活名（单段链无段行时即活名本身）。 */
+				if (r3r_have_inherit_name) {
+					if (!(v->name == r3r_inherit_name.c_str())) v->name = r3r_inherit_name;
+				} else if (!v->name.empty()) {
+					v->name.clear();
+				}
+			}
 			/* R3R (第 181 轮 / KI-277): 不再 u->name.clear()。
 			 * 链头本来没有名字时 v->name_backup 是空的，"这件名字是借来的"在解挂
 			 * 时就没了凭据，链头从此永久顶替等待方的身份（玩家报的 48 号消失）；
@@ -14235,6 +14379,112 @@ bool R3RTrainInCouplePrepWindow(const Vehicle *v)
 }
 
 /**
+ * R3R (第 627 轮续三 / 玩家补救方案, KI-856): 站台进入段是否被非配对链占格。
+ *
+ * 玩家口径（2026-12-25）：检测「配对者靠近自己的那一端所在格」直到
+ * 「站台靠近自己那边的末端格」，在这些格上面必须没有除配对伙伴之外的其它链，
+ * 否则列车不得起步。
+ *
+ * 作用域：调用方只在当前订单为非车库型 OT_GOTO_COUPLE、非库内、且配对锁已建立的
+ * 列车上调用；其余情形（无锁、提前配对窗口的锚点/普通订单、车库型挂接）
+ * 由既有判据负责，本函数返回 false 不干预，避免重复第 627 轮把提前配对窗口的
+ * 出库/锚点车钉死在车库口的回归。
+ *
+ * @param v       询路机车链头（必须与 partner 是不同链）。
+ * @param partner 配对伙伴链头（R3RGetCouplePairPartner 的返回值）。
+ * @return true = 该站台进入段存在非配对链占格，本 tick 不得起步。
+ */
+static bool R3RPlatformApproachBlockedByForeignTrain(const Train *v, const Train *partner)
+{
+	if (v == nullptr || partner == nullptr) return false;
+	const Train *const v_head = v->First();
+	const Train *const p_head = partner->First();
+	if (v_head == nullptr || p_head == nullptr || v_head == p_head) return false;
+
+	const Train *const v_near = (v->GetMovingFront() != nullptr) ? v->GetMovingFront() : v;
+	const Train *const p_last = p_head->Last();
+	auto end_dist = [](const Vehicle *a, const Vehicle *b) {
+		return std::max(std::abs(a->x_pos - b->x_pos), std::abs(a->y_pos - b->y_pos));
+	};
+	/* 配对者靠近自己的那一端：链头/链尾二者中离自己行进前端更近的那节。 */
+	const Train *const p_near = (p_last != nullptr && end_dist(v_near, p_last) < end_dist(v_near, p_head)) ? p_last : p_head;
+	const TileIndex near_tile = p_near->tile;
+
+	/* 站台锚点：配对伙伴所在链里离自己最近的铁路站台格（不含路点/车库/普通轨）。
+	 * 它既用于确定站台轴向与两端，也用于「近端格不在站台上 / 不在同一条线上」时的兜底起点。 */
+	TileIndex plat_tile = INVALID_TILE;
+	if (IsRailStationTile(near_tile) && !IsRailWaypointTile(near_tile)) {
+		plat_tile = near_tile;
+	} else {
+		uint plat_dist = UINT_MAX;
+		for (const Train *t = p_head; t != nullptr; t = t->Next()) {
+			if (!IsRailStationTile(t->tile) || IsRailWaypointTile(t->tile)) continue;
+			const uint d = DistanceManhattan(v_near->tile, t->tile);
+			if (d < plat_dist) { plat_dist = d; plat_tile = t->tile; }
+		}
+	}
+	if (plat_tile == INVALID_TILE) return false;
+
+	const Axis axis = GetRailStationAxis(plat_tile);
+	const int dx = (axis == Axis::X) ? 1 : 0;
+	const int dy = (axis == Axis::X) ? 0 : 1;
+
+	/* 沿站台轴向找两端。 */
+	TileIndex low_end = plat_tile;
+	for (;;) {
+		const TileIndex t = TileAddWrap(low_end, -dx, -dy);
+		if (t == INVALID_TILE || !IsCompatibleTrainStationTile(t, plat_tile)) break;
+		low_end = t;
+	}
+	TileIndex high_end = plat_tile;
+	for (;;) {
+		const TileIndex t = TileAddWrap(high_end, dx, dy);
+		if (t == INVALID_TILE || !IsCompatibleTrainStationTile(t, plat_tile)) break;
+		high_end = t;
+	}
+
+	/* 站台靠近自己那边的末端格 = 离自己更近的那一端。 */
+	const uint diff_low = DistanceManhattan(v_near->tile, low_end);
+	const uint diff_high = DistanceManhattan(v_near->tile, high_end);
+	const bool use_low_end = (diff_low <= diff_high);
+	const TileIndex side_end = use_low_end ? low_end : high_end;
+
+	/* 起点 = 配对者近端所在格；但若该格不在站台同一条轴线上，或落在站台另一端之外
+	 * （例如近端在远方接轨上而自己从另一侧来），退回 plat_tile。近端在站台上
+	 * 或同轴线外侧（长车底伸出站台端）时用近端格，与玩家口径逐字一致。 */
+	TileIndex start_tile = near_tile;
+	const bool near_on_line = (axis == Axis::X) ? (TileY(near_tile) == TileY(plat_tile)) : (TileX(near_tile) == TileX(plat_tile));
+	const int near_coord = (axis == Axis::X) ? (int)TileX(near_tile) : (int)TileY(near_tile);
+	const int low_coord = (axis == Axis::X) ? (int)TileX(low_end) : (int)TileY(low_end);
+	const int high_coord = (axis == Axis::X) ? (int)TileX(high_end) : (int)TileY(high_end);
+	const bool near_wrong_side = use_low_end ? (near_coord > high_coord) : (near_coord < low_coord);
+	if (!near_on_line || near_wrong_side) start_tile = plat_tile;
+
+	/* 从起点沿轴走到侧末端。注意方向由两点坐标决定：近端可能伸出站台端之外。 */
+	int stepx = 0;
+	int stepy = 0;
+	if (start_tile != side_end) {
+		if (axis == Axis::X) stepx = (TileX(side_end) > TileX(start_tile)) ? 1 : -1;
+		else stepy = (TileY(side_end) > TileY(start_tile)) ? 1 : -1;
+	}
+
+	for (TileIndex t = start_tile; ; ) {
+		for (const Train *tr : VehiclesOnTile<VehicleType::Train>(t)) {
+			/* R3R (第 627 轮续三): 只跳过本链与配对伙伴 —— 已撞毁列车同样证明该格
+			 * 不安全（玩家 2026-12-25 指示），不因撞毁而跳过。 */
+			const Train *const th = tr->First();
+			if (th == nullptr) continue;
+			if (th == v_head || th == p_head) continue;
+			return true;
+		}
+		if (t == side_end) break;
+		if (stepx == 0 && stepy == 0) break;
+		t = TileAddWrap(t, stepx, stepy);
+		if (t == INVALID_TILE) break;
+	}
+	return false;
+}
+/**
  * R3R (第 321 轮, KI-499): 「配对锁建立之前不许起步」的唯一判据。
  *
  * 与 R3RShouldHoldForCouple() 是**两条不同的规则**，不要合并：
@@ -14256,7 +14506,18 @@ bool R3RTrainInCouplePrepWindow(const Vehicle *v)
 static bool R3RShouldWaitForCouplePair(const Train *v)
 {
 	if (v == nullptr || !v->IsFrontEngine()) return false;
-	if (R3RGetCouplePairPartner(v) != nullptr) return false;
+	Train *const partner = R3RGetCouplePairPartner(v);
+	if (partner != nullptr) {
+		/* R3R (第 627 轮续三 / 玩家补救方案, KI-856): 配对锁已建立时，「无锁不得起步」不再
+		 * 适用；改由「站台进入段不得有非配对链」接管。作用域刻意只覆盖正在执行的非车库型
+		 * OT_GOTO_COUPLE 且不在库内的列车：提前配对窗口（锚点站点/路点/出库普通订单）、
+		 * 车库型挂接与库内列车保持既有行为（放行），避免重现第 627 轮的出库口死停回归。 */
+		if (v->current_order.IsType(OT_GOTO_COUPLE) && !v->current_order.GetCoupleIsDepot() &&
+				v->track != TRACK_BIT_DEPOT) {
+			return R3RPlatformApproachBlockedByForeignTrain(v, partner);
+		}
+		return false;
+	}
 	/* R3R (第 583 轮续二, 玩家 2026-12-11): **车库型挂接不在这里被按住。**
 	 *
 	 * 玩家现场：「我注意到在列车转头之前就被"等待配对车底"卡住了，连 movingfront

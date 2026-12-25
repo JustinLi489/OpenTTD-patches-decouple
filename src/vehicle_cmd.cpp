@@ -2762,6 +2762,11 @@ CommandCost CmdRenameVehicle(DoCommandFlags flags, VehicleID veh_id, const std::
 		 * point (R3RSettleChainSegments). A single segment chain has no row and this is a
 		 * no-op there, exactly like for the other vehicle types. */
 		R3RSegmentStoreTraits(v);
+		/* R3R (第 627 轮续八, KI-857): 控制段段行是名称的唯一权威 —— 改名/重置直接写行
+		 * （重置必须清空行，不能被 StoreTraits 的 name_backup 回退写回旧名）。
+		 * 手写 extern 声明，避免改 couple_group.h 触发全量重编。 */
+		extern void R3RRenameControlSegment(const Vehicle *v, const std::string &name);
+		R3RRenameControlSegment(v, text);
 		InvalidateWindowClassesData(GetWindowClassForVehicleType(v->type), 1);
 		InvalidateWindowClassesData(WindowClass::DepartureBoard);
 		MarkWholeScreenDirty();

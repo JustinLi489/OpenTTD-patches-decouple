@@ -1292,32 +1292,94 @@ static const R3RSegmentRecord *R3RSegmentTraitRow(const Vehicle *v)
 	return R3RSegmentGet(v->r3r_segment_id);
 }
 
+/**
+ * R3R (第 627 轮续八, KI-857): 控制段的**唯一权威名称**。
+ *
+ * 口径（玩家 2026-12-25 拍板）：重链选名只认控制段；控制段有段行时以
+ * R3RSegmentRecord::name 为唯一权威（玩家改名 CmdRenameVehicle 立即写行），
+ * 没有段行的单段链才回退到该段的活名；最后回退停放副本 name_backup。
+ * 空名不在这里编造：显示侧按既有规则回退「分组名 / 列车 N」（strings.cpp
+ * SCC_VEHICLE_NAME）。
+ *
+ * Defined non-static (without a header declaration, hand-extern in train_cmd.cpp)
+ * to avoid touching couple_group.h and triggering a full rebuild.
+ */
+std::string R3RControlSegmentAuthoritativeName(const Vehicle *chain)
+{
+	if (chain == nullptr) return std::string();
+	const Vehicle *const head = chain->First();
+	const Vehicle *const ctrl = R3RSegmentControlHead(head);
+	const Vehicle *const seg = (ctrl != nullptr) ? ctrl : head;
+	if (seg->r3r_segment_id != R3R_SEGMENT_NONE) {
+		const R3RSegmentRecord *const row = R3RSegmentGet(seg->r3r_segment_id);
+		if (row != nullptr && !row->name.empty()) return row->name;
+		/* 段行存在但为空：只有该段活名 ещё未同步进段行时才用它；**不**回退
+		 * name_backup（停放副本属于旧状态，会把改名/重置后的空名重新复活）。 */
+		if (!seg->name.empty()) return std::string(static_cast<std::string_view>(seg->name));
+		return std::string();
+	}
+	if (!seg->name.empty()) return std::string(static_cast<std::string_view>(seg->name));
+	if (!seg->name_backup.empty()) return std::string(static_cast<std::string_view>(seg->name_backup));
+	return std::string();
+}
+
+/**
+ * R3R (第 627 轮续八, KI-857): 玩家改名/重置名称时，直接写控制段段行的名称。
+ * 改名命令已经改了链头活名（缓存）；段行是唯一权威，重置（空串）必须清空它，
+ * 不能被 R3RSegmentStoreTraits() 的 name_backup 回退重新写回旧名。
+ * 单段链（无段行）无需动作：活名本身就是权威。
+ */
+void R3RRenameControlSegment(const Vehicle *v, const std::string &name)
+{
+	if (v == nullptr) return;
+	const Vehicle *const head = v->First();
+	const Vehicle *const ctrl = R3RSegmentControlHead(head);
+	if (ctrl == nullptr || ctrl->r3r_segment_id == R3R_SEGMENT_NONE) return;
+	R3RSegmentRecord *const row = R3RSegmentGet(ctrl->r3r_segment_id);
+	if (row != nullptr) row->name = name;
+	/* 同步控制段车的活名缓存：控制段不是链头时，改名命令只改了链头活名，
+	 * 控制段自己的活名还是旧值；权威名回退/判读时不能让它复活旧名。 */
+	Vehicle *const ctrl_mut = const_cast<Vehicle *>(ctrl);
+	if (name.empty()) ctrl_mut->name.clear();
+	else ctrl_mut->name = name;
+}
+
 UnitID R3RSegmentUnitNumber(const Vehicle *v)
 {
 	if (v == nullptr) return 0;
 
+	const Vehicle *const head = v->First();
+	const Vehicle *const ctrl = R3RSegmentControlHead(head);
+	const bool control_view = (v == head) || (ctrl != nullptr && ctrl->r3r_segment_id == v->r3r_segment_id);
+	if (control_view) {
+		if (ctrl != nullptr && ctrl->r3r_segment_id != R3R_SEGMENT_NONE) {
+			const R3RSegmentRecord *const crow = R3RSegmentGet(ctrl->r3r_segment_id);
+			if (crow != nullptr && crow->unitnumber != 0) return crow->unitnumber;
+		}
+		return head->unitnumber;
+	}
+
 	const R3RSegmentRecord *const row = R3RSegmentTraitRow(v);
 	if (row != nullptr && row->unitnumber != 0) return row->unitnumber;
-	return v->First()->unitnumber;
+	return head->unitnumber;
 }
 
 std::string R3RSegmentName(const Vehicle *v)
 {
 	if (v == nullptr) return std::string();
 
+	/* R3R (第 627 轮续八, KI-857): 控制段视图（链头或控制段内的车）读控制段的唯一权威：
+	 * 段行 → 活名 → 停放副本。单段链无段行时落回链头活名（旧行为）。 */
+	const Vehicle *const head = v->First();
+	const Vehicle *const ctrl = R3RSegmentControlHead(head);
+	if (v == head || (ctrl != nullptr && ctrl->r3r_segment_id == v->r3r_segment_id)) {
+		return R3RControlSegmentAuthoritativeName(head);
+	}
+
 	const R3RSegmentRecord *const row = R3RSegmentTraitRow(v);
 	if (row != nullptr && !row->name.empty()) return row->name;
 
-	/* 第 159 轮 / q-0=贰乙：控制段（命令所有者段）的名称由链头承载，段内任何一节
-	 * 都读链头那一份 —— 不然控制段里的第二、第三节会回退到它们自己空名字。
-	 * 其余段仍回退**本车自己的名字**：隐藏段没有自己的名字时必须保持无名，
-	 * 否则它的子行会读成上一行的副本。#TinyString 空的时候存的是 nullptr，
-	 * 绝不能直接交给 std::string（KI-245）：走它的 string_view 转换。 */
-	const Vehicle *const head = v->First();
-	const Vehicle *const ctrl = R3RSegmentControlHead(head);
-	if (ctrl != nullptr && ctrl->r3r_segment_id == v->r3r_segment_id) {
-		return std::string(static_cast<std::string_view>(head->name));
-	}
+	/* 隐藏段：段行优先（唯一权威），无段行/行空才回退本车自己的名字。 */
 	return std::string(static_cast<std::string_view>(v->name));
 }
 
@@ -1325,13 +1387,25 @@ GroupID R3RSegmentGroupID(const Vehicle *v)
 {
 	if (v == nullptr) return GroupID::Invalid();
 
+	const Vehicle *const head = v->First();
+	const Vehicle *const ctrl = R3RSegmentControlHead(head);
+	const bool control_view = (v == head) || (ctrl != nullptr && ctrl->r3r_segment_id == v->r3r_segment_id);
+	if (control_view && ctrl != nullptr && ctrl->r3r_segment_id != R3R_SEGMENT_NONE) {
+		const R3RSegmentRecord *const crow = R3RSegmentGet(ctrl->r3r_segment_id);
+		if (crow != nullptr && crow->group_id != GroupID::Invalid()) {
+			return (crow->group_id == GroupID::Invalid()) ? DEFAULT_GROUP : crow->group_id;
+		}
+		const GroupID cg = ctrl->group_id;
+		return (cg == GroupID::Invalid()) ? DEFAULT_GROUP : cg;
+	}
+
 	const R3RSegmentRecord *const row = R3RSegmentTraitRow(v);
 	if (row != nullptr && row->group_id != GroupID::Invalid()) return row->group_id;
 
 	/* 第 293 轮 / KI-464：兜底必须是 DEFAULT_GROUP（未分组）而不是 Invalid。
 	 * Invalid(0xFFFF) 会原样流到界面（玩家报的"列车编号跑到 65535"），而
 	 * DEFAULT_GROUP(0xFFFE) 才是"这一段没有分组"的唯一合法表示。 */
-	const GroupID own = v->First()->group_id;
+	const GroupID own = head->group_id;
 	return (own == GroupID::Invalid()) ? DEFAULT_GROUP : own;
 }
 
@@ -1439,9 +1513,12 @@ void R3RSegmentStoreTraits(const Vehicle *v)
 	 * (rename, set group) are exactly the ones which flush the row mid-frame. */
 	row->unitnumber = (head->unitnumber != 0) ? head->unitnumber : head->unitnumber_backup;
 
+	/* R3R (第 627 轮续八): 名称不再让 backport 覆盖控制段行 —— 借用态链头的活名
+	 * 就是控制段那一套（可能为空=没有自定义名），name_backup 是链头段自己的名字，
+	 * 绝不能写进控制段行。改名/重置走 R3RRenameControlSegment() 直接写行。 */
 	if (!head->name.empty()) {
 		row->name = head->name;
-	} else if (!head->name_backup.empty()) {
+	} else if (!head->r3r_orders_borrowed && !head->name_backup.empty()) {
 		row->name = head->name_backup;
 	} else {
 		row->name.clear();
