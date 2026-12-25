@@ -65,6 +65,7 @@
 #include "vehicle_cmd.h"
 #include "road_layout_func.h"
 #include "script/api/script_event_types.hpp"
+#include "map_func.h"
 
 #include "table/strings.h"
 #include "table/pricebase.h"
@@ -1675,13 +1676,73 @@ static const OrderList *R3RSegmentScheduleOf(const Vehicle *front, const Vehicle
 	return (ol != nullptr) ? ol : front->GetEffectiveOrders();
 }
 
-/** R3R (第 616 轮): 收集一个排程会真正停靠的站点（跳过空气参考区间与到站不停订单）。 */
-static void R3RCollectServedStations(const OrderList *ol, StationIDVector &out)
+/** R3R (第 636 轮, KI-872): 收集一个排程「从当前停车起向前」会真正停靠的站点
+ *  （跳过空气参考区间与到站不停订单）。
+ *
+ *  旧实现把整张排程表扫一遍，不看当前位置/方向，环线里回程之后的车站（例如
+ *  格尔木→拉萨→…→格尔木→西宁 中的西宁）也被收进集合，导致下一站=拉萨的车在
+ *  格尔木就把「途经西宁 终到西宁」的旅客装走（第 633/634/635 轮）。这里改为：
+ *    - 从当前停车站（@p current_station，即 front->last_station_visited）在排程里的
+ *      位置之后开始沿订单环向前走；若排程里没有该站，则从头开始（守卫仍然生效）；
+ *    - 遇到已收集的站、或回到当前站 ⇒ 立即停止（回环守卫，与 631 同判据）；
+ *    - 候选站若比当前站更「远」（d(上一收集站,候选) > d(当前站,候选)）⇒ 停止
+ *      （几何折返守卫，与 631 同判据）。
+ *  A-B-C / A-B-D 这类分岔段从 A 出发仍收集到 B、C / B、D，功能不变。 */
+/** R3R (第 638 轮, KI-874): 该排程里「当前进度」对应的订单索引（前向收集锚点）。
+ *  驱动表（front->GetEffectiveOrders()）用链头活索引（装载期 cur_implicit_order_index
+ *  就指向本次到站的那条停靠订单）；链头自己停放的旧表用停放书签；其余情况返回
+ *  INVALID，调用方退回按站名从第一个匹配项起算的旧路径。 */
+static VehicleOrderID R3RSegmentScheduleAnchor(const Vehicle *front, const Vehicle *seg_head, const OrderList *ol)
+{
+	if (front == nullptr || ol == nullptr) return INVALID_VEH_ORDER_ID;
+	const uint16_t num = ol->GetNumOrders();
+	if (num == 0) return INVALID_VEH_ORDER_ID;
+	auto valid = [num](VehicleOrderID idx) {
+		return idx != INVALID_VEH_ORDER_ID && (uint16_t)idx < num;
+	};
+	if (ol == front->GetEffectiveOrders()) {
+		if (valid(front->cur_implicit_order_index)) return front->cur_implicit_order_index;
+		if (valid(front->cur_real_order_index)) return front->cur_real_order_index;
+		return INVALID_VEH_ORDER_ID;
+	}
+	/* Only the chain head's own parked table has a bookmarked position. */
+	if (seg_head == nullptr || seg_head == front) {
+		if (valid(front->orders_backup_implicit_index)) return front->orders_backup_implicit_index;
+		if (valid(front->orders_backup_real_index)) return front->orders_backup_real_index;
+	}
+	return INVALID_VEH_ORDER_ID;
+}
+
+static void R3RCollectServedStations(const OrderList *ol, VehicleOrderID anchor, StationID current_station, StationIDVector &out)
 {
 	if (ol == nullptr) return;
 	const uint num = ol->GetNumOrders();
-	for (uint i = 0; i < num; i++) {
-		const VehicleOrderID idx = (VehicleOrderID)i;
+	if (num == 0) return;
+
+	/* Start scanning after the order the vehicle is currently at. Using the real
+	 * index is essential when the schedule repeats stations (loops such as
+	 * G-X-G-L, or the chronological 重连运行 trip records): the first occurrence
+	 * of the current station may belong to an older lap. */
+	uint start = 0;
+	if (anchor != INVALID_VEH_ORDER_ID && (uint)anchor < num) {
+		start = (uint)(((uint)anchor + 1) % num);
+	} else if (current_station != StationID::Invalid()) {
+		for (uint i = 0; i < num; i++) {
+			const VehicleOrderID idx = (VehicleOrderID)i;
+			if (R3RIsCoupleAirOrder(ol, idx) && !R3RIsCoupleRecoupleRunOrder(ol, idx)) continue;
+			const Order *o = ol->GetOrderAt(idx);
+			if (o == nullptr) continue;
+			if (!o->IsType(OT_GOTO_STATION) && !o->IsType(OT_IMPLICIT)) continue;
+			if ((o->GetNonStopType() & ONSF_NO_STOP_AT_DESTINATION_STATION) != 0) continue;
+			if (o->GetDestination().ToStationID() == current_station) {
+				start = (uint)((i + 1) % num);
+				break;
+			}
+		}
+	}
+
+	for (uint step = 0; step < num; step++) {
+		const VehicleOrderID idx = (VehicleOrderID)((start + step) % num);
 		if (R3RIsCoupleAirOrder(ol, idx) && !R3RIsCoupleRecoupleRunOrder(ol, idx)) continue;
 		const Order *o = ol->GetOrderAt(idx);
 		if (o == nullptr) continue;
@@ -1689,23 +1750,53 @@ static void R3RCollectServedStations(const OrderList *ol, StationIDVector &out)
 		if ((o->GetNonStopType() & ONSF_NO_STOP_AT_DESTINATION_STATION) != 0) continue;
 		const StationID st = o->GetDestination().ToStationID();
 		if (!Station::IsValidID(st)) continue;
+
+		/* Returning to the current station ends the forward stretch. */
+		if (st == current_station) break;
 		bool seen = false;
 		for (const StationID s : out) if (s == st) { seen = true; break; }
-		if (!seen) out.push_back(st);
+		if (seen) break;
+
+		/* Detour guard: reaching the candidate from the previous stop must not be
+		 * longer than from the current station (same criterion as KI-867). */
+		if (!out.empty() && current_station != StationID::Invalid()) {
+			const Station *const cur_st = Station::GetIfValid(current_station);
+			const Station *const prev_st = Station::GetIfValid(out.back());
+			const Station *const new_st = Station::GetIfValid(st);
+			if (cur_st != nullptr && prev_st != nullptr && new_st != nullptr &&
+					DistanceMaxPlusManhattan(prev_st->xy, new_st->xy) > DistanceMaxPlusManhattan(cur_st->xy, new_st->xy)) {
+				break;
+			}
+		}
+		out.push_back(st);
 	}
 }
 
-/** R3R (第 616 轮): 该车节所属段的站点集合 + 整链所有段的站点并集。 */
+/** R3R (第 616 轮 / 第 636 轮 / 第 638 轮): 该车节所属段的站点集合 + 整链所有段的站点并集（前向语义，
+ *  以各表的实际当前订单索引为锚点）。 */
 static void R3RGetSegmentStationSets(const Vehicle *front, const Vehicle *v, StationIDVector &seg_stations, StationIDVector &all_stations)
 {
 	seg_stations.clear();
 	all_stations.clear();
 	if (front == nullptr || v == nullptr) return;
+	const StationID current_station = front->last_station_visited;
 	const Vehicle *const seg_head = R3RSegmentHeadOf(v);
-	R3RCollectServedStations(R3RSegmentScheduleOf(front, (seg_head != nullptr) ? seg_head : v), seg_stations);
+	{
+		const OrderList *const own_ol = R3RSegmentScheduleOf(front, (seg_head != nullptr) ? seg_head : v);
+		R3RCollectServedStations(own_ol, R3RSegmentScheduleAnchor(front, seg_head, own_ol), current_station, seg_stations);
+	}
 	for (const Vehicle *w = front; w != nullptr; w = w->Next()) {
 		if (w != front && !(w->type == VehicleType::Train && Train::From(w)->IsSegmentFront())) continue;
-		R3RCollectServedStations(R3RSegmentScheduleOf(front, w), all_stations);
+		const OrderList *const ol = R3RSegmentScheduleOf(front, w);
+		/* R3R (第 638 轮, KI-874): 每段先收进独立临时表，再并入并集 —— 守卫
+		 * （已收集 / 折返）不能把别的段已收的站当成自己的上一站。 */
+		StationIDVector part;
+		R3RCollectServedStations(ol, R3RSegmentScheduleAnchor(front, w, ol), current_station, part);
+		for (const StationID st : part) {
+			bool seen = false;
+			for (const StationID s : all_stations) if (s == st) { seen = true; break; }
+			if (!seen) all_stations.push_back(st);
+		}
 	}
 }
 

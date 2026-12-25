@@ -863,10 +863,9 @@ CargoMaskedStationIDVector OrderList::GetNextStoppingStation(const Vehicle *v, C
 	 * boarding is enabled. See the tail of this function. */
 	static StationIDVector r3r_stops_container;
 
-	/* R3R (第 598 轮): how many upcoming stops to advertise. Six is enough for the
-	 * "ride through intermediate stops" case while keeping both the per-tick walk
-	 * and the amount of cargo a single vehicle may reserve bounded. */
-	static constexpr uint R3R_MAX_STOPS = 6;
+	/* R3R (第 631 轮, KI-867): how many upcoming stops to advertise, configurable
+	 * per game session via order.r3r_multi_stop_max_stops (default 6). */
+	const uint r3r_max_stops = std::max<uint>(1, _settings_game.order.r3r_multi_stop_max_stops);
 
 	/* R3R (第 598 轮): only the outermost call collects; the recursive calls made
 	 * for conditional branches keep their native "union of both branches"
@@ -962,15 +961,36 @@ CargoMaskedStationIDVector OrderList::GetNextStoppingStation(const Vehicle *v, C
 		const StationID station = next->GetDestination().ToStationID();
 		if (!r3r_multi_stop) return CargoMaskedStationIDVector(cargo_mask, { station });
 
+		/* R3R (第 631 轮, KI-867): 多站上车名单加「回环/折返」守卫。
+		 *  ① 遇到已收集过的站点、或回到了当前站（last_station_visited）⇒ 路线已回环，
+		 *     立即停止收集（之前只去重但仍继续往后收，会把回程之后的车站也收进来）；
+		 *  ② 几何折返守卫：若本车先朝下一站开出去、再折回来才能到候选站
+		 *     （上一停靠站到候选站的距离 > 本车当前站到候选站的距离），
+		 *     则该候选站及其后的站都不再收集 —— 与第 629 轮货物转车绕远惩罚同一判据，
+		 *     旅客留在本站等回程车更优，不应提前上车绕一圈。 */
+		if (station == v->last_station_visited) break;
+		{
+			bool already = false;
+			for (StationID st : r3r_stops_container) {
+				if (st == station) { already = true; break; }
+			}
+			if (already) break;
+		}
+		if (!r3r_stops_container.empty()) {
+			const Station *const cur_st = Station::GetIfValid(v->last_station_visited);
+			const Station *const prev_st = Station::GetIfValid(r3r_stops_container.back());
+			const Station *const new_st = Station::GetIfValid(station);
+			if (cur_st != nullptr && prev_st != nullptr && new_st != nullptr &&
+					DistanceMaxPlusManhattan(prev_st->xy, new_st->xy) > DistanceMaxPlusManhattan(cur_st->xy, new_st->xy)) {
+				break;
+			}
+		}
+
 		/* R3R (第 598 轮): record the stop and keep walking the order cycle, so the
 		 * loading vehicle may also take cargo whose next hop is one of its later
 		 * stops. "Getting off" is still decided per station in Stage(). */
-		bool already = false;
-		for (StationID st : r3r_stops_container) {
-			if (st == station) { already = true; break; }
-		}
-		if (!already) r3r_stops_container.push_back(station);
-		if (r3r_stops_container.size() >= R3R_MAX_STOPS) break;
+		r3r_stops_container.push_back(station);
+		if (r3r_stops_container.size() >= r3r_max_stops) break;
 
 		next = this->GetNext(next);
 	}

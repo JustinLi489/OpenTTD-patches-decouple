@@ -822,6 +822,7 @@ struct OrderSettings {
 
 	uint16_t r3r_dispatch_pool_capacity;     ///< R3R: max number of dispatch pool entries per station yard
 	bool   r3r_multi_stop_boarding;          ///< R3R: let a loading vehicle take cargo for any of its upcoming stops, not just the next one
+	uint8_t r3r_multi_stop_max_stops;        ///< R3R: how many upcoming stops may be considered when multi-stop boarding is enabled (1..64)
 };
 
 /** Enumeration of the driving sides of a road vehicle. */

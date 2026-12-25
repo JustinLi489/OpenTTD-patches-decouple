@@ -1008,6 +1008,12 @@ SettingsContainer &GetSettingsTree()
 				orders->Add(new SettingEntry("gui.quick_goto"));
 				orders->Add(new SettingEntry("gui.stop_location"));
 				orders->Add(new SettingEntry("order.nonstop_only"));
+				/* R3R (第 631 轮): these R3R order settings existed in the settings
+				 * table but were never added to the settings window, so they could not
+				 * be seen or changed in the advanced settings. */
+				orders->Add(new SettingEntry("order.r3r_multi_stop_boarding"));
+				orders->Add(new SettingEntry("order.r3r_multi_stop_max_stops"));
+				orders->Add(new SettingEntry("order.r3r_dispatch_pool_capacity"));
 			}
 
 			vehicles->Add(new SettingEntry("vehicle.adjacent_crossings"));

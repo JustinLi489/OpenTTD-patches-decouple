@@ -35775,3 +35775,198 @@ tick 探针不会触发；要么用 `R3R_UNPAUSE` 这类开关，要么让玩家
 - **本轮构建**：手补 MSVC 环境后 `ninja -C build -j4 openttd.exe`，日志
   `build\_r630_build.log`：`[6/6] Linking CXX executable openttd.exe`，`RC=0`，0 错 0 警；
   `build\openttd.exe` 2026-12-25 16:32:20（53 651 968 B），`ReadLints` 0；发布树未编。
+
+
+## 第 631 轮（2026-12-25）：格尔木→拉萨→格尔木→西宁，去西宁旅客上错经拉萨绕圈的车（仅论证）
+
+- **KI-867（中，已实现 + 已编译，游戏内复测待做）多站上车名单无回环/折返守卫，导致可等待的绕圈上车**：
+  玩家现场：列车进格尔木，下一站拉萨，折返回格尔木，再去西宁；在格尔木等车、目的地西宁的
+  旅客上了去拉萨的这趟车，经拉萨绕一圈才回格尔木去西宁。
+  **根因**：`order.r3r_multi_stop_boarding`（默认 true）使 `OrderList::GetNextStoppingStation()`
+  （`src/order_cmd.cpp`）把未来最多 N(默认6) 个停靠站全列为可装货 next_station，且循环对重复站
+  只去重不终止，也没有几何折返判断 ⇒ 格尔木发车时后续站里的西宁也被收集，装货
+  （`economy.cpp` Load/Reserve、`Stage` Keep）把 next_hop=西宁 的旅客装上车并一路 Keep 到西宁。
+  **修法**：①多站收集循环遇到已收集站或 `last_station_visited` 立即 break；②候选后续站若
+  `dist(上一停靠站, 候选) > dist(当前站, 候选)`（走出再折回）则该站及之后不再收集；
+  ③前瞻站数改为会话全局设置 `order.r3r_multi_stop_max_stops`（1..64，默认 6）；
+  ④设置窗口「车辆→调度计划」补上 `order.r3r_multi_stop_boarding` / `order.r3r_multi_stop_max_stops` /
+  `order.r3r_dispatch_pool_capacity` 三项（此前只写进设置表未挂到设置 GUI 页树，且 cat=SC_EXPERT、
+  缺中文串 ⇒ 高级设置中不可见），并补中文串。
+  构建：`build\_r631_build.log` `[516/516] Linking`，`RC=0`，0 错 0 警；`build\openttd.exe`
+  2026-12-25 17:40:46（53 652 992 B）；`ReadLints` 0。详见 `R3R_detour_boarding_round631_memo.md` §3。
+
+
+## 第 632 轮（2026-12-25）：客货流分配系统与原生差异总览（说明轮，零源码改动、零构建）
+
+- **KI-868（说明，已取证）R3R 客货流分配与原生 JGRPP 的差异清单**：玩家提问「openttd R3R 补丁包重构了游戏的客货流分配系统，请你讲讲现在的分配与原生有何不同」。
+  完整对照（含逐条源码行号锚点、原生基线、未改部分、已知边界）见 `R3R_cargo_flow_allocation_vs_native_round632_memo.md`；
+  本条只留摘要：
+  1. **仍是同一张链路图**：节点=车站、边=相邻停靠站对、容量/需求生成（`demands.cpp`）/MCF 两遍骨架/`FlowMapper`/原生按起点索引的 `flows` 全部未改；**未新增边、未新增容量、未引入线路层或候车成本**。
+  2. **新增「终到目的地」层**：`CargoPacket::destination`（入档，`SLV_R3R_PAX_DESTINATION`）；
+     `Path::AddFlow` 在 worker 线程额外记一份按终到站索引的 `NodeAnnotation::dests`，`FinaliseJob` 发布为
+     `GoodsEntryData::dest_flows`（入档，`StationGoodsDestFlowStructHandler`，`SLV_R3R_DEST_FLOWS`）；车站生成货包先按
+     `dest_flows` 权重抽终到站、再抽下一跳；`Stage` 到终点即 Deliver，有目的表则按终到查 via；无终到站/无表/旧档 → 回退原生按起点查表。
+  3. **上车放宽**：`order.r3r_multi_stop_boarding`（默认 true）使 `GetNextStoppingStation()` 返回未来最多
+     `order.r3r_multi_stop_max_stops`（默认 6）个停靠站；第 631 轮加回环/折返守卫；`Stage` 对「已带 next_hop 且仍在上车名单内」直接 Keep 短路。
+  4. **MCF 代价两处差异**：express 中途停站惩罚由固定 `+DAY_TICKS(74)` 改为 `travel_time × 1.10`
+     （统一缩放 ⇒ 排序等价于不罚，KI-837 已记 caveat）；Dijkstra 松弛时对「经中间站后离终到站更远」加 `1<<24`
+     有限惩罚（第 629 轮 KI-861，饱和加法，保留兜底）。
+  5. **多段链按段处理**（仅含 ★ 段头的链）：每节车厢按所属段服务站点过滤装货/预留（`LoadFiltered`/`ReserveFiltered`）；
+     解挂站 `Stage` 只认本段站点、普通站用整链并集；`LinkRefresher::RunPerSegment` 按段刷新链路图（含第 619 轮
+     「重连运行」自有排程刷新）；运费按段入账（KI-71，记账层，不改分配）。
+  6. **已知边界**：`dest_flows` 在删边/限流/无时间戳边时作废并退回原生；第 618 轮「A→C 直连边/边数秒消失」仍为调查中未改码；
+     `EliminateCycles` 不削减 `dests`（可能高估）；环形线多站上车只在回访前区间生效。
+  7. 本轮仅写说明文档与 KI 条目，**未改任何源码、未构建**。
+
+
+## 第 633 轮（2026-12-25）：去西宁旅客经拉萨绕圈上车「还没堵住」（仅论证，不改码）
+
+- **玩家报告（原话要点）**：「现在我发现一些问题，那就是"去西宁的客车绕经拉萨一圈"还没堵住。我提出两种怀疑。其一是虽然它不算直达了，但是还可以算代价很小的下车换乘。第二种可能是它看了看发现绕路换乘的惩罚比等下一班列车要小。先论证，不动手」。
+- **论证结论（2026-12-25，已代码取证，不改码）**：
+  1. **631 没堵住的原因**：631 只改 `OrderList::GetNextStoppingStation()` 的多站名单
+     （`src\order_cmd.cpp:961-999`），只影响"同一列车后续停靠站"能否提前装货；它不改链路图边、
+     `dest_flows`、货包生成时的 `next_hop`、`Stage` 到站判定。本案旅客的下一跳**就是第 1 个停靠站 拉萨**
+     （`src\station_cmd.cpp:6125-6131` 按 `dest_flows[西宁].via` 生成，桶键=拉萨），桶键与 `{拉萨}` 名单本来
+     就匹配（`src\economy.cpp:2506` 的 `Load`），所以旅客照常上车；在拉萨 `Stage` 按 `dest_flows[拉萨][西宁]`
+     得到 via=西宁（`src\cargopacket.cpp:738`），西宁在车辆下一站名单 ⇒ `ChooseAction` 判 Keep（`:622-635`），
+     到西宁 `destination==current_station` ⇒ Deliver（`:708-713`），全程没下车。
+  2. **为什么路径是 经拉萨**：链路图的边=车辆排程的相邻停靠站（`src\linkgraph\refresh.cpp:443-530`）。
+     若该车排程是 `格尔木→拉萨→西宁`（回程不登记同一站 ID 的格尔木停站，或回程站是另一站 ID），
+     图里没有 格尔木→西宁 边，G→X 只能走 G→L→X；`Path::AddFlow`（`src\linkgraph\linkgraphjob.cpp:355-381`）
+     在 G 记 `dest_flows[西宁].via=拉萨`。若排程是同一站 ID 的 `G→L→G→X`，则图有 G→X 直接边，
+     最短路 G→X 为直接边、`dest_flows[G][X].via=X`，且旧代码在第二个 G 就被 skip+`seen_order` 退出
+     （名单本就只有 {拉萨}）⇒ **按代码 B 型排程 631 后不应复现**（需核实现场排程与 exe 版本）。
+  3. **H1 判定**：图论层面成立（G→L→X 是两段路径，中间节点拉萨相当于 CargoDist 的"中转"，
+     `Stage` 不区分"同车续乘"与"换乘"）；但物理上没下车（Keep）。"代价很小"不准确：
+     `R3R_LINKGRAPH_STOP_PENALTY_PERCENT=10` 是全部 express 边统一 ×1.10（不改排序，KI-837）；
+     绕远惩罚 `R3RPathTransferDetours`（`src\linkgraph\mcf.cpp:42-60,451-452`）对 G→L→X 的 L→X 边
+     会加 `1u<<24`（因 `dist(拉萨,西宁) > dist(格尔木,西宁)`），该路径实际代价很大，被选中只是因为
+     它是唯一路径（或无其它余量路径）的兜底。
+  4. **H2 判定**：方向对、机制需修正——MCF 是单周期静态流分配（`src\linkgraph\mcf.cpp:714-790`），
+     **没有发车间隔/候车/下一班概念**，等待根本不是选项；直接边容量满（1st pass `short_path_saturation`
+     默认 80%）或不存在时，剩余需求直接落到有任何余量的路径上（哪怕带 `1<<24` 惩罚）；
+     2nd pass `max_saturation=UINT_MAX`（`:770`）还会把剩余需求无上限灌到已有流路径上。所以不是
+     "绕路惩罚 < 等待代价"，而是"等待不在模型里"。
+  5. **版本提示**：631 只在 `build\openttd.exe`（2026-12-25 17:40:46，未提交的工作树改动）；
+     `build-release\openttd.exe` 为 2026-12-24 16:53:32，**不含 631**。复测前先核对该车排程
+     （拉萨与西宁之间是否有同站 ID 的格尔木订单）、客货流图有无 G→X 直连边、以及运行的是哪棵树。
+  6. **修法方向（待拍板，本轮未动）**：堵"第一跳即绕远"（在 MCF 路径选择/`dest_flows` 发布处剔除
+     `dist(第一跳,终到) > dist(本站,终到)` 的分配，或在 Load/Reserve/Stage 按货包终到站过滤，
+     让旅客留站等回程车）；注意单纯加大 629 惩罚无效（无等待模型且唯一路径必被兜底选中）。
+  完整论证见 `R3R_detour_still_round633_memo.md`（含行号锚点、两种排程对比表、验证清单、修法方向）。
+  零源码改动、零构建。
+- **补充关键信息后的修订（2026-12-25，玩家原话）**：「我亲眼在车站图表看见，列车下一站是拉萨，结果把“途径西宁终到西宁”的旅客装走了。依旧只论证」。
+  - **含义**：车站等待视图 `BuildCargoList`（`src\station_gui.cpp:1884-1901`）显示的「途经」=`StationCargoPacketMap` 桶键（next hop）、「终到」=`cp->GetDestination()`；计划视图 `BuildFlowList` 同理。⇒ 这批旅客的桶键/规划下一跳**就是西宁**、终到西宁，即图里存在 `格尔木→西宁` 边（`dest_flows[格尔木][西宁].via=西宁`）。**推翻上一版 §2.2 分支 A 的"via=拉萨"推断**。
+  - **H1/H2 最终判定**：H1「便宜换乘」不成立（分配层给的是直达西宁，不是经拉萨；「途经西宁终到西宁」不是中转项）；H2 亦非本案成因（模型无等待模型这点仍成立，但此旅客下一跳=西宁不是绕路路径）。真正问题是**装货名单/取货范围包含了西宁**，西宁桶被下一站=拉萨的列车装走。
+  - **让西宁进入装货范围的三个候选机制**：
+    A（最可能）**运行的 exe 不含 631**：631 改动未提交、只编进 `build\openttd.exe`（12-25 17:40:46）；`build-release\openttd.exe` 为 12-24 16:53:32 早于 628~631 全部改动，不含 631；旧代码对排程 `格尔木→拉萨→西宁`（回程不停格尔木）收集名单 `{拉萨, 西宁,…}` ⇒ 西宁桶上车。631 生效时几何守卫 `d(拉萨,西宁)>d(格尔木,西宁)` 会 `break`。
+    B（631 之后仍真存在的漏洞）**多段链 `LoadFiltered` 绕过 631**：链含 ★ 段头时取货走 `R3RGetLoadFilter()` → `LoadFiltered(cap_left,&v->cargo,all_stations,allowed_stations)`（`economy.cpp:2506-2508`、`cargopacket.cpp:1253`），不再用 `GetNextStoppingStation()` 名单；`all_stations` 来自 `R3RCollectServedStations()`（`economy.cpp:1679-1696`）遍历**整张订单表**的站点并集（含回程后的西宁），`R3RPacketAllowedForSegment`（`cargopacket.cpp:1202-1209`）只要求桶键或终到 ∈ 本段站点集合 ⇒ 西宁桶可在格尔木装上，列车下一站仍是拉萨。631 只管 `GetNextStoppingStation`，完全管不到这条。
+    C（边缘）几何守卫局部性：只用 `back()` 上一收集站比较，若回程沿途有一串停靠站/路点形成"每站更靠近格尔木"的接力可能被绕过；skip-type 订单反会直接终止收集（`seen_order` 已标记后 `continue` → 下轮顶部 break）。
+  - 修正上一版 §1 猜测：同站 ID 显式格尔木回程订单在旧代码里也会在 `skip-type` 后 `seen_order` break，名单本就只有 `{拉萨}`；能收西宁的订单形态必须回程无该站订单（只是轨道经过）。
+  - 复测/定位清单见 `R3R_detour_still_round633_memo.md` §7.5（先核对 exe；看列车是否多段；看回程是否登记同站订单；关 `order.r3r_multi_stop_boarding` 做对照：若仍装走 ⇒ 机制 B）。零源码改动、零构建。
+- **现场确认（2026-12-25，玩家原话）**：「啊哈，这节火车确实是“无运量机车段+大运量车底段”的多段式链」。
+  - **结论：机制 B 坐实，与 exe 是否含 631 无关**。车底段带 ★ 段头 ⇒ `R3RChainHasMultipleSegments(front)`（`src\economy.cpp:1650-1659`）为真；
+    装货走 `R3RGetLoadFilter()` → `LoadFiltered(cap_left,&v->cargo,all_stations,allowed_stations,tile)`（`economy.cpp:2506-2510`，
+    `cargopacket.cpp:1253-1296`），不用 `GetNextStoppingStation()` 的名单（631 守卫只在 `order_cmd.cpp:961-999`，对本案零作用）。
+    `allowed_stations` = 车底段排程经 `R3RCollectServedStations()`（`economy.cpp:1679-1696`）扫**整张订单表**得到的全部停靠站
+    （含回程后的西宁，无回环/折返守卫、无前向语义）；`R3RPacketAllowedForSegment()`（`cargopacket.cpp:1202-1209`）只要
+    「终到站 或 桶键」∈ 本段站点集合就放行 ⇒ 格尔木站「途经西宁 终到西宁」的货包（桶键=西宁、终到=西宁）被装上
+    下一站=拉萨的车底段车厢。车站图表「途经/终到」的显示来自 `station_gui.cpp:1884-1901`（桶键 / `GetDestination()`）。
+  - **后续同行**：到站 `PrepareUnload` 多段非解挂站把 `stage_next_station` 替换成 `all_stations` 并集（`economy.cpp:1775-1790`），
+    在拉萨 `dest_flows[拉萨][西宁].via=格尔木 ∈ all_stations` ⇒ `Stage` 判 Keep（`cargopacket.cpp:738,622-635`），
+    回格尔木 `dest_flows[格尔木][西宁].via=西宁` ⇒ Keep，到西宁 `dest==current` ⇒ Deliver（`:708-713`）。旅客一路不下车。
+  - **根因定性**：616/619 的「段服务站点集合 = 整张排程表静态收集」没有「从当前站前向、回访即止」语义；
+    631 只补了非多段 `GetNextStoppingStation()`，**多段 `LoadFiltered/ReserveFiltered`（及 Stage 的 `all_stations`）没同步补** ⇒ 多段链是 631 的盲区。
+    H1/H2 均不成立（分配是直达西宁、桶键=西宁，不是换乘/绕路分配；模型确实无等待，但与本案无关）。
+  - **修法方向（待拍板，本轮未动）**：F-633-1 `R3RCollectServedStations` 按当前停车前向收集并套用 631 两条守卫（回访/已收集站停 + 折返距离守卫），
+    环线排除回程后的西宁、保留 A-B-C/A-B-D 分岔；F-633-2 `R3RPacketAllowedForSegment` 对终到站加 `d(本段下一站,S) <= d(当前站,S)` 守卫；
+    F-633-3 多段 `Stage` 的 `next_station` 也改用前向集合。重编发行树/加大 629 惩罚均无效（不读 631 名单 / 分配本身是直达）。详见 `R3R_detour_still_round633_memo.md` §8。
+  - 零源码改动、零构建。
+
+
+## 第 634 轮（2026-12-25）：多段式「点重连运行就不必再接段运力」是否成立（仅论证）
+
+- **KI-870（说明/论证，代码已证）**：玩家提问「多段式如果载客，应当点“重连运行”，而重连运行意味着游戏已经知道A-B-C与A-B-D的段运力，我们就不需要接起来A-B-C与B-D的运力了。你说是不是这样」。
+  - **结论：一半对一半不对**。详见 `R3R_recouple_run_redundant_round634_memo.md`。
+  - **对**：第 619 轮重连运行确实让链路图按段算运力——`R3RRecoupleRunRecordStop()`（`train_cmd.cpp:7302`）按行车记录填充该段自有排程的重连运行空气区间，`GetNextDecisionNode()`（`order_cmd.cpp:802-805`）与 `R3RCollectServedStations()`（`economy.cpp:1685`）放行，`LinkRefresher::RunPerSegment()` Pass 2（`refresh.cpp:114-128`）用该段自有排程 + 本段容量刷路线（Pass 1 仍整链）。「段运力」不需要另造机制。
+  - **不对**：重连运行不替代站台侧「按段装货选择」（616/619 的 `R3RGetLoadFilter` → `LoadFiltered`/`ReserveFiltered`）。`dest_flows`/货包桶没有段维度（`station_base.h:703-742`），A 站 A→C 与 A→D 的 via 同为 B；删掉过滤会让两批客同桶错装，到 B 解挂站只能 Transfer（616 的无谓换乘回归）。`all_stations` 只是 `ShiftCargo` 的桶名单（`cargopacket.cpp:1253-1296`），不是容量拼接；容量拼接在 `RunPerSegment` Pass1+Pass2。
+  - **真正的冗余/误伤**：`R3RChainHasMultipleSegments()`（`economy.cpp:1650-1659`）只要链上有 ★ 就启用多段分支，连「无运量机车段(0 容量)+大运量车底段」这种也走；`R3RCollectServedStations()`（`:1679-1696`）扫**整张**排程表（无当前索引/方向/回环/折返守卫）且把重连运行填充站点也收入（`:1685`），而重连运行记录 `R3RRecoupleRunRecordStop():7302` 是逐站**追加**、只在耦合提交点 `R3RRecoupleRunBeginTrip():7280` 清空 ⇒ 环线跑一圈后区间含西宁，静态扫描进 `allowed_stations`，格尔木发车（下一站拉萨）时 `LoadFiltered` 照样装西宁桶。**重连运行反而可能是喂进西宁的来源，不会自动排除它**。
+  - 附两个既存宽松点：`R3RPacketAllowedForSegment`（`cargopacket.cpp:1202-1209`）判据 `destination OR via ∈ allowed`，共享首段 via=B 使 C/D 客都通过任一车节过滤（第 616 轮的按终到站分车厢在共享首段实际失效）；`LoadFiltered/ReserveFiltered` 在 allowed 为空时直接回退 `ShiftCargo(next_station=all_stations, include_invalid=true)`（`cargopacket.cpp:1261/1217`），空集合等于关过滤而非一律拒绝。
+  - **修法方向（待拍板，未动码）**：不要整块删多段过滤；给多段站点集合补前向/当前行程语义——
+    F-634-A 已开重连运行时 `serve(S)` 只取自当前停靠起的重连运行记录前缀（未开则走 F-633-1 前向收集）；
+    F-634-B 在 `R3RCollectServedStations` 从当前订单索引前向走并套用 631 两条守卫（回访/已收集站停、折返距离守卫）；
+    F-634-C 收紧 `R3RPacketAllowedForSegment`（不能仅凭共享 via 放行跨终到站），空 allowed 视为拒绝。
+    重编发行树/把 631 带进发行版只治单段车，本案多段链不读 631 名单。
+  - 零源码改动、零构建。
+
+
+## 第 635 轮（2026-12-25）：重连运行下「多段接运力边」是否已冗余 ⇒ 是，但要点名删哪块（仅论证）
+
+- **KI-871（说明/论证，代码已证）**：玩家构想「没有重连运行的时候，游戏连结图看到的就是普通的A-B-C加B-D，A去D算作需要下车换乘，多段接运力边没必要。有重连运行，连结图看到的是A-B-C加A-B-D，这时就不需要A-B和B-D的多段接运力边了。所以，综上所述，多段接运力边现在只是一个造成判据被绕开的冗余代码」。
+  - **结论：大方向成立，但"冗余"要拆三块**（详见 `R3R_multi_segment_stitch_redundancy_round635_memo.md`）。
+  - ① **确属冗余且正在误伤**：`economy.cpp` 多段装货分支（`R3RChainHasMultipleSegments` `:1650-1659` → `R3RGetLoadFilter` → `LoadFiltered/ReserveFiltered` + `R3RCollectServedStations` 静态整表扫描 `:1679-1696` / `all_stations` 并集 `:1712-1723`）。它**不检查是否开了重连运行**、绕过 631 的 `GetNextStoppingStation()` 守卫，连"无运量机车段 + 车底段"（机车段容量 0）也因一个 ★ 进入；是西宁客上错车的直接入口。开了重连运行后每段路线已由重连运行记录生成，静态并集桥接无必要。
+  - ② **不是冗余、不能一起删**：按段装货选择本身。`dest_flows` 只有 `[终到站]→via`（`station_base.h:703-742`）无段维度，A 站 A→C 与 A→D 的 via 同为 B；无按段过滤，D 客可能上车底段错段车厢，到解挂站只能 Transfer 或被拉过站。重连运行让链路图按段算路线/容量，不自动告诉装货函数某节车厢属于哪段（应用它提供的前向路线作 `serve(S)`，而非删按段选择）。
+  - ③ **Pass 1（整链容量沿控制段路线刷新）不能顺手删**：`LinkGraph::Edge::Update` 的 Refresh 取最大值不累加（`linkgraph.cpp:234-247`），`refresh.cpp:89-94` 注释明说逐段分刷会丢容量；删 Pass 1 会使共享段 A-B 容量从 `seg1+seg2` 掉成 `max(seg1,seg2)`。但 Pass 1 也会把整链容量记到控制段独占腿（B-C 得到 seg2 容量），要彻底按段独立需另设计共享段容量语义（如仅覆盖实际耦合共同段/共享段按段累加），不能靠删一行。
+  - 机制依据：有重连运行时 `R3RRecoupleRunRecordStop`（`train_cmd.cpp:7302`）/`R3RRecoupleRunBeginTrip`（`:7280`）维护各段重连运行区间，`GetNextDecisionNode` 放行（`order_cmd.cpp:802-805`），`RunPerSegment` Pass 2 的 else-if（`refresh.cpp:112-128`）按 own+gi 只算本段容量 ⇒ 图得到按段的 A-B-C 与 A-B-D。
+  - **建议收敛（待拍板，未动码）**：多段装货分支加闸门（仅"有载客段且自有排程带重连运行"才走，否则退回 631 名单/原生）；`serve(S)` 改为从当前停车/当前索引前向取重连运行尚未经过站点+段自身后续订单（含 631 回环/折返守卫），`Stage` 的 `all_stations` 同步换前向集合；`R3RPacketAllowedForSegment` 不能仅凭共享 via 放行跨终到站、空 allowed 视为拒绝；Pass 1 容量语义另议。零源码改动、零构建。
+
+
+## 第 636 轮（2026-12-25）：多段站点集合补前向/当前行程语义（已实现 + 已编译）
+
+- **KI-872（中，已实现 + 已编译，游戏内复测待做）多段链装货过滤绕过 631 致环线旅客提前上车**：玩家拍板「就按给多段站点集合补前向/当前行程语义试试」。
+  **落地（仅 `src/economy.cpp`，未碰头文件）**：
+  1. `R3RCollectServedStations(ol, current_station, out)` 改为前向收集：先在 `ol` 中找当前停车站
+     （`front->last_station_visited`）的停靠订单，从下一条起沿订单环向前走（排程不含该站则从索引 0 起）；
+     遇到当前站或已收集站 ⇒ `break`（回环守卫）；候选站若 `d(out.back(), st) > d(current_station, st)` ⇒ `break`
+     （折返守卫，与 631 `order_cmd.cpp:975-997` 同判据）；仍跳过非重连运行空气区间/非站点/到站不停/非法站。
+  2. `R3RGetSegmentStationSets()` 把 `front->last_station_visited` 作为当前站传给段自身集合与整链并集两条收集。
+  3. 新增 `#include "map_func.h"`（`DistanceMaxPlusManhattan`）。
+  **效果**：环线 `G→L→[回程]X` 在 G 只收集到 `{L}`（有同站 G 回程订单时回访即停；无 G 订单时 X 被
+  `d(L,X) > d(G,X)` 折返守卫截断）⇒ 格尔木发车（下一站拉萨）时西宁桶不再进 `allowed_stations`/`all_stations`；
+  A-B-C / A-B-D 分岔段从 A 仍收集 B、C / B、D；普通无 ★ 链走原生路径不受影响。
+  **构建自证**：手补 MSVC 环境后 `ninja -C build -j4 openttd.exe`（日志 `build\_r636_build.log`）：
+  `[2/3] economy.cpp.obj` → `[3/3] Linking CXX executable openttd.exe`，`RC=0`，0 错 0 警；
+  `src/economy.cpp` 19:27:31 → obj 19:28:41 → `build\openttd.exe` 2026-12-25 19:30:28（53 654 016 B）；
+  `ReadLints` 0。发布树未编。详见 `R3R_multi_segment_forward_collect_round636_memo.md` §1-§3。
+  **未做**：`R3RPacketAllowedForSegment` 共享 via 判据收紧、空 allowed 视为拒绝、Pass 1 容量语义（均在备忘
+  §4/633-635 轮列为待拍板）；「载具货物表显示下车车站」仅评估未改码：载具详情货物页展开后已有
+  `来自 A 前往 B`（`src\train_gui.cpp:594-616` 用实际货包的 `GetFirstStation()`/`GetDestination()`），
+  若要收起行也显示需改 `train_gui.cpp` UI（建议收起行显示 `N → 终点` 或 `N（→ X 等 K 站）`），见备忘 §4。
+
+
+## 第 637 轮（2026-12-25）：载具货物表显示「货包下车车站（终到或中转）」可行性（仅论证，不改码）
+
+- **KI-873（说明/评估）**：玩家澄清「在载具货物表上面显示货包的下车车站」= 显示货物从这辆车下车的站（可能是终到，也可能是中转下车），问可行否。
+  - **结论：可行，但只能做「确定性预测/推算」显示，不是现成字段，且必须避开会抽随机数的函数**。详见 `R3R_cargo_unload_station_display_round637_memo.md`。
+  - **为什么不能直接读**：`CargoPacket` 只有 `first_station`/`destination`（终到，展开已显示）/`next_hop`（`cargopacket.h:70-73`）；`next_hop` 仅在 Stage Transfer 时写（`cargopacket.cpp:774`）且会被清（`:844`），新装车包为 Invalid，也不是「下车点」。下车点由到站时 `Stage()`/`ChooseAction()` 现算（`cargopacket.cpp:651-787,622-635`）：`destination==本站`→Deliver；否则从 `dest_flows[dest]`/`flows[origin]` 随机抽 via（`FlowStat::GetVia` → `RandomRange`，`station_cmd.cpp:6849-6853,6865`），via 在车辆后续停站名单→Keep，否则→Transfer。⇒ 未来在哪个站下本身就带随机性。
+  - **关键约束**：GUI 禁止调用抽随机数的 `GetVia`/`Stage`/`GetNextStoppingStation`（`order_cmd.cpp:856` 注释明确 "may draw a random number. Don't use it from the GUI."），否则污染全局 RNG、影响确定性/联机。预测器必须只用不抽随机的读法（查份额集合/最大份额 via）。
+  - **方案 A（零风险）**：收起行显示确定信息——终到站 + 车辆下一停靠站（+可选上一下中转 next_hop 并注明可能过时）。
+  - **方案 B（完整预计下车/中转站）**：沿当前路线逐未来停靠站推演：`destination==S` 确定下车；否则查 `Station::Get(S)->goods[cargo]` 的 `dest_flows[dest]`（`station_base.h:703`），看 via 是否在车辆 S 后的停站集合（Keep）或不在（Transfer=下车）；走完无结论显示「—/未知」。基于当前流量表/订单，会随链路图重算/订单变化，不能存盘，仅 GUI 只读；需处理多段链段级站点集合（目前 `economy.cpp:1691-1770` static，需只读 helper）、条件订单、`r3r_multi_stop_max_stops`、强制装卸；按车缓存。
+  - 纯 UI 改动（`train_gui.cpp` + 语言串 + 可能的只读 helper），不动存档/校验和/模拟；本轮未改码。
+
+
+## 第 638 轮（2026-12-25）：前向收集修复实测不通过——下一站拉萨却装西宁客、拉萨客不装（调查中）
+
+- **玩家报告（原话要点）**：「我实测修复不通过，但我发现诡异一幕，列车明明没有装满一半，但是下一跳是拉萨站的列车，装走了下一跳是西宁，终到西宁的旅客！而下一跳拉萨，终到拉萨的旅客，列车一点也不装载！我是看着车上的货物OD表和车站的货物ODV表描述的。这真的太诡异了！」
+- **待验证假设 H-638-A**：第 636 轮 `R3RCollectServedStations()` 以「排程中第一个 current_station 之后」为起点，
+  若排程含重复站/环线/重连运行累计记录，起点可能落到错误的趟次位置 ⇒ 收集结果变成 `{西宁}` 而非 `{拉萨}`，
+  于是 `all_stations/seg_stations` 都含西宁不含拉萨：西宁桶（via=西宁、dest=西宁）被 `LoadFiltered` 放行，
+  拉萨桶不在 `all_stations` 里不被遍历 ⇒ 拉萨客一个不装。
+- 状态：调查中。备忘 `R3R_forward_collect_bug_round638_memo.md`。零源码改动。
+- **根因与修复（2026-12-25，第 638 轮，已编译）**：
+  - **根因**：636 的 `R3RCollectServedStations()` 以「排程里第一个 `destination == 当前站` 的停靠订单」为起点；在含重复站的排程/环线上（如 格尔木(0)→西宁(1)→格尔木(2)→拉萨(3)，列车实际在 index 2 的格尔木、下一站拉萨）会锚到 index 0 的旧格尔木 ⇒ 收集 `{西宁}` 并在 index 2 格尔木（回环守卫）截断；拉萨既不在 `seg_stations`（allowed）也不在 `all_stations` ⇒ `LoadFiltered` 根本不遍历拉萨桶（拉萨客不装），而西宁桶被「西宁 ∈ allowed」放行（西宁客装走）。另有 636 引入的并集跨段污染：`R3RGetSegmentStationSets()` 把同一个 `all_stations` 传给各段收集，前一段结果让后一段的「已收集/上一站折返守卫」提前 break。
+  - **修复（仅 `src/economy.cpp`，未碰头文件）**：新增 `R3RSegmentScheduleAnchor()`（驱动表用 `front->cur_implicit_order_index`，无效则 `cur_real_order_index`；链头停放旧表用 `orders_backup_implicit/real_index`；否则 INVALID）；`R3RCollectServedStations(ol, anchor, current_station, out)` 有合法 anchor 时从 `(anchor+1)%num` 前向走（不再按站名首匹配），否则退回旧兜底；`R3RGetSegmentStationSets()` 每段先收进独立 `part` 再去重并入 `all_stations`。
+  - **构建**：`ninja -C build -j4 openttd.exe`（日志 `build\_r638_build.log`）：1 次 LNK1168（游戏未关），关后重试 `[2/2] Linking CXX executable openttd.exe`、`RC=0`、0 错 0 警；`src/economy.cpp` 20:10:20 → obj 20:11:01 → `build\openttd.exe` 20:12:41；`ReadLints` 0。发布树未编。
+  - 复测：格尔木下一站拉萨时不装西宁客、正常装拉萨客；回程下一站西宁时相反；A-B-C/A-B-D 不回归。详见 `R3R_forward_collect_bug_round638_memo.md` §2-§5。
+
+
+## 第 639 轮（2026-12-25）：第 631~638 轮改动联机不同步审查 + 提交
+
+- **KI-875（审计结论：未发现新的不同步风险）**：玩家实测第 638 轮修复生效后要求检查联机不同步可能性。
+  对未提交改动逐项审查（`src/economy.cpp` 前向收集/锚点、`src/order_cmd.cpp` 多站守卫、`src/settings_type.h` + `game_settings.ini` 新设置、`settingentry_gui.cpp`、lang）：
+  1. **无新持久状态**：`R3RSegmentScheduleAnchor()` / `R3RCollectServedStations()` / `R3RGetSegmentStationSets()` 全是只读推导，未新增存档字段、未改结构布局、未改 `R3RUpdateStateChecksum` 覆盖面要求。输入全部是已同步/已存档字段：`cur_implicit_order_index` / `cur_real_order_index`（VEHS）、`orders_backup_implicit/real_index`（R3VP，R3R 校验和已含 `train_cmd.cpp:21891`）、`last_station_visited`、订单表、段 ★ 标记、`Station::xy`。
+  2. **无随机数、无本机差异**：守卫只用 `DistanceMaxPlusManhattan`（纯坐标）、`StationIDVector` 线性扫描（无 unordered 迭代序）；新代码无 `static` 可变容器（`r3r_stops_container` 是 598 轮既有、仅主线程）；无 `_settings_client`/GUI 状态参与模拟；指针比较 `ol == front->GetEffectiveOrders()` 仅本机派生同一关系，不写入存档/校验和。
+  3. **新设置 `order.r3r_multi_stop_max_stops`**：GameSettings 表项（`order.*`），随游戏设置随加入者同步发送与读档保存（表按名存取）；旧档缺省取 `def=6`，不升存档版本。与既有 `order.r3r_multi_stop_boarding`（598 轮）同机制。注：需要服务端/客户端同版本（新字段未发给旧版本客户端属版本差异，按既有口径不处理）。
+  4. **已修的一处隐患**：636 的 `R3RGetSegmentStationSets()` 让多段共享同一 `all_stations` 做守卫判断（跨段污染）；638 已改为每段独立 `part` 再去重并入，两边结果逐字确定。
+  5. **排除项**：`_r3r_expanded_cargo_wagons`（`train_gui.cpp`）为纯 GUI 状态，不参与模拟；631 的 `order_cmd.cpp` 守卫同样无 RNG（`RandomRange` 全文件 0 命中）。
+  - 结论：本批改动**无需额外不同步修复**，按当前树提交。

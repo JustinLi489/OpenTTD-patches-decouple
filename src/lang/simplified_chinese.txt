@@ -1923,6 +1923,10 @@ STR_CONFIG_SETTING_NOSERVICE_HELPTEXT                           :"打开"时，�
 
 STR_CONFIG_SETTING_R3R_DISPATCH_POOL_CAPACITY                   :每站场调度池容量：{STRING}
 STR_CONFIG_SETTING_R3R_DISPATCH_POOL_CAPACITY_HELPTEXT          :一个车站的一个站场最多可存储多少份可分配的班次排程. 本项只限制存储的排程数量, 不限制可同时领取它们的列车数量
+STR_CONFIG_SETTING_R3R_MULTI_STOP_BOARDING                      :允许提前装载后续站点的客货：{STRING}
+STR_CONFIG_SETTING_R3R_MULTI_STOP_BOARDING_HELPTEXT             :启用后，正在装货的载具除了下一站之外，也可装载在后续停靠站下车的客货；中途站不停车换乘，仅在路线确有需要时换乘。遇到回环、或需要折返回当前站才能到达的站点不会被列入
+STR_CONFIG_SETTING_R3R_MULTI_STOP_MAX_STOPS                     :多站上车最多前瞻的停靠站数：{STRING}
+STR_CONFIG_SETTING_R3R_MULTI_STOP_MAX_STOPS_HELPTEXT            :启用多站上车时，装货车辆最多向前查看多少个停靠站（1~64，默认 6）。设为 1 时只看下一站
 
 ########### R3R moving block
 STR_CONFIG_SETTING_R3R_MOVING_BLOCK_MARGIN                      :移动闭塞安全余量：{STRING} 格
