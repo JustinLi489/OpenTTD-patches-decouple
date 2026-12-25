@@ -911,6 +911,12 @@ enum class WindowClass : uint16_t {
 	 */
 	R3RScheduleGlobalPreview,
 
+	/**
+	 * R3R (round 644) second-hand market window; %Window numbers:
+	 *   - 0 = #SecondHandMarketWidgets
+	 */
+	R3RSecondHandMarket,
+
 	End,              ///< End sentinel.
 	Invalid = 0xFFFF, ///< Invalid window.
 };

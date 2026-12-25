@@ -48,6 +48,7 @@ add_files(
     road_widget.h
     screenshot_widget.h
     script_widget.h
+    second_hand_market_widget.h
     settings_widget.h
     sign_widget.h
     smallmap_widget.h

@@ -482,6 +482,7 @@ STR_MAP_MENU_SIGN_LIST                                          :标志列表
 STR_MAP_MENU_R3R_MANAGE_SCHEDULES                               :管理排程
 STR_MAP_MENU_R3R_MANAGE_COUPLE_GROUPS                           :管理挂接分组
 STR_MAP_MENU_R3R_GLOBAL_PREVIEW                                 :全局预览
+STR_MAP_MENU_R3R_SECOND_HAND_MARKET                             :二手市场
 
 # Town menu
 STR_TOWN_MENU_TOWN_DIRECTORY                                    :城镇列表
@@ -4213,6 +4214,45 @@ STR_R3R_GLOBAL_PREVIEW_SCHEDULES                                :{BLACK}预览�
 STR_R3R_GLOBAL_COUPLE_GROUPS_CAPTION                            :{BLACK}所有公司的挂接分组
 STR_R3R_GLOBAL_SCHEDULES_CAPTION                                :{BLACK}所有公司的排程
 STR_ERROR_R3R_SCHEDULE_NAME_TAKEN                               :{WHITE}本存档里已有另一份排程使用这个名字
+
+# R3R (round 644): second-hand market
+STR_R3R_MARKET_CAPTION                                          :{BLACK}二手市场
+STR_R3R_MARKET_LIST_TITLE                                       :{BLACK}在售载具
+STR_R3R_MARKET_LIST_TOOLTIP                                     :{BLACK}所有公司当前上架的载具。选中一行可购买、还价，或管理自己公司的上架项
+STR_R3R_MARKET_OWN_TITLE                                        :{BLACK}我的停运载具
+STR_R3R_MARKET_OWN_TOOLTIP                                      :{BLACK}完全属于本公司、当前处于停运状态且可以上架的载具链
+STR_R3R_MARKET_BUY                                              :购买
+STR_R3R_MARKET_BUY_TOOLTIP                                      :{BLACK}按标价购买选中的载具。成交后载具位置不变，仅变更所有者
+STR_R3R_MARKET_OFFER                                            :还价
+STR_R3R_MARKET_OFFER_TOOLTIP                                    :{BLACK}向卖方提出另一个价格。卖方可在其市场窗口中接受或拒绝该还价
+STR_R3R_MARKET_SET_PRICE                                        :调价
+STR_R3R_MARKET_SET_PRICE_TOOLTIP                                :{BLACK}修改自己上架载具的标价
+STR_R3R_MARKET_WITHDRAW                                         :下架
+STR_R3R_MARKET_WITHDRAW_TOOLTIP                                 :{BLACK}将自己的上架项从市场中撤回
+STR_R3R_MARKET_ACCEPT_OFFER                                     :接受还价
+STR_R3R_MARKET_ACCEPT_OFFER_TOOLTIP                             :{BLACK}接受待处理的还价：标价改为还价金额并清除该还价
+STR_R3R_MARKET_REJECT_OFFER                                     :拒绝还价
+STR_R3R_MARKET_REJECT_OFFER_TOOLTIP                             :{BLACK}拒绝买方的待处理还价
+STR_R3R_MARKET_LIST_VEHICLE                                     :上架
+STR_R3R_MARKET_LIST_VEHICLE_TOOLTIP                             :{BLACK}把本公司选中的停运载具放入二手市场。将询问标价，默认值为废铁价
+STR_R3R_MARKET_LIST_EMPTY                                       :{BLACK}当前没有任何在售载具
+STR_R3R_MARKET_OWN_EMPTY                                        :{BLACK}没有可上架的本公司停运载具
+STR_R3R_MARKET_ROW_NAME                                         :{RAW_STRING}（{RAW_STRING}）
+STR_R3R_MARKET_ROW_PRICE                                        :{BLACK}标价：{RAW_STRING}
+STR_R3R_MARKET_ROW_OFFER                                        :{ORANGE}来自 {RAW_STRING} 的还价：{RAW_STRING}
+STR_R3R_MARKET_OWN_ROW                                          :{BLACK}废铁价：{RAW_STRING}
+STR_R3R_MARKET_QUERY_LIST_TITLE                                 :{BLACK}上架出售载具
+STR_R3R_MARKET_QUERY_PRICE_TITLE                                :{BLACK}修改标价
+STR_R3R_MARKET_QUERY_OFFER_TITLE                                :{BLACK}提出还价
+STR_ERROR_R3R_MARKET_INVALID_PRICE                              :{WHITE}价格不能为负数
+STR_ERROR_R3R_MARKET_INVALID_LISTING                            :{WHITE}该市场挂单已不存在
+STR_ERROR_R3R_MARKET_NOT_YOURS                                  :{WHITE}该载具或挂单不属于你的公司
+STR_ERROR_R3R_MARKET_CHAIN_NOT_OWNED                            :{WHITE}这条多段链的每一段都必须属于你的公司
+STR_ERROR_R3R_MARKET_VEHICLE_NOT_STOPPED                        :{WHITE}只有本公司的停运载具才能上架
+STR_ERROR_R3R_MARKET_ALREADY_LISTED                             :{WHITE}这辆载具已经在出售中
+STR_ERROR_R3R_MARKET_OWN_LISTING                                :{WHITE}不能购买或还价自己公司的载具
+STR_ERROR_R3R_MARKET_BUY_FAILED                                 :{WHITE}这辆载具已无法购买
+STR_ERROR_R3R_MARKET_NO_OFFER                                   :{WHITE}当前没有买方的还价可以处理
 
 STR_STATION_VIEW_EDIT_STATION_SIGN                              :{WHITE}编辑车站标志
 

@@ -46,6 +46,7 @@ add_files(
     saveload_func.h
     saveload_internal.h
     saveload_types.h
+    second_hand_market_sl.cpp
     signal_sl.cpp
     signs_sl.cpp
     station_sl.cpp

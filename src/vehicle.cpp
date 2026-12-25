@@ -1163,6 +1163,13 @@ void Vehicle::PreDestructor()
 
 	SCOPE_INFO_FMT([this], "Vehicle::PreDestructor: {}", VehicleInfoDumper(this));
 
+	/* R3R (round 644): a destroyed vehicle must not leave a stale second-hand
+	 * market listing behind (VehicleIDs are recycled). */
+	{
+		extern void R3RMarketForgetVehicle(VehicleID vehicle);
+		R3RMarketForgetVehicle(this->index);
+	}
+
 	if (Station::IsValidID(this->last_station_visited)) {
 		Station *st = Station::Get(this->last_station_visited);
 		st->loading_vehicles.erase(std::remove(st->loading_vehicles.begin(), st->loading_vehicles.end(), this), st->loading_vehicles.end());

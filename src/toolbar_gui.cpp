@@ -14,6 +14,7 @@
 #include "window_gui.h"
 #include "couple_group_gui.h"
 #include "r3r_schedule_gui.h"
+#include "second_hand_market_gui.h"
 #include "window_func.h"
 #include "viewport_func.h"
 #include "command_func.h"
@@ -477,6 +478,7 @@ enum class MapMenuEntries : uint8_t {
 	ShowR3RManageSchedules, ///< R3R: open the schedule pool (management) window.
 	ShowR3RManageCoupleGroups, ///< R3R: open the couple group management window.
 	ShowR3RGlobalPreview, ///< R3R: open the global preview chooser window.
+	ShowR3RSecondHandMarket, ///< R3R (round 644): open the second-hand market window.
 };
 
 static CallBackFunction ToolbarMapClick(Window *w)
@@ -491,6 +493,7 @@ static CallBackFunction ToolbarMapClick(Window *w)
 	list.push_back(MakeDropDownListStringItem(STR_MAP_MENU_R3R_MANAGE_SCHEDULES,    MapMenuEntries::ShowR3RManageSchedules,    false));
 	list.push_back(MakeDropDownListStringItem(STR_MAP_MENU_R3R_MANAGE_COUPLE_GROUPS, MapMenuEntries::ShowR3RManageCoupleGroups, false));
 	list.push_back(MakeDropDownListStringItem(STR_MAP_MENU_R3R_GLOBAL_PREVIEW,       MapMenuEntries::ShowR3RGlobalPreview,      false));
+	list.push_back(MakeDropDownListStringItem(STR_MAP_MENU_R3R_SECOND_HAND_MARKET,   MapMenuEntries::ShowR3RSecondHandMarket,   false));
 	PopupMainToolbarMenu(w, WID_TN_SMALL_MAP, std::move(list), 0);
 	return CallBackFunction::None;
 }
@@ -527,6 +530,7 @@ static CallBackFunction MenuClickMap(int index)
 		case MapMenuEntries::ShowR3RManageSchedules:    ShowR3RScheduleWindow(_local_company, VehicleID::Invalid()); break;
 		case MapMenuEntries::ShowR3RManageCoupleGroups: ShowCoupleGroupWindow(_local_company); break;
 		case MapMenuEntries::ShowR3RGlobalPreview:      ShowR3RGlobalPreviewWindow(); break;
+		case MapMenuEntries::ShowR3RSecondHandMarket:   ShowR3RSecondHandMarketWindow(); break;
 	}
 	return CallBackFunction::None;
 }

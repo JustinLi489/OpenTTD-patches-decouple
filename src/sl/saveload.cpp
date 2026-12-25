@@ -359,6 +359,7 @@ static const std::vector<ChunkHandler> &ChunkHandlers()
 	extern const ChunkHandlerTable _randomizer_chunk_handlers;
 	extern const ChunkHandlerTable _trace_restrict_chunk_handlers;
 	extern const ChunkHandlerTable _couple_group_chunk_handlers;
+	extern const ChunkHandlerTable _second_hand_market_chunk_handlers;
 	extern const ChunkHandlerTable _station_yard_chunk_handlers;
 	extern const ChunkHandlerTable _signal_chunk_handlers;
 	extern const ChunkHandlerTable _plan_chunk_handlers;
@@ -411,6 +412,7 @@ static const std::vector<ChunkHandler> &ChunkHandlers()
 		_randomizer_chunk_handlers,
 		_trace_restrict_chunk_handlers,
 		_couple_group_chunk_handlers,
+		_second_hand_market_chunk_handlers,
 		_signal_chunk_handlers,
 		_plan_chunk_handlers,
 		_template_replacement_chunk_handlers,
@@ -3933,6 +3935,11 @@ static void ResetSaveloadData()
 	 * expects to run (VehicleIDs are recycled), while the server runs it. */
 	extern void R3RSessionStateReset();
 	R3RSessionStateReset();
+
+	/* R3R (round 644): second-hand market listings are a plain pool; clear it before a
+	 * load so a savegame without an R3MK chunk (all older saves) starts empty. */
+	extern void R3RMarketReset();
+	R3RMarketReset();
 }
 
 /**

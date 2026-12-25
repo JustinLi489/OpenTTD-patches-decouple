@@ -808,6 +808,12 @@ enum class Commands : uint16_t {
 	DuplicateR3RLooseOrder,                 ///< R3R (第 421 轮): duplicate an order of an ownerless schedule
 	ModifyR3RLooseOrder,                    ///< R3R (第 424 轮): modify one order of an ownerless schedule
 	ExitR3RSchedule,                        ///< R3R (第 629 轮): leave an assigned (borrowed / dispatch-pool) schedule and return to the train's own schedule
+	R3RMarketList,                          ///< R3R (第 644 轮): put a stopped vehicle of our company on the second-hand market
+	R3RMarketWithdraw,                      ///< R3R (第 644 轮): withdraw one of our second-hand market listings
+	R3RMarketSetPrice,                      ///< R3R (第 644 轮): change the asking price of our listing
+	R3RMarketOffer,                         ///< R3R (第 644 轮): make a price offer on another company's listing
+	R3RMarketRespondOffer,                  ///< R3R (第 644 轮): accept or reject the pending offer on our listing
+	R3RMarketBuy,                           ///< R3R (第 644 轮): buy another company's listing
 
 	End,                                    ///< Must ALWAYS be on the end of this list!! (period)
 };

@@ -22225,6 +22225,19 @@ void R3RUpdateStateChecksum()
 			UpdateStateChecksum(((uint64_t)m.new_tracks << 8) ^ 0x29 ^ (uint64_t)m.tick);
 		}
 	}
+
+	/* R3R (round 644): second-hand market listings change company money/ownership on a
+	 * buy command and live in the R3MK savegame chunk, so both peers must agree on them.
+	 * Prune stale listings here first, deterministically on every peer: a listing whose
+	 * vehicle stopped being a chain head / changed owner must not survive on one side
+	 * only (Save_R3MK skips it, so a joining client would load fewer listings and the
+	 * checksum / pool indices would diverge). */
+	{
+		extern void R3RMarketPruneInvalid();
+		extern uint64_t R3RMarketStateChecksum();
+		R3RMarketPruneInvalid();
+		UpdateStateChecksum(R3RMarketStateChecksum() ^ 0x3F);
+	}
 }
 
 /**

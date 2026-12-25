@@ -442,6 +442,11 @@ add_files(
     r3r_dispatch_program_gui.h
     r3r_schedule_gui.cpp
     r3r_schedule_gui.h
+    second_hand_market.cpp
+    second_hand_market.h
+    second_hand_market_cmd.h
+    second_hand_market_gui.cpp
+    second_hand_market_gui.h
     rail.cpp
     rail.h
     rail_cmd.cpp

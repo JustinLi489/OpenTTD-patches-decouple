@@ -36139,3 +36139,91 @@ tick 探针不会触发；要么用 `R3R_UNPAUSE` 这类开关，要么让玩家
   `ConsistChanged(CCF_SAVELOAD)` ⇒ 旧存档滞留车也会自愈。
 - 状态：已实现 + 已编译（内测树 `build\openttd.exe` 2026-12-26 02:36:14，日志
   `build\_r641d_build.log`，RC=0、0 error、lint 0；发布树未编），游戏内复测待做。
+
+
+### 第 642 轮（2026-12-26）：运费算法咨询（原版/现代）与 REG-642-A「原版」语义疑点（未改码）
+
+- **玩家咨询**：想了解 OpenTTD 运费计算方式及设置里「原版/现代」的含义，以决策 R3R 是否需要新的运费算法。纯只读取证，零源码改动、零构建。详见
+  `R3R_cargo_payment_algorithm_2026-12-26_memo.md`。
+- **公式要点**：`economy.cpp:1082 GetTransportedGoodsIncome()`；输入 = 实际被接收件数、`CargoPacket::GetDistance`（min(车内净位移曼哈顿, 源→交付曼哈顿)，`cargopacket.h:256-289`）、`periods_in_transit`（每 `CARGO_AGING_TICKS=185` tick +1，仅车上老化，站内等待不老化，计算前乘 `cargo_aging_rate%`）、货物参数 `current_payment`/`transit_periods[0..1]`。时间因子曲线 = 255 常数 → 斜率 -1 → 斜率 -2 → 跌破 31 后按 `1/(x+1)` 渐近趋零（定点 4 位）。NewGRF `CBID_CARGO_PROFIT_CALC` 回调可完全接管（var18 年龄恒 8 位 ≤255）。中转 `PayTransfer` 预支 `feeder_payment_share`（默认 75%）并记 feeder_share，终点交付扣回 ⇒ 总额不变只做分摊；补贴 ×1.5/2/3/4 仅终点。图窗口 `graph_gui.cpp:1847-1848` 复用同一函数。
+- **原版/现代实际差异**：`economy.cpp:1115` 是函数内唯一模式分支——原版先把 `transit_periods` 截到 255；**t≤255 两模式逐位相同**；t>255 原版冻结在 t=255，现代用至多 65535（uint16）继续衰减。默认现代；旧档按 `XSLFI_MORE_CARGO_AGE`/`SLV_MORE_CARGO_AGE` 自动设传统（`afterload.cpp:4507-4509`）。
+- **REG-642-A（疑点，待玩家拍板，未改码）**：当前「原版」≠ 2023 年 PR #10596 前的老算法（老算法时间因子 31 封底≈12.2%，不随 t 继续降）。`e26bea6ce4` 初版有 `if (CPA_MODERN)` 保护（传统走线性+31 封底），但 cherry-pick `e5673a1756`（上游 #11278 清理）删掉了该保护，改为无条件算 `periods_over_max`。例：goods(td1=5,td2=28) t=150 两模式时间因子均 14.1（老算法 31）；coal(td1=7,td2=255) t=500 传统 17.7 / 现代 3.25（老算法 31）；passengers(td1=0,td2=24) t=500 传统 3.3 / 现代 1.25。若玩家要恢复旧手感需改码（授权项），见备忘 §5 选项 1。
+- **R3R 现状**：R3R 只改收款归属/跨公司 deferred payment/多段链直达与中转判定（`economy.cpp:1444/1482/1633 起`），复用同一公式，未改金额；是否需要新算法取决于痛点在参数、公式、分账还是段级独立计价（备忘 §4/§5 选项 0~3）。
+- **待拍板**：C-1 是否修 REG-642-A；C-2 痛点层级；C-3 是否保留 NewGRF 回调优先与中转总额守恒语义（备忘 §6）。
+
+
+### 第 643 轮（2026-12-26）：段级独立计价可行性评估（未改码 / 未构建）
+
+- **玩家需求**：每个段自己独立计价，每个段表现得像一条链一样（计价上）；A 段的账不算到 B 头上，
+  公司 1 的段赚的钱不会流进公司 2；问可行性与难度。只读取证 + 设计评估，零源码改动、零构建。详见
+  `R3R_segment_independent_pricing_round643_memo.md`。
+- **结论**：**可行，整体难度中偏高（核心改动，非单文件小改）**。缺口不在公式本身（`GetTransportedGoodsIncome`
+  现成），而在：(1) 货包只有一份全程计价状态（`cargopacket.h:58-79`：`periods_in_transit`/`travelled`/
+  `source_xy`/`feeder_share` 跨段累计，`GetDistance` :256-289）；(2) 整链共用链头 `CargoPayment`，终点
+  `DeliverGoods` 仍用链头公司（KI-81），段头消失时份额回退链头（`economy.cpp:1452-1458`）；(3) 中转
+  仅 75% feeder 预支且累计公式（`PayTransfer` :1585-1606、`Stage` `cargopacket.cpp:771-773`）；
+  (4) 若「账」含成本：整链运行费全部记链头车主（`train_cmd.cpp:26509-26517`，`GetRunningCost` 整链求和
+  :26320-26354），维修/改造利润扣 `v->First()->profit_this_year`（`vehicle.cpp:1936`、`economy.cpp:2166`）。
+- **已有基础**：KI-71 按段利润（`R3RSetPaymentRecipient` `economy.cpp:1444`、调用点 `:1879/:2505`）；
+  KI-80/P3 跨公司经 deferred 账本直付 payee（`:1556-1571`、`cargopacket.cpp:260-281`，但中转预支到终点
+  才 `PayDeferredPayments()` 结清）；R3R 段过滤/段站点并集（`economy.cpp:1633-1834`）；每节车存
+  `r3r_segment_id`（`vehicle_base.h:455`、`sl/couple_group_sl.cpp:191`）。
+- **关键风险 / 必须拍板**：纯独立计价让整链总收入 = 各段独立链之和且每段重置老化/距离 ⇒ 收益放大、
+  可拆段刷钱（goods：100 格/40 周期单链 21300；拆两段各 50 格/20 周期合计 24000，+12.7%；
+  1000 格/300 周期单链有效 time_factor≈2.625 ⇒ ∝2625，拆 100 段各 10 格/3 周期 ⇒ ∝255000，约 97 倍）。
+  决策项 C-1 计价单元（车厢所属段 vs 牵引/
+  控制段，推荐车厢段）；C-2 同段卸下再装回是否算新腿；C-3 总额口径（纯独立 / 守恒归一 / 封顶折中）；
+  C-4 到账时点（终点直付推荐 / 段交接即付）；C-5 成本侧是否在范围；C-6 终点权益/统计是否改按交付段
+  公司（现按链头，KI-81）；C-7 反滥用上限。见备忘 §6。
+- **改动面**：`cargopacket.h/.cpp`（腿状态、Split/Merge/Reduce、AgeCargo）+ 存档
+  `sl/cargopacket_sl.cpp`/compat（新增持久字段或重置式复用，需版本门）+ `economy.cpp`/`economy_base.h`
+  （按腿结算、公司直付、去回退）+ `cargoaction.*`/`Load`/`ReserveFiltered`（装/卸腿边界）+
+  统一两套段头助手（`economy.cpp:1418-1426` vs `couple_group.cpp:1479-1484`）；若含成本再加
+  `train_cmd.cpp`/`vehicle.cpp`。至少触一个头文件 ⇒ 按 KI-15 全量重编。分阶段 Phase 0~4 见备忘 §5。
+- **状态**：评估完成，**未改码**；待玩家按 C-1~C-7 拍板后另行立项实施。
+
+
+### 第 644 轮（2026-12-26）：二手市场（Second-hand market）功能实现
+
+- **玩家需求**：在小地图入口下拉框（含「全局预览」的那个框）新增「二手市场」界面；
+  界面内可将本公司停运载具上架，也可购入其他公司上架的二手载具；多段链必须全部段为
+  本公司才能卖出；卖方选定载具定价（默认=废铁价，可动态调价），买方可在联机中与卖方
+  协商调价（还价）；一手交钱一手交货，成交后载具位置不变、仅变更所有者，在原公司的
+  名称/分组/编号在新公司全部视作一台新造的载具；预览载具要有载具图像显示。
+- **落地设计**：新增 `src/second_hand_market.*` / `second_hand_market_cmd.h` /
+  `second_hand_market_gui.*` / `widgets/second_hand_market_widget.h` / `sl/second_hand_market_sl.cpp`；
+  `R3MK` chunk 存档挂单（载具链头 ID、卖方、标价、还价买方、还价金额）；6 个命令
+  `List / Withdraw / SetPrice / Offer / RespondOffer / Buy`（`CommandType::OtherManagement`）；
+  成交时原子转账并整链变更 owner、重置名称/分组/编号（R3R 段行+备份）、解除订单/排程/
+  借用/停放/挂接分组并重算 `GroupStatistics` 与 `freeunits`；挂单状态纳入
+  `R3RUpdateStateChecksum()`。详见 `R3R_second_hand_market_round644_memo.md`。
+- **状态**：已实现 + 已编译（内测树全量重编：guard 删 626 obj，CMake 重配 + 719 步，
+  `[717/718] Linking`，`RC=0`、0 error；`build\openttd.exe` 2026-12-26 04:12:10
+  53 905 408 B；日志 `build\_r644_build.log`；`ReadLints` 0；发布树未编），另补
+  `Vehicle::PreDestructor()` → `R3RMarketForgetVehicle()` 清理失效挂单（增量日志
+  `build\_r644b_build.log`，`build\openttd.exe` 2026-12-26 04:16，`RC=0`），游戏内复测待做。
+  复测重点：①缩略地图下拉框出现「二手市场」，两个列表均有载具图形；②跨公司/非停运/
+  非整链本公司载具不能上架；③上架默认废铁价、调价与还价/接受/拒绝在双方窗口同步；
+  ④购买后双方资金、owner、买方新编号/无名称/默认分组/无命令、统计与号池正确；⑤读档挂单保留。
+- **后续（2026-12-26 04:39，仅改 `src\second_hand_market_gui.cpp`，未动头文件）**：玩家功能实测通过，
+  报告界面有几处镂空。根因=两个列表标题是裸 `WWT_TEXT`（无背景）且窗口无整体背景面板，标题行/间距
+  未绘制；修法=标题改为 `WWT_PANEL` 包 `WWT_LABEL`（`SetFill(1,1)` + `SetMinimalTextLines(1, framerect.Vertical())`
+  + `SetResize(1,0)`，照 `autoreplace_gui.cpp:721`），按钮排 4+2→3+3 且每键 `SetResize(1,0)+SetFill(1,0)`
+  （照 `couple_group_gui.cpp:67`），整行均分无空条。增量构建 `build\_r644c_build.log` `[3/3] Linking`、
+  `RC=0`、`build\openttd.exe` 2026-12-26 04:39（53 905 408 B）、`ReadLints` 0；观感复测待做。
+- **联机不同步审计（2026-12-26，v1.1.4epsilon 发布前）**：范围 = `R3R-v1.1.4gamma`
+  (`c277656802`) 之后的 `6dd0c45e07`（第 641 轮 KI-877/KI-878/KI-879 + 只读探针）与第 644 轮
+  二手市场全部改动。详见 `R3R_mp_desync_audit_round644_memo.md`。
+  - **发现并修复 1 处隐患**：`R3RMarketPruneInvalid()` 原先只在 `CmdR3RMarketList` 的 Execute
+    调用；若挂单引用链后来不再满足 `R3RMarketListingDisplayable()`（如车库拖动使其链头变化），
+    挂单留在内存并在两端校验和里，但 `Save_R3MK()` 会跳过它 ⇒ 新加入客户端读档后没有该挂单，
+    校验和与挂单池下标均可能分叉。修法（仅 `src\train_cmd.cpp`，未碰头文件）：在
+    `R3RUpdateStateChecksum()` 的市场校验和块开头先调用 `R3RMarketPruneInvalid()`，两端每帧
+    按同一同步状态清理失效挂单后再计入 `R3RMarketStateChecksum()`。
+  - 第 641 轮（KI-877 索引同步、KI-878 保留 `OT_LEAVESTATION`、KI-879 重建 `BreakdownBraking`）
+    与市场其余命令/存档/转账全部确定性、无新增 RNG、无未存档模拟态；`R3MK` chunk 完整保存挂单
+    字段并纳入校验和。只读探针 `R3RStallDiag/R3RStallNote` 仅在零速滞留 ≥96 tick 时写
+    `R3R_stall.log`，不参与模拟（未加编译期门，发布树也会编入，已知悉、本轮不动）。
+  - 增量构建：`build\_r644d_build.log` `[2/3] train_cmd.cpp.obj` → `[3/3] Linking`，`RC=0`、
+    0 error/warning；`build\openttd.exe` 2026-12-26 04:50（53 905 408 B）；`ReadLints` 0。
+  - 结论：**已修复该隐患；本批改动合并后可作为 v1.1.4epsilon 发行**。

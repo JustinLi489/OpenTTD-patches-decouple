@@ -482,6 +482,7 @@ STR_MAP_MENU_SIGN_LIST                                          :Sign list
 STR_MAP_MENU_R3R_MANAGE_SCHEDULES                               :Manage schedules
 STR_MAP_MENU_R3R_MANAGE_COUPLE_GROUPS                           :Manage couple groups
 STR_MAP_MENU_R3R_GLOBAL_PREVIEW                                 :Global preview
+STR_MAP_MENU_R3R_SECOND_HAND_MARKET                             :Second-hand market
 
 # Town menu
 STR_TOWN_MENU_TOWN_DIRECTORY                                    :Town directory
@@ -4217,6 +4218,45 @@ STR_R3R_SCHEDULE_PUBLIC_TOOLTIP                                 :{BLACK}Let othe
 STR_R3R_SCHEDULE_UNNAMED                                        :Unnamed schedule
 STR_R3R_SCHEDULE_RENAME_TITLE                                   :{BLACK}Rename schedule
 STR_ERROR_R3R_SCHEDULE_NAME_TAKEN                               :{WHITE}Another schedule of this savegame already uses this name
+
+# R3R (round 644): second-hand market
+STR_R3R_MARKET_CAPTION                                          :{BLACK}Second-hand market
+STR_R3R_MARKET_LIST_TITLE                                       :{BLACK}Vehicles for sale
+STR_R3R_MARKET_LIST_TOOLTIP                                     :{BLACK}Every vehicle currently offered by any company. Select a row to buy it, make an offer, or manage your own listing
+STR_R3R_MARKET_OWN_TITLE                                        :{BLACK}My stopped vehicles
+STR_R3R_MARKET_OWN_TOOLTIP                                      :{BLACK}Stopped chains which belong entirely to your company and may be put up for sale
+STR_R3R_MARKET_BUY                                              :Buy
+STR_R3R_MARKET_BUY_TOOLTIP                                      :{BLACK}Buy the selected vehicle for the asking price. The vehicle keeps its position and changes owner
+STR_R3R_MARKET_OFFER                                            :Make offer
+STR_R3R_MARKET_OFFER_TOOLTIP                                    :{BLACK}Offer the seller another price. The seller can accept or reject the offer in their own market window
+STR_R3R_MARKET_SET_PRICE                                        :Change price
+STR_R3R_MARKET_SET_PRICE_TOOLTIP                                :{BLACK}Change the asking price of your own listing
+STR_R3R_MARKET_WITHDRAW                                         :Withdraw
+STR_R3R_MARKET_WITHDRAW_TOOLTIP                                 :{BLACK}Take your own listing off the market
+STR_R3R_MARKET_ACCEPT_OFFER                                     :Accept offer
+STR_R3R_MARKET_ACCEPT_OFFER_TOOLTIP                             :{BLACK}Accept the pending offer: the asking price becomes the offered price and the offer is cleared
+STR_R3R_MARKET_REJECT_OFFER                                     :Reject offer
+STR_R3R_MARKET_REJECT_OFFER_TOOLTIP                             :{BLACK}Reject the pending offer of the buyer
+STR_R3R_MARKET_LIST_VEHICLE                                     :Put up for sale
+STR_R3R_MARKET_LIST_VEHICLE_TOOLTIP                             :{BLACK}Put the selected stopped vehicle of your company on the market. You will be asked for the asking price; the default is the scrap value
+STR_R3R_MARKET_LIST_EMPTY                                       :{BLACK}No vehicle is offered for sale
+STR_R3R_MARKET_OWN_EMPTY                                        :{BLACK}You have no stopped vehicle which can be listed
+STR_R3R_MARKET_ROW_NAME                                         :{RAW_STRING} ({RAW_STRING})
+STR_R3R_MARKET_ROW_PRICE                                        :{BLACK}Price: {RAW_STRING}
+STR_R3R_MARKET_ROW_OFFER                                        :{ORANGE}Offer from {RAW_STRING}: {RAW_STRING}
+STR_R3R_MARKET_OWN_ROW                                          :{BLACK}Scrap value: {RAW_STRING}
+STR_R3R_MARKET_QUERY_LIST_TITLE                                 :{BLACK}Put vehicle up for sale
+STR_R3R_MARKET_QUERY_PRICE_TITLE                                :{BLACK}Change asking price
+STR_R3R_MARKET_QUERY_OFFER_TITLE                                :{BLACK}Make an offer
+STR_ERROR_R3R_MARKET_INVALID_PRICE                              :{WHITE}The price must not be negative
+STR_ERROR_R3R_MARKET_INVALID_LISTING                            :{WHITE}This market listing no longer exists
+STR_ERROR_R3R_MARKET_NOT_YOURS                                  :{WHITE}That vehicle or listing does not belong to your company
+STR_ERROR_R3R_MARKET_CHAIN_NOT_OWNED                            :{WHITE}Every segment of this chain must belong to your company
+STR_ERROR_R3R_MARKET_VEHICLE_NOT_STOPPED                        :{WHITE}Only a stopped vehicle of your company can be listed
+STR_ERROR_R3R_MARKET_ALREADY_LISTED                             :{WHITE}This vehicle is already offered for sale
+STR_ERROR_R3R_MARKET_OWN_LISTING                                :{WHITE}You cannot buy or make an offer on your own vehicle
+STR_ERROR_R3R_MARKET_BUY_FAILED                                 :{WHITE}This vehicle can no longer be bought
+STR_ERROR_R3R_MARKET_NO_OFFER                                   :{WHITE}There is no offer from a buyer to answer
 
 STR_STATION_VIEW_EDIT_STATION_SIGN                              :{WHITE}Edit station sign
 
