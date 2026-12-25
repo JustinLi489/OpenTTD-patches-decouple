@@ -66,3 +66,25 @@ R3R_KNOWN_ISSUES.damaged_*.bak
 
 # Crash dump collections kept for triage only
 /crash_reports_*/
+
+# Other local analysis notes / status dumps (kept in the work tree only)
+/JGRPP_*_memo.md
+/PXLB_*.md
+/SUMMARY.md
+/R3R_handover.md
+/R3R_NEXT_STEPS.md
+/R3R_REBUILD_COMMANDS.txt
+/R3R_ki710_fix_and_build_round530.md
+
+# One-off R3R helper scripts (local only; the build entry stays tracked:
+# R3R_fullbuild.cmd / R3R_fullbuild_detach.cmd / R3R_inc_guard.ps1)
+/R3R_AB_probe.*
+/R3R_check.cmd
+/R3R_fix_gbk.ps1
+/R3R_fullbuild_579.cmd
+/R3R_fullrebuild.cmd
+/R3R_logfetch.ps1
+/R3R_quickcheck.cmd
+/R3R_shot_ocr.ps1
+/R3R_release_fullbuild.cmd
+/R3R_release_fullbuild_run.ps1
