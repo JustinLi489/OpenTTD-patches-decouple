@@ -743,11 +743,28 @@ void Train::ConsistChanged(ConsistChangeFlags allowed_changes)
 	 * 调 `First()->flags.Set(...)`），按 `cachecheck` 的"只查引擎/多机头"口径去清除
 	 * 会误清合法状态。置位是幂等的，重复执行无副作用。 */
 	if (this->IsFrontEngine()) {
+		bool r3r_breakdown_braking = false;
 		for (const Train *u = this; u != nullptr; u = u->Next()) {
 			if (u->breakdown_ctr != 0) {
 				this->flags.Set(VehicleRailFlag::ConsistBreakdown);
-				break;
 			}
+			if ((u->IsEngine() || u->IsMultiheaded()) && u->breakdown_ctr == 2) {
+				r3r_breakdown_braking = true;
+			}
+		}
+		/* R3R (KI-879): `BreakdownBraking` 是链头级的故障刹车位（GetAccelerationStatus
+		 * 见 train.h:672），vanilla 只在 CheckBreakdownFlags(First()) 里维护。非链头
+		 * 引擎故障时 vehicle.cpp:2504 把这一位打在引擎自己身上，故障结束
+		 * (vehicle.cpp:2569) 也只清链头的位 ⇒ 引擎身上残留陈旧位。原版链头不变所以无害，
+		 * R3R 耦合/换头把该引擎升为链头后，GetAccelerationStatus() 恒返回 AS_BRAKE，
+		 * Realistic 制动的 DoUpdateSpeed 把速度永久钳在 0（蓝字「前往车站」、非 Stuck、
+		 * 强制通过/调头无效）。换头路径都经过 ConsistChanged（读档也经
+		 * vehicle_sl.cpp:626 的 CCF_SAVELOAD），故按当前链的真实故障状态重建链头这一位
+		 * （判据与 CheckBreakdownFlags 相同：任一引擎/多机头 breakdown_ctr==2 才刹车，否则清位）。 */
+		if (r3r_breakdown_braking) {
+			this->flags.Set(VehicleRailFlag::BreakdownBraking);
+		} else {
+			this->flags.Reset(VehicleRailFlag::BreakdownBraking);
 		}
 	}
 
@@ -8694,9 +8711,28 @@ bool R3RReturnDispatchPool(Vehicle *veh)
 	/* 时间表索引沿用借用前的位置（班次/时刻表是列车自己的，不跟着池表走）。 */
 	v->cur_timetable_order_index = (bk_tt != INVALID_VEH_ORDER_ID && own_num > 0 && bk_tt < own_num) ? bk_tt : next;
 
-	/* 池表最后一条已经执行完，不能让它被重新触发。 */
-	v->current_order.Free();
-	v->SetDestTile(INVALID_TILE);
+	/* 池表最后一条已经执行完，不能让它被重新触发。
+	 * R3R (round 641, KI-878): 归还发生在 Vehicle::HandleLoading() 的
+	 * IncrementImplicitOrderIndex() 里 —— 此刻 current_order 刚被 LeaveStation()
+	 * 置成 OT_LEAVESTATION，本 tick 稍后 TrainLocoHandler 的
+	 * `if (current_order.IsType(OT_LEAVESTATION))` 块就是原生「同站连停
+	 * (remain_if_next_order_same_station)、离站音效、反向判断、ProcessOrders
+	 * 装载下一个订单」的唯一入口。旧版在这里无条件 Free + SetDestTile(INVALID)
+	 * 把它提前抹掉：
+	 *   ① 下一 tick 的 LeavingStation/自动预留阶段先拿「无 current_order、
+	 *      dest_tile=INVALID」去 TryPathReserve ⇒ 对 nearest depot 还会命中
+	 *      UpdateOrderDest 的 64 tick 错峰延迟（dest_tile==INVALID 时递归到
+	 *      深度上限把 current_order 又 Free 掉）⇒ TryPathReserve 失败 ⇒
+	 *      MarkTrainAsStuck ⇒ 稍后弹出「列车找不到道路」；
+	 *   ② 同站连停的原生判断整块被跳过，列车必须先离站再找路回来（尽头站
+	 *      就表现为先钻进就近死胡同再掉头回站）。
+	 * 因此在 HandleLoading 完成的这一 tick 保留 OT_LEAVESTATION 与 dest_tile，
+	 * 让原生离站流程照常接管；其它入口（不是站在 OT_LEAVESTATION 上）保持原样。 */
+	const bool r3r_pool_return_keep_leaving = v->current_order.IsType(OT_LEAVESTATION);
+	if (!r3r_pool_return_keep_leaving) {
+		v->current_order.Free();
+		v->SetDestTile(INVALID_TILE);
+	}
 	/* R3R (第 613 轮, KI-850): 从池表切回自有表，旧池表的 lookahead 必须丢弃。 */
 	v->lookahead.reset();
 	InvalidateVehicleOrder(v, 0);
@@ -25043,6 +25079,145 @@ static btree::btree_map<VehicleID, R3RWaitProbeStamp> _r3r_wp_loco_wait_stamps;
  * @param mode Set to \c True if we want the train to keep existing, \c False if we want to consider deleting it (it has been crashed).
  * @return \c true if we want the train to keep existing, \c False if we want to delete it (it has been crashed).
  */
+
+/* ------------------------------------------------------------------------- *
+ * R3R (round 641 diag, KI-879): 只读「零速滞留」诊断。
+ *
+ * 现场：列车刚挂接完、执行普通「前往车站」命令，速度恒 0、不 Stuck、状态蓝字，
+ * 长预留已铺且信号绿；手动调头/强制通过无效。本轮证据不足以定因，故加此只读
+ * 探针：当列车以 cur_speed==0 处于普通行驶命令且连续 96 tick 不动时，往
+ * build/R3R_stall.log（或 CWD 的 R3R_stall.log）落一行状态快照；Next tick 起
+ * 的每次快照都带出上一 tick 在 TrainLocoHandler 里最后经过的「提前返回/零速」
+ * 落点标签（exit=），用于一次定位是哪一道门。
+ * 不改任何游戏状态；仅在候选车（零速、非 Stopped/Stuck、普通行驶命令、非库内）
+ * 时维护一张小表。
+ * ------------------------------------------------------------------------- */
+struct R3RStallTrack
+{
+	uint32_t ticks;
+	uint32_t logged;
+};
+static std::unordered_map<uint32_t, R3RStallTrack> _r3r_stall_track;
+static std::unordered_map<uint32_t, std::string> _r3r_stall_exit;
+
+/** 记录本 tick 处理中「最后经过的零速落点」。只对候选订单/零速车生效。 */
+static void R3RStallNote(const Train *c, const char *why)
+{
+	if (c == nullptr || c->cur_speed != 0) return;
+	const OrderType ot = c->current_order.GetType();
+	if (ot != OT_GOTO_STATION && ot != OT_GOTO_DEPOT && ot != OT_GOTO_WAYPOINT && ot != OT_IMPLICIT) return;
+	_r3r_stall_exit[c->index.base()] = why;
+}
+
+static void R3RStallLogWrite(const std::string &line)
+{
+	FILE *fp = fopen("build/R3R_stall.log", "a");
+	if (fp == nullptr) fp = fopen("R3R_stall.log", "a");
+	if (fp == nullptr) return;
+	fwrite(line.data(), 1, line.size(), fp);
+	fclose(fp);
+}
+
+static void R3RStallDiag(Train *c)
+{
+	if (c == nullptr) return;
+	const uint32_t vi = c->index.base();
+	const OrderType ot = c->current_order.GetType();
+	const bool candidate = (c->cur_speed == 0) && !c->vehstatus.Test(VehState::Stopped) &&
+			!c->flags.Test(VehicleRailFlag::Stuck) &&
+			(ot == OT_GOTO_STATION || ot == OT_GOTO_DEPOT || ot == OT_GOTO_WAYPOINT || ot == OT_IMPLICIT) &&
+			!IsRailDepotTile(c->tile);
+	auto it = _r3r_stall_track.find(vi);
+	if (!candidate) {
+		if (it != _r3r_stall_track.end()) {
+			_r3r_stall_track.erase(it);
+			_r3r_stall_exit.erase(vi);
+		}
+		return;
+	}
+	if (it == _r3r_stall_track.end()) {
+		_r3r_stall_track[vi] = R3RStallTrack{1, 0};
+		return;
+	}
+	it->second.ticks++;
+	if (it->second.ticks < 96) return;
+	if (it->second.logged != 0 && it->second.ticks - it->second.logged < 2048) return;
+	it->second.logged = it->second.ticks;
+
+	const OrderList *const eff = c->GetEffectiveOrders();
+	const Train *const mf = c->GetMovingFront();
+	const Train::MaxSpeedInfo msi = c->GetCurrentMaxSpeedInfo();
+	const Train *const partner = R3RGetCouplePairPartner(c);
+	bool at_anchor = false;
+	const Order *anchor = nullptr;
+	uint here = 0;
+	const Order *const win = R3RCouplePrepWindowOrder(c, &at_anchor, &anchor, &here);
+	const int prepblocks = R3RCouplePrepBlocksMovement(c) ? 1 : 0;
+	const int prephold = R3RCouplePrepHoldsSpeed(c) ? 1 : 0;
+	const int waitpair = R3RShouldWaitForCouplePair(c) ? 1 : 0;
+	const int caronly = R3RIsCarOnlyFormation(c) ? 1 : 0;
+	const int traction = R3RChainHasRealTraction(c) ? 1 : 0;
+	const int look = c->lookahead != nullptr ? 1 : 0;
+	const int la_cur = look ? c->lookahead->current_position : 0;
+	const int la_end = look ? c->lookahead->reservation_end_position : 0;
+	const int la_lend = look ? c->lookahead->lookahead_end_position : 0;
+	const int la_n = look ? static_cast<int>(c->lookahead->items.size()) : 0;
+	int has_seam = 0, seam_head = -1, seam_car = -1, seam_age = 0;
+	int seam_car_on_stn = 0, follower_heads = 0, plat_clear = 0;
+	auto sit = _r3r_decomp_seams.find(c->index);
+	if (sit != _r3r_decomp_seams.end()) {
+		has_seam = 1;
+		seam_head = static_cast<int>(sit->second.head.base());
+		seam_car = static_cast<int>(sit->second.seam_car.base());
+		seam_age = static_cast<int>(static_cast<uint32_t>(_tick_counter) - static_cast<uint32_t>(sit->second.tick));
+		const Train *const sc = Train::GetIfValid(sit->second.seam_car);
+		if (sc != nullptr) {
+			seam_car_on_stn = IsRailStationTile(sc->tile) ? 1 : 0;
+			follower_heads = R3RSeamFollowerHeadsForLeader(c, sc) ? 1 : 0;
+			plat_clear = R3RPlatformClearForConsist(c) ? 1 : 0;
+		}
+	}
+	const char *last_exit = "none";
+	auto eit = _r3r_stall_exit.find(vi);
+	if (eit != _r3r_stall_exit.end()) last_exit = eit->second.c_str();
+
+	std::string line;
+	line.reserve(1024);
+	line += fmt::format(
+			"STALL-DIAG tick={} veh={} tile={},{} mf={},{} ordType={} ordDest={} ordMax={} destTile={} real={} impl={} tt={} n={} effN={} hasOrd={} ordIsEff={} follow={} borrow={} followPool={} poolOrd={} prio={} seg={} partner={} exit={}\n",
+			_tick_counter, vi, TileX(c->tile), TileY(c->tile),
+			TileX(mf != nullptr ? mf->tile : c->tile), TileY(mf != nullptr ? mf->tile : c->tile),
+			(int)ot, (uint32_t)c->current_order.GetDestination().base(),
+			(uint32_t)c->current_order.GetMaxSpeed(), c->dest_tile.base(),
+			(uint32_t)c->cur_real_order_index, (uint32_t)c->cur_implicit_order_index,
+			(uint32_t)c->cur_timetable_order_index, (uint32_t)c->GetNumOrders(),
+			(eff != nullptr) ? (uint32_t)eff->GetNumOrders() : 0u,
+			(c->orders != nullptr) ? 1 : 0, (c->orders != nullptr && c->orders == eff) ? 1 : 0,
+			(c->r3r_follow_orders != nullptr) ? 1 : 0, c->r3r_orders_borrowed ? 1 : 0,
+			c->r3r_follow_pool ? 1 : 0, (c->r3r_pool_orders != nullptr) ? 1 : 0,
+			(uint32_t)c->r3r_priority, (uint32_t)c->r3r_segment_id,
+			(partner != nullptr) ? 1 : 0, last_exit);
+	line += fmt::format(
+			"STALL-STATE veh={} spd={} sub={} prog={} lastSpd={} accel={} pow={} wgt={} maxTrack={} maxCurve={} tflags={} strict={} adv={} stopped={} stuck={} rev={} leaveSt={} brkBrake={} consistBrk={} fp={} waitCtr={} revDist={} look={} laCur={} laEnd={} laLEnd={} laN={} carOnly={} traction={} waitPair={} prepWin={} atAnchor={} here={} prepBlocks={} prepHold={} anchorType={} hasSeam={} seamHead={} seamCar={} seamAge={} seamCarOnStn={} followerHeads={} platClear={} isFront={} inDepot={}\n",
+			vi, (uint32_t)c->cur_speed, (uint32_t)c->subspeed, (uint32_t)c->progress,
+			(uint32_t)c->gcache.last_speed, (uint32_t)c->acceleration,
+			(uint32_t)c->gcache.cached_power, (uint32_t)c->gcache.cached_weight,
+			(uint32_t)c->gcache.cached_max_track_speed, (uint32_t)c->tcache.cached_max_curve_speed,
+			(uint32_t)c->tcache.cached_tflags, (uint32_t)msi.strict_max_speed, (uint32_t)msi.advisory_max_speed,
+			c->vehstatus.Test(VehState::Stopped) ? 1 : 0, c->flags.Test(VehicleRailFlag::Stuck) ? 1 : 0,
+			c->flags.Test(VehicleRailFlag::Reversing) ? 1 : 0,
+			c->flags.Test(VehicleRailFlag::LeavingStation) ? 1 : 0,
+			c->flags.Test(VehicleRailFlag::BreakdownBraking) ? 1 : 0,
+			c->flags.Test(VehicleRailFlag::ConsistBreakdown) ? 1 : 0,
+			(int)c->force_proceed, (uint32_t)c->wait_counter, (uint32_t)c->reverse_distance,
+			look, la_cur, la_end, la_lend, la_n, caronly, traction, waitpair,
+			(win != nullptr) ? 1 : 0, at_anchor ? 1 : 0, (uint32_t)here, prepblocks, prephold,
+			(anchor != nullptr) ? (int)anchor->GetType() : -1,
+			has_seam, seam_head, seam_car, seam_age, seam_car_on_stn, follower_heads, plat_clear,
+			c->IsFrontEngine() ? 1 : 0, IsRailDepotTile(c->tile) ? 1 : 0);
+	R3RStallLogWrite(line);
+}
+
 static bool TrainLocoHandler(Train *consist, bool mode)
 {
 	/* R3R (第 281 轮, REG-280-A): entry snapshot for the SPDD-LOST fallback at
@@ -25068,6 +25243,7 @@ static bool TrainLocoHandler(Train *consist, bool mode)
 	 * 借用期间不会把 owner 表的坐标抄进书签。
 	 * 开销：每列车每 tick 约 8 次指针/整数比较，值不变时不写盘不打印。 */
 	R3RRefreshOrderBookmark(consist, "live");
+	R3RStallDiag(consist);
 	/* R3R (KI-348, round 242, read-only probe): log the tick on which a train
 	 * "fell from moving to standing". The live veh=23 case sits on plain track
 	 * with cur_speed == 0, Stuck == false and its order still GOTO_COUPLE: from
@@ -25271,6 +25447,7 @@ static bool TrainLocoHandler(Train *consist, bool mode)
 	 * `R3REnsureCouplePair()` 会重新建锁。 */
 	if (consist->vehstatus.Test(VehState::Stopped) && consist->cur_speed == 0) {
 		R3RReleaseCouplePair(consist, "frozen");
+		R3RStallNote(consist, "stopped-gate");
 		return true;
 	}
 
@@ -25370,6 +25547,7 @@ static bool TrainLocoHandler(Train *consist, bool mode)
 			 * new head takes over from the next tick (TryTrainCouple already
 			 * invalidated the vehicle tick cache). */
 			if (!consist->IsFrontEngine()) {
+				R3RStallNote(consist, "depot-couple-not-front");
 				return true;
 			}
 		} else if (!consist->current_order.IsType(OT_GOTO_COUPLE)) {
@@ -25561,6 +25739,7 @@ static bool TrainLocoHandler(Train *consist, bool mode)
 		consist->subspeed = 0;
 		consist->flags.Reset(VehicleRailFlag::LeavingStation);
 		ReverseTrainDirection(consist);
+		R3RStallNote(consist, "may-reverse");
 		return true;
 	} else if (consist->flags.Test(VehicleRailFlag::LeavingStation) &&
 			/* R3R (KI-149): mirror of the reversal veto above -- a waiting part
@@ -25612,6 +25791,7 @@ static bool TrainLocoHandler(Train *consist, bool mode)
 	if (R3RDecoupleInterlockWait(consist)) {
 		consist->cur_speed = 0;
 		consist->subspeed = 0;
+		R3RStallNote(consist, "interlock");
 		return true;
 	}
 
@@ -25655,11 +25835,13 @@ static bool TrainLocoHandler(Train *consist, bool mode)
 		
 		consist->cur_speed = 0;
 		consist->subspeed = 0;
+		R3RStallNote(consist, "caronly");
 		return true;
 	}
 
 	{
 		if (CheckTrainStayInDepot(consist)) {
+			R3RStallNote(consist, "stay-depot");
 			return true;
 		}
 	}
@@ -25907,6 +26089,7 @@ static bool TrainLocoHandler(Train *consist, bool mode)
 				consist->subspeed = 0;
 				j = 0;
 			}
+			R3RStallNote(consist, "hold-speed");
 		} else {
 			if (!mode) consist->ShowVisualEffect(std::min(max_speed_info.strict_max_speed, max_speed_info.advisory_max_speed));
 			j = consist->UpdateSpeed(max_speed_info);
@@ -25926,6 +26109,7 @@ static bool TrainLocoHandler(Train *consist, bool mode)
 		/* if the vehicle has speed 0, update the last_speed field. */
 		if (consist->cur_speed == 0) {
 			consist->SetLastSpeed();
+			R3RStallNote(consist, "stopped-branch");
 			/* R3R (第 288 轮, 玩家口径 3)：等待区路点的停驶兜底推进已删除。
 			 * 判据已改成「停车标是格内相对位置、与 look-ahead 目标同源」后，
 			 * VehicleEnterTile_Station() 在车头走到停车标那一刻就返回 EnteredStation，
@@ -26103,6 +26287,7 @@ static bool TrainLocoHandler(Train *consist, bool mode)
 				}
 			}
 		}
+		R3RStallNote(consist, "move-zeroed");
 		consist->SetLastSpeed();
 	}
 

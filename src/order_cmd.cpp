@@ -1992,38 +1992,68 @@ static void R3RForEachOrderListHolder(OrderList *list, Fn &&fn)
 	if (list == nullptr) return;
 	for (Vehicle *u : Vehicle::Iterate()) {
 		const bool live = (u->GetEffectiveOrders() == list);
-		const bool parked = (u->orders_backup == list);
-		if (live || parked) fn(u, live, parked);
+		/* R3R (round 641, KI-877): 修法 D 之后「自己的表」留在 orders 里，借用/
+		 * 分配期间 orders_backup 恒为空；因此停放书签的宿主不再只有旧形态的
+		 * `orders_backup == list`，还包括 `orders == list`（该表就是它自己的表，
+		 * 只是此刻驱动的是别人那张表，书签记的是自己表上的进度）。旧形态两者都算，
+		 * 但不能重复触发同一组槽位。 */
+		const bool parked = (u->orders_backup == list) || (u->orders == list);
+		/* R3R (round 641, KI-877): 分层借用的「悬挂层」—— 池表在耦合借用期间挂起
+		 * 在 r3r_pool_orders 上，进度独自停在 r3r_pool_*_index 三个槽位。它既不是
+		 * live（有效表是耦合方的表）也不是 orders（自己的表），必须单独维护。 */
+		const bool pool = (u->r3r_pool_orders == list);
+		if (live || parked || pool) fn(u, live, parked, pool);
 	}
 }
 
-/** R3R (KI-465 修法 D): 往 \a at 位插入一条订单后，右移停放的自己表进度（书签 ④）。 */
-static void R3RAdjustBookmarkForInsert(Vehicle *u, VehicleOrderID at)
+/** R3R: 所有「表格坐标槽位」在插入后的右移规则统一在这里。 */
+static void R3RShiftSlotForInsert(VehicleOrderID &idx, VehicleOrderID at, VehicleOrderID num)
 {
-	if (u->orders_backup == nullptr) return;
-	const VehicleOrderID num = u->orders_backup->GetNumOrders();
-	if (u->orders_backup_real_index != INVALID_VEH_ORDER_ID && at <= u->orders_backup_real_index) {
-		if (u->orders_backup_real_index + 1 < num) u->orders_backup_real_index++;
-	}
-	if (u->orders_backup_implicit_index != INVALID_VEH_ORDER_ID && at <= u->orders_backup_implicit_index) {
-		if (u->orders_backup_implicit_index + 1 < num) u->orders_backup_implicit_index++;
-	}
+	if (idx == INVALID_VEH_ORDER_ID || at > idx) return;
+	if ((uint)idx + 1 < (uint)num) idx++;
 }
 
-/** R3R (KI-465 修法 D): 删掉 \a sel 这一条后，左移停放的自己表进度（书签 ④）。
- * 删掉的正是书签指向的那条时留在原位（等于后一条），越界则钳到表尾。 */
-static void R3RAdjustBookmarkForDelete(Vehicle *u, VehicleOrderID sel)
+/** R3R: 所有「表格坐标槽位」在删除后的左移规则统一在这里。
+ * 删掉的正是指针所指那条时留在原位（等于后一条），越界则钳到表尾。 */
+static void R3RShiftSlotForDelete(VehicleOrderID &idx, VehicleOrderID sel, VehicleOrderID num)
 {
-	if (u->orders_backup == nullptr) return;
-	const VehicleOrderID num = u->orders_backup->GetNumOrders();
-	if (u->orders_backup_real_index != INVALID_VEH_ORDER_ID) {
-		if (u->orders_backup_real_index > sel) u->orders_backup_real_index--;
-		if (u->orders_backup_real_index >= num) u->orders_backup_real_index = (num > 0) ? num - 1 : 0;
-	}
-	if (u->orders_backup_implicit_index != INVALID_VEH_ORDER_ID) {
-		if (u->orders_backup_implicit_index > sel) u->orders_backup_implicit_index--;
-		if (u->orders_backup_implicit_index >= num) u->orders_backup_implicit_index = (num > 0) ? num - 1 : 0;
-	}
+	if (idx == INVALID_VEH_ORDER_ID) return;
+	if (idx > sel) idx--;
+	if (idx >= num) idx = (num > 0) ? (VehicleOrderID)(num - 1) : 0;
+}
+
+/** R3R (KI-465 修法 D): 往 \a at 位插入一条订单后，右移停放的自己表进度（书签 ④）。
+ * round 641: 表长由调用方按被编辑的 \a list 传入（修法 D 下 orders_backup 为空，
+ * 规模只能来自 orders），并补上 timetable 槽位。 */
+static void R3RAdjustBookmarkForInsert(Vehicle *u, VehicleOrderID at, VehicleOrderID num)
+{
+	R3RShiftSlotForInsert(u->orders_backup_real_index, at, num);
+	R3RShiftSlotForInsert(u->orders_backup_implicit_index, at, num);
+	R3RShiftSlotForInsert(u->orders_backup_timetable_index, at, num);
+}
+
+/** R3R (KI-465 修法 D): 删掉 \a sel 这一条后，左移停放的自己表进度（书签 ④）。 */
+static void R3RAdjustBookmarkForDelete(Vehicle *u, VehicleOrderID sel, VehicleOrderID num)
+{
+	R3RShiftSlotForDelete(u->orders_backup_real_index, sel, num);
+	R3RShiftSlotForDelete(u->orders_backup_implicit_index, sel, num);
+	R3RShiftSlotForDelete(u->orders_backup_timetable_index, sel, num);
+}
+
+/** R3R (round 641, KI-877): 悬挂池层进度槽（r3r_pool_*_index）的插入调整。 */
+static void R3RAdjustPoolSlotsForInsert(Vehicle *u, VehicleOrderID at, VehicleOrderID num)
+{
+	R3RShiftSlotForInsert(u->r3r_pool_real_index, at, num);
+	R3RShiftSlotForInsert(u->r3r_pool_implicit_index, at, num);
+	R3RShiftSlotForInsert(u->r3r_pool_timetable_index, at, num);
+}
+
+/** R3R (round 641, KI-877): 悬挂池层进度槽（r3r_pool_*_index）的删除调整。 */
+static void R3RAdjustPoolSlotsForDelete(Vehicle *u, VehicleOrderID sel, VehicleOrderID num)
+{
+	R3RShiftSlotForDelete(u->r3r_pool_real_index, sel, num);
+	R3RShiftSlotForDelete(u->r3r_pool_implicit_index, sel, num);
+	R3RShiftSlotForDelete(u->r3r_pool_timetable_index, sel, num);
 }
 
 /**
@@ -2103,9 +2133,11 @@ void InsertOrder(Vehicle *v, Order &&new_o, VehicleOrderID sel_ord)
 		InvalidateVehicleOrder(u, INVALID_VEH_ORDER_ID | (sel_ord << 16));
 	};
 
-	R3RForEachOrderListHolder(eff_orders, [&](Vehicle *u, bool live, bool parked) {
+	const VehicleOrderID r3r_insert_num = eff_orders->GetNumOrders();
+	R3RForEachOrderListHolder(eff_orders, [&](Vehicle *u, bool live, bool parked, bool pool) {
 		if (live) adjust_indices(u);
-		if (parked) R3RAdjustBookmarkForInsert(u, sel_ord);
+		if (parked) R3RAdjustBookmarkForInsert(u, sel_ord, r3r_insert_num);
+		if (pool) R3RAdjustPoolSlotsForInsert(u, sel_ord, r3r_insert_num);
 	});
 
 	/* As we insert an order, the order to skip to will be 'wrong'. */
@@ -2145,9 +2177,11 @@ void InsertOrder(Vehicle *v, Order &&new_o, VehicleOrderID sel_ord)
 			u->ResetDepotUnbunching();
 			InvalidateVehicleOrder(u, INVALID_VEH_ORDER_ID | (at << 16));
 		};
-		R3RForEachOrderListHolder(couple_list, [&](Vehicle *u, bool live, bool parked) {
+		const VehicleOrderID r3r_marker_num = couple_list->GetNumOrders();
+		R3RForEachOrderListHolder(couple_list, [&](Vehicle *u, bool live, bool parked, bool pool) {
 			if (live) adjust_for_marker(u);
-			if (parked) R3RAdjustBookmarkForInsert(u, at);
+			if (parked) R3RAdjustBookmarkForInsert(u, at, r3r_marker_num);
+			if (pool) R3RAdjustPoolSlotsForInsert(u, at, r3r_marker_num);
 		});
 
 		for (Order *order : v->Orders()) {
@@ -2214,7 +2248,8 @@ static void R3REnsureCoupleEndOrdersInList(OrderList *list, Vehicle *v)
 		end_order.MakeCoupleEnd();
 		list->InsertOrderAt(std::move(end_order), at);
 
-		R3RForEachOrderListHolder(list, [&](Vehicle *u, bool live, bool parked) {
+		const VehicleOrderID r3r_end_num = list->GetNumOrders();
+		R3RForEachOrderListHolder(list, [&](Vehicle *u, bool live, bool parked, bool pool) {
 			if (live) {
 				if (at <= u->cur_real_order_index && u->cur_real_order_index + 1 < u->GetNumOrders()) u->cur_real_order_index++;
 				if (at <= u->cur_implicit_order_index && u->cur_implicit_order_index + 1 < u->GetNumOrders()) u->cur_implicit_order_index++;
@@ -2222,7 +2257,8 @@ static void R3REnsureCoupleEndOrdersInList(OrderList *list, Vehicle *v)
 				u->ResetDepotUnbunching();
 				InvalidateVehicleOrder(u, INVALID_VEH_ORDER_ID | (at << 16));
 			}
-			if (parked) R3RAdjustBookmarkForInsert(u, at);
+			if (parked) R3RAdjustBookmarkForInsert(u, at, r3r_end_num);
+			if (pool) R3RAdjustPoolSlotsForInsert(u, at, r3r_end_num);
 		});
 
 		const VehicleOrderID new_num = list->GetNumOrders();
@@ -2401,9 +2437,11 @@ void DeleteOrder(Vehicle *v, VehicleOrderID sel_ord)
 	};
 
 	DeleteOrderWarnings(ring_head != nullptr ? ring_head : v);
-	R3RForEachOrderListHolder(eff_orders, [&](Vehicle *u, bool live, bool parked) {
+	const VehicleOrderID r3r_delete_num = eff_orders->GetNumOrders();
+	R3RForEachOrderListHolder(eff_orders, [&](Vehicle *u, bool live, bool parked, bool pool) {
 		if (live) adjust_indices(u);
-		if (parked) R3RAdjustBookmarkForDelete(u, sel_ord);
+		if (parked) R3RAdjustBookmarkForDelete(u, sel_ord, r3r_delete_num);
+		if (pool) R3RAdjustPoolSlotsForDelete(u, sel_ord, r3r_delete_num);
 	});
 
 	/* As we delete an order, the order to skip to will be 'wrong'. */
@@ -2585,16 +2623,19 @@ CommandCost CmdMoveOrder(DoCommandFlags flags, VehicleID veh, VehicleOrderID mov
 			InvalidateVehicleOrderOnMove(u, moving_order, target_order, count);
 		};
 
-		R3RForEachOrderListHolder(eff_orders, [&](Vehicle *u, bool live, bool parked) {
+		R3RForEachOrderListHolder(eff_orders, [&](Vehicle *u, bool live, bool parked, bool pool) {
 			if (live) adjust_vehicle(u);
 			if (parked) {
 				/* R3R (KI-465 修法 D): 停放的自己表进度同样是这张表的坐标系，一起重映射。 */
-				if (u->orders_backup_real_index != INVALID_VEH_ORDER_ID) {
-					u->orders_backup_real_index = adjust_order_idx(u->orders_backup_real_index);
-				}
-				if (u->orders_backup_implicit_index != INVALID_VEH_ORDER_ID) {
-					u->orders_backup_implicit_index = adjust_order_idx(u->orders_backup_implicit_index);
-				}
+				u->orders_backup_real_index = adjust_order_idx(u->orders_backup_real_index);
+				u->orders_backup_implicit_index = adjust_order_idx(u->orders_backup_implicit_index);
+				u->orders_backup_timetable_index = adjust_order_idx(u->orders_backup_timetable_index);
+			}
+			if (pool) {
+				/* R3R (round 641, KI-877): 悬挂池层的进度同样以这张表为坐标系。 */
+				u->r3r_pool_real_index = adjust_order_idx(u->r3r_pool_real_index);
+				u->r3r_pool_implicit_index = adjust_order_idx(u->r3r_pool_implicit_index);
+				u->r3r_pool_timetable_index = adjust_order_idx(u->r3r_pool_timetable_index);
 			}
 		});
 
@@ -2722,7 +2763,7 @@ CommandCost CmdReverseOrderList(DoCommandFlags flags, VehicleID veh, ReverseOrde
 				OrderList *const eff_orders = v->GetEffectiveOrders();
 				Vehicle *const ring_head = eff_orders->GetFirstSharedVehicle();
 				DeleteOrderWarnings(ring_head != nullptr ? ring_head : v);
-				R3RForEachOrderListHolder(eff_orders, [&](Vehicle *u, bool live, bool parked) {
+				R3RForEachOrderListHolder(eff_orders, [&](Vehicle *u, bool live, bool parked, bool pool) {
 					if (live) {
 						u->cur_real_order_index = map_order_id(u->cur_real_order_index);
 						u->cur_implicit_order_index = map_order_id(u->cur_implicit_order_index);
@@ -2733,6 +2774,12 @@ CommandCost CmdReverseOrderList(DoCommandFlags flags, VehicleID veh, ReverseOrde
 					if (parked) {
 						u->orders_backup_real_index = map_order_id(u->orders_backup_real_index);
 						u->orders_backup_implicit_index = map_order_id(u->orders_backup_implicit_index);
+						u->orders_backup_timetable_index = map_order_id(u->orders_backup_timetable_index);
+					}
+					if (pool) {
+						u->r3r_pool_real_index = map_order_id(u->r3r_pool_real_index);
+						u->r3r_pool_implicit_index = map_order_id(u->r3r_pool_implicit_index);
+						u->r3r_pool_timetable_index = map_order_id(u->r3r_pool_timetable_index);
 					}
 				});
 			}
@@ -2767,7 +2814,7 @@ CommandCost CmdReverseOrderList(DoCommandFlags flags, VehicleID veh, ReverseOrde
 				OrderList *const eff_orders = v->GetEffectiveOrders();
 				Vehicle *const ring_head = eff_orders->GetFirstSharedVehicle();
 				DeleteOrderWarnings(ring_head != nullptr ? ring_head : v);
-				R3RForEachOrderListHolder(eff_orders, [&](Vehicle *u, bool live, bool /*parked*/) {
+				R3RForEachOrderListHolder(eff_orders, [&](Vehicle *u, bool live, bool /*parked*/, bool /*pool*/) {
 					if (!live) return;
 					u->ResetDepotUnbunching();
 					InvalidateVehicleOrder(u, VIWD_MODIFY_ORDERS);
@@ -3837,7 +3884,7 @@ static CommandCost R3RModifyOrderHost(DoCommandFlags flags, R3ROrderHost &host, 
 			DeleteOrderWarnings(ring_head != nullptr ? ring_head : v);
 		}
 		std::vector<Vehicle *> r3r_holders;
-		R3RForEachOrderListHolder(eff_orders, [&](Vehicle *w, bool live, bool /*parked*/) { if (live) r3r_holders.push_back(w); });
+		R3RForEachOrderListHolder(eff_orders, [&](Vehicle *w, bool live, bool /*parked*/, bool /*pool*/) { if (live) r3r_holders.push_back(w); });
 		for (Vehicle *u : r3r_holders) {
 			/* Toggle u->current_order "Full load" flag if it changed.
 			 * However, as the same flag is used for depot orders, check
@@ -4313,7 +4360,7 @@ CommandCost CmdInsertOrdersFromVehicle(DoCommandFlags flags, VehicleID veh_dst, 
 		CmdMoveOrder(flags, veh_dst, new_orders_start, insert_pos, dst->GetNumOrders() - new_orders_start);
 
 		/* R3R (KI-465 修法 D): 刷新每一辆使用这张表的列车，跟随者不在环里。 */
-		R3RForEachOrderListHolder(dst->GetEffectiveOrders(), [&](Vehicle *u, bool live, bool /*parked*/) {
+		R3RForEachOrderListHolder(dst->GetEffectiveOrders(), [&](Vehicle *u, bool live, bool /*parked*/, bool /*pool*/) {
 			if (!live) return;
 			u->ResetDepotUnbunching();
 
@@ -4370,7 +4417,7 @@ CommandCost CmdOrderRefit(DoCommandFlags flags, VehicleID veh, VehicleOrderID or
 		}
 
 		/* R3R (KI-465 修法 D): refit 也是"表里某一条"的属性，跟随者同样要吃。 */
-		R3RForEachOrderListHolder(v->GetEffectiveOrders(), [&](Vehicle *u, bool live, bool /*parked*/) {
+		R3RForEachOrderListHolder(v->GetEffectiveOrders(), [&](Vehicle *u, bool live, bool /*parked*/, bool /*pool*/) {
 			if (!live) return;
 			/* Update any possible open window of the vehicle */
 			InvalidateVehicleOrder(u, VIWD_MODIFY_ORDERS);
@@ -4676,6 +4723,16 @@ CommandCost CmdR3RDeleteLooseSchedule(DoCommandFlags flags, uint32_t ol_index)
 	/* Anti-crash guard: the list must have no owner at all. */
 	if (list->GetFirstSharedVehicle() != nullptr || list->GetNumVehicles() != 0) return CMD_ERROR;
 
+	/* R3R (round 641, KI-877): 无主排程仍可能正被 R3R 借用/悬挂引用（调度池领用的
+	 * 分配表、耦合期间挂起在 r3r_pool_orders 的池表）。删掉它会把引用方留在已释放
+	 * 的表上（或让 FreeChain 误把借用关系改成归属），因此禁止删除任何仍被引用的表。 */
+	for (const Vehicle *w : Vehicle::Iterate()) {
+		if (w->orders == list || w->orders_backup == list ||
+				w->r3r_follow_orders == list || w->r3r_pool_orders == list) {
+			return CMD_ERROR;
+		}
+	}
+
 	/* R3R (第 418 轮): only the owning company may delete a schedule. */
 	if (!R3RScheduleEditableBy(list, _current_company)) return CMD_ERROR;
 
@@ -4711,6 +4768,147 @@ static OrderList *R3RGetEditableLooseSchedule(uint32_t ol_index)
 }
 
 /**
+ * R3R (round 641, KI-877): 无主排程（排程池 / 调度池领用的分配表）也可能被列车
+ * 正在借用/悬挂引用。所有编辑命令都必须像车辆命令一样同步维护三类坐标：
+ * 活表索引（GetEffectiveOrders() == list 的跟随者）、自有表书签（orders == list
+ * 或旧的 orders_backup == list）、悬挂池层进度（r3r_pool_orders == list）。
+ */
+static void R3RAdjustLooseHoldersForInsert(OrderList *list, VehicleOrderID at)
+{
+	const VehicleOrderID num = list->GetNumOrders();
+	R3RForEachOrderListHolder(list, [&](Vehicle *u, bool live, bool parked, bool pool) {
+		if (live) {
+			if (at <= u->cur_real_order_index) {
+				if ((uint)u->cur_real_order_index + 1 < (uint)num) u->cur_real_order_index++;
+			}
+			if (at == u->cur_implicit_order_index && u->IsGroundVehicle()) {
+				u->GetGroundVehicleFlags().Set(GroundVehicleFlag::SuppressImplicitOrders);
+			}
+			if (at <= u->cur_implicit_order_index) {
+				if ((uint)u->cur_implicit_order_index + 1 < (uint)num) u->cur_implicit_order_index++;
+			}
+			if (u->cur_timetable_order_index != INVALID_VEH_ORDER_ID && at <= u->cur_timetable_order_index) {
+				if ((uint)u->cur_timetable_order_index + 1 < (uint)num) u->cur_timetable_order_index++;
+			}
+			u->ResetDepotUnbunching();
+			InvalidateVehicleOrder(u, INVALID_VEH_ORDER_ID | (at << 16));
+		}
+		if (parked) R3RAdjustBookmarkForInsert(u, at, num);
+		if (pool) R3RAdjustPoolSlotsForInsert(u, at, num);
+	});
+}
+
+static void R3RAdjustLooseHoldersForDelete(OrderList *list, VehicleOrderID sel)
+{
+	const VehicleOrderID num = list->GetNumOrders();
+	R3RForEachOrderListHolder(list, [&](Vehicle *u, bool live, bool parked, bool pool) {
+		if (live) {
+			if (sel == u->cur_real_order_index && u->current_order.IsAnyLoadingType()) {
+				CancelLoadingDueToDeletedOrder(u);
+			}
+			if (sel < u->cur_real_order_index) {
+				u->cur_real_order_index--;
+			} else if (sel == u->cur_real_order_index) {
+				u->UpdateRealOrderIndex();
+			}
+			if (sel < u->cur_implicit_order_index) {
+				u->cur_implicit_order_index--;
+			} else if (sel == u->cur_implicit_order_index) {
+				if (u->cur_implicit_order_index >= num) u->cur_implicit_order_index = 0;
+				while (num > 0 && u->cur_implicit_order_index != u->cur_real_order_index &&
+						!u->GetOrder(u->cur_implicit_order_index)->IsType(OT_IMPLICIT)) {
+					u->cur_implicit_order_index++;
+					if (u->cur_implicit_order_index >= num) u->cur_implicit_order_index = 0;
+				}
+			}
+			u->ResetDepotUnbunching();
+			if (u->cur_timetable_order_index != INVALID_VEH_ORDER_ID) {
+				if (sel < u->cur_timetable_order_index) {
+					u->cur_timetable_order_index--;
+				} else if (sel == u->cur_timetable_order_index) {
+					u->cur_timetable_order_index = INVALID_VEH_ORDER_ID;
+				}
+			}
+			InvalidateVehicleOrder(u, sel | (INVALID_VEH_ORDER_ID << 16));
+		}
+		if (parked) R3RAdjustBookmarkForDelete(u, sel, num);
+		if (pool) R3RAdjustPoolSlotsForDelete(u, sel, num);
+	});
+}
+
+static void R3RAdjustLooseHoldersForMove(OrderList *list, VehicleOrderID moving_order, VehicleOrderID target_order, uint16_t count, VehicleOrderID order_count)
+{
+	auto adjust_order_idx = [&](VehicleOrderID idx) -> VehicleOrderID {
+		if (idx == INVALID_VEH_ORDER_ID || idx >= order_count) return idx;
+		if (idx >= moving_order && idx < moving_order + count) return (VehicleOrderID)(target_order + (idx - moving_order));
+		if (idx > moving_order && idx <= target_order) return (VehicleOrderID)(idx - count);
+		if (idx < moving_order && idx >= target_order) return (VehicleOrderID)(idx + count);
+		return idx;
+	};
+	R3RForEachOrderListHolder(list, [&](Vehicle *u, bool live, bool parked, bool pool) {
+		if (live) {
+			u->cur_real_order_index = adjust_order_idx(u->cur_real_order_index);
+			u->cur_implicit_order_index = adjust_order_idx(u->cur_implicit_order_index);
+			u->cur_timetable_order_index = INVALID_VEH_ORDER_ID;
+			u->ResetDepotUnbunching();
+			InvalidateVehicleOrderOnMove(u, moving_order, target_order, count);
+		}
+		if (parked) {
+			u->orders_backup_real_index = adjust_order_idx(u->orders_backup_real_index);
+			u->orders_backup_implicit_index = adjust_order_idx(u->orders_backup_implicit_index);
+			u->orders_backup_timetable_index = adjust_order_idx(u->orders_backup_timetable_index);
+		}
+		if (pool) {
+			u->r3r_pool_real_index = adjust_order_idx(u->r3r_pool_real_index);
+			u->r3r_pool_implicit_index = adjust_order_idx(u->r3r_pool_implicit_index);
+			u->r3r_pool_timetable_index = adjust_order_idx(u->r3r_pool_timetable_index);
+		}
+	});
+}
+
+/** R3R: InsertOrder 里的 conditional skip-to 右移规则，供无主排程编辑复用。 */
+static void R3RAdjustConditionalSkipsForInsert(OrderList *list, VehicleOrderID at)
+{
+	const VehicleOrderID num = list->GetNumOrders();
+	if (num == 0) return;
+	VehicleOrderID cur_order_id = 0;
+	if (at + 1 == num && at > 0) cur_order_id = at - 1;
+	for (Order *order : list->Orders()) {
+		if (order->IsType(OT_CONDITIONAL)) {
+			VehicleOrderID order_id = order->GetConditionSkipToOrder();
+			if (order_id >= at) {
+				order->SetConditionSkipToOrder((VehicleOrderID)(order_id + 1));
+			}
+			if (order_id == cur_order_id) {
+				order->SetConditionSkipToOrder((VehicleOrderID)((order_id + 1) % num));
+			}
+		}
+		cur_order_id++;
+	}
+}
+
+/** R3R: DeleteOrder 里的 conditional skip-to 左移规则，供无主排程编辑复用。 */
+static void R3RAdjustConditionalSkipsForDelete(OrderList *list, VehicleOrderID sel)
+{
+	const VehicleOrderID num = list->GetNumOrders();
+	if (num == 0) return;
+	VehicleOrderID cur_order_id = 0;
+	for (Order *order : list->Orders()) {
+		if (order->IsType(OT_CONDITIONAL)) {
+			VehicleOrderID order_id = order->GetConditionSkipToOrder();
+			if (order_id >= sel) {
+				order_id = std::max<VehicleOrderID>((VehicleOrderID)(order_id - 1), 0);
+			}
+			if (order_id == cur_order_id) {
+				order_id = (VehicleOrderID)((order_id + 1) % num);
+			}
+			order->SetConditionSkipToOrder(order_id);
+		}
+		cur_order_id++;
+	}
+}
+
+/**
  * R3R (第 421 轮, C-8 / E-2): insert an order into an ownerless schedule.
  *
  * Deliberately *does not* run PreInsertOrderCheck(): that function hard-requires a
@@ -4739,6 +4937,10 @@ CommandCost CmdR3RInsertLooseOrder(DoCommandFlags flags, const InsertLooseOrderC
 
 	if (flags.Test(DoCommandFlag::Execute)) {
 		list->InsertOrderAt(std::move(new_order), insert_at);
+		/* R3R (round 641, KI-877): 该表可能正被借用/分配/悬挂，插入必须同步推进
+		 * 所有坐标持有者（与 InsertOrder() 同口径）。 */
+		R3RAdjustLooseHoldersForInsert(list, insert_at);
+		R3RAdjustConditionalSkipsForInsert(list, insert_at);
 		/* R3R (KI-654): InsertOrder() closes a fresh coupling order with an
 		 * #OT_COUPLE_END marker; an ownerless schedule has no vehicle, so the same
 		 * invariant has to be restored on the bare list here. */
@@ -4770,6 +4972,10 @@ CommandCost CmdR3RDeleteLooseOrder(DoCommandFlags flags, uint32_t ol_index, uint
 
 	if (flags.Test(DoCommandFlag::Execute)) {
 		list->DeleteOrderAt(static_cast<VehicleOrderID>(sel_ord));
+		/* R3R (round 641, KI-877): 与 DeleteOrder() 同口径，同步全部坐标持有者。 */
+		R3RAdjustLooseHoldersForDelete(list, static_cast<VehicleOrderID>(sel_ord));
+		R3RAdjustConditionalSkipsForDelete(list, static_cast<VehicleOrderID>(sel_ord));
+		R3REnsureCoupleEndOrdersInList(list, nullptr);
 		InvalidateWindowClassesData(WindowClass::R3RSchedule);
 		InvalidateWindowClassesData(WindowClass::R3RScheduleEditor);
 	}
@@ -4824,6 +5030,11 @@ CommandCost CmdR3RMoveLooseOrder(DoCommandFlags flags, uint32_t ol_index, uint16
 			}
 		}
 
+		/* R3R (round 641, KI-877): 同步全部坐标持有者（活表/自有书签/悬挂池槽）。 */
+		R3RAdjustLooseHoldersForMove(list, static_cast<VehicleOrderID>(moving_order),
+				static_cast<VehicleOrderID>(target_order), count, order_count);
+		R3REnsureCoupleEndOrdersInList(list, nullptr);
+
 		InvalidateWindowClassesData(WindowClass::R3RSchedule);
 		InvalidateWindowClassesData(WindowClass::R3RScheduleEditor);
 	}
@@ -4856,7 +5067,11 @@ CommandCost CmdR3RDuplicateLooseOrder(DoCommandFlags flags, uint32_t ol_index, u
 		new_order.SetTravelTime(0);
 		new_order.SetTravelFixed(false);
 		new_order.SetDispatchScheduleIndex(-1);
-		list->InsertOrderAt(std::move(new_order), static_cast<VehicleOrderID>(sel_ord) + 1);
+		const VehicleOrderID dup_at = static_cast<VehicleOrderID>(sel_ord) + 1;
+		list->InsertOrderAt(std::move(new_order), dup_at);
+		/* R3R (round 641, KI-877): 复制也是插入，同步全部坐标持有者。 */
+		R3RAdjustLooseHoldersForInsert(list, dup_at);
+		R3RAdjustConditionalSkipsForInsert(list, dup_at);
 		/* R3R (KI-654): duplicating a coupling order must not create an unclosed
 		 * block either -- see CmdR3RInsertLooseOrder(). */
 		R3REnsureCoupleEndOrdersInList(list, nullptr);

@@ -35980,3 +35980,162 @@ tick 探针不会触发；要么用 `R3R_UNPAUSE` 这类开关，要么让玩家
   - 语言：66 个 `.lng` 重生于本次构建并替换进包（与 beta 不同，含 631 新串）；语言包版本 `0x3D5D65EC` == `strings.h` `LANGUAGE_PACK_VERSION`。
   - 包含改动：`a176743c6e`(627)、`37780ed35d`(628)、`58ffce2b9b`(629)、`acaf6c397c`(630)、`c277656802`(631-639)。
   - 未推送 `origin`、未运行 exe 冒烟。详见 `R3R_release_v1.1.4gamma_memo.md`。
+
+
+## 第 641 轮（2026-12-26）：R3R-v1.1.4gamma 三问题（排程编辑进度 / 切表找不到路 / 挂接后不动）
+
+- **KI-877（中，已修 + 已编译 + 玩家实机复测通过（2026-12-26））排程处于借用态/悬挂态/分配态时编辑，命令进度紊乱**：玩家报告，R3R-v1.1.4gamma。
+  借用态下自有表书签指向 3，借用期间自有表在 2/3 间插入新命令，列车仍指向 3 ⇒ 变相进度偏移。
+  需同时检查借用表、自有表、分配表（调度池/站台场分配）三者互相作用。
+  初始猜测：`order_cmd.cpp` 编辑命令只维护活表索引，未同步维护 `orders_backup_*_index`
+  / `r3r_follow_pool`/`r3r_pool_orders` / 池表/分配表引用；待查 `order_cmd.cpp` 全部索引调整处
+  与 R3R 字段（`orders_backup_real/implicit_index`、`cur_real/implicit_order_index`、`dispatch_records` 等）。
+  详见 `R3R_v114gamma_three_issues_round641_memo.md` §1。
+- **KI-878（中，已修 + 已编译 + 玩家实机复测通过（2026-12-26））自动切表（分配→自有）后跳“找不到道路”且同站时去死胡同掉头**：玩家报告。
+  例：机车回机务段站，排程由分配切回自有，继续执行自有“前往机务段”或“前往最近车库（机务段配套车库）”。
+  跳“列车 XX 找不到道路”（非行为问题但烦人）；若分配表和自有表分别停一次同站，列车不原地停，
+  而是怼进就近死胡同再掉头回站（像切表后找不到路、盲试一次找到路）。
+  初始猜测：切表残留旧表位置/目的地缓存/预留致首 tick 寻路失败；或到站后对“同站/最近库”重新发起寻路时
+  站在站台上无法直达库而报错/乱选。待查分配→自有切换代码、`OT_GOTO_DEPOT`/`OT_GOTO_STATION` 到达与寻路。
+- **KI-879（中，已修 + 已编译，游戏内复测待做）挂接车底后已铺出站预留、出站信号绿灯，但列车速度 0 且非 stuck 不动**：玩家报告。
+  初始猜测：与 KI-348 同族（`TrainLocoHandler` 速度 0 走停驶分支不进移动分支）；或挂接后链头/车头状态未清、
+  仍被等待/停驶条件拦住。待查 `Couple()` 提交点、`TrainLocoHandler`、`TrainController`、R3R 挂接后状态清理。
+
+
+### 第 641 轮续（2026-12-26）：三项根因与修法（已实现 + 已编译，内测树 `build\openttd.exe` 00:16:26，发布树未编）
+
+- **KI-877 根因与修法（仅 `src\order_cmd.cpp`）**：
+  - `R3RForEachOrderListHolder()` 原先只覆盖 `live = GetEffectiveOrders()==list` 与旧形态
+    `orders_backup==list`；修法 D 下自有表留在 `orders`、`orders_backup` 恒空，故借用态车辆的
+    自有表书签 `orders_backup_real/implicit_index` 编辑时不动；悬挂池层时长槽
+    `r3r_pool_real/implicit/timetable_index` 也无人维护；`orders_backup_timetable_index` 也未同步。
+  - `CmdR3RInsertLooseOrder/DeleteLooseOrder/MoveLooseOrder/DuplicateLooseOrder` 直接改无主表
+    （但调度池分配表/悬挂池表正是无主表）且完全不调整任何持有者索引；conditional skip 也不维护；
+    删除无主排程不检查 R3R 引用方。
+  - 修法：holder 遍历扩为 `fn(u, live, parked, pool)`（`parked = orders_backup==list || orders==list`，
+    `pool = r3r_pool_orders==list`），10 个调用点全部更新；书签辅助按被编辑表长传入并补
+    timetable 槽；新增池槽插入/删除辅助与通用移位；Move/Reverse 同步书签三槽+池槽三槽；
+    无主排程编辑新增 `R3RAdjustLooseHoldersForInsert/Delete/Move` 与 conditional skip 维护，
+    Delete/Move 后补 `R3REnsureCoupleEndOrdersInList()`；`CmdR3RDeleteLooseSchedule()` 拒绝删除
+    仍被 `orders/orders_backup/r3r_follow_orders/r3r_pool_orders` 引用的表。
+- **KI-878 根因与修法（仅 `src\train_cmd.cpp`）**：
+  - `R3RReturnDispatchPool()` 在 `HandleLoading()->IncrementImplicitOrderIndex()` 内被调用时，
+    `LeaveStation()` 刚把 `current_order` 置为 `OT_LEAVESTATION`；旧代码无条件 `Free()` +
+    `SetDestTile(INVALID_TILE)` 抹掉它，导致原生 `TrainLocoHandler()` 的 `OT_LEAVESTATION`
+    块（同站续停 `remain_if_next_order_same_station`、离站流程、ProcessOrders）被跳过；
+    「前往最近车库」下一 tick 还会因 `dest_tile==INVALID_TILE` 命中 `UpdateOrderDest()` 的
+    64 tick 错峰延迟（递归上限后 Free current_order），`LeavingStation` 的 `TryPathReserve()`
+    失败 ⇒ `MarkTrainAsStuck` ⇒ 弹「列车找不到道路」；同站连停则必须先离站再找路回来
+    （尽头站表现为钻就近死胡同再掉头回站）。
+  - 修法：池表归还时若 `current_order.IsType(OT_LEAVESTATION)` 则保留它和 `dest_tile` 不清，
+    让原生离站流程同 tick 正常接管；其它入口保持原样。
+- **KI-879 根因与修法（仅 `src\train_cmd.cpp`）**：
+  - 解挂给无排程车底新建的表只含一条 `OT_WAIT_COUPLE`；`Couple()` 排程交接只看
+    `couple_owner->GetEffectiveOrders()!=nullptr`，把这张等待点表当控制表接管并继承 `index=0`；
+    跳过 WAIT_COUPLE 绕回 0 仍是 WAIT_COUPLE ⇒ 合并列车永驻 `OT_WAIT_COUPLE`：
+    `TrainLocoHandler()` 的 `OT_WAIT_COUPLE` 闸门每 tick 直接 return（速度 0、不置 Stuck），
+    同时 `r3r_platform_waiter` 分支每 tick 把整条站台订回去（出站预留/信号显示绿）。
+    若 `couple_owner` 完全无表，旧代码跳过整块交接，机车的 `OT_GOTO_COUPLE` 同样永驻并停滞。
+  - 修法：新增 `R3RWaiterScheduleHasRoute()`（除 WAIT_COUPLE/COUPLE_END/IMPLICIT 外是否有路线命令）；
+    `Couple()` 交接条件放宽为「控制方有表 或 机车自己有表」；仅当等待方表有路线才挂起池层并
+    `R3RBeginBorrow()`；正常交接把跳过 WAIT_COUPLE 改 `while`；等待方表只有等待点或无表时走
+    回退：保留机车自己当前有效表，把已兑现 GOTO_COUPLE 推进一条并 `R3RSkipCoupleAirRanges()`
+    越过空气区间，按持表者优先/其余物理序重排优先级（控制段指向真实持表段），刷新书签清
+    current_order，由 `_r3r_couple_autoreserve` 正常起步。
+- **构建自证**：仅改两个 `.cpp`，未碰 `.h`；`R3R_fullbuild_579.cmd`（手补 MSVC/SDK + `ninja -C build -j6 openttd.exe`），
+  日志 `build/_r641_build.log`：`[2/3] train_cmd.cpp.obj` → `[3/3] Linking CXX executable openttd.exe`，
+  RC=0、无 error/LNK/FAILED；`src\order_cmd.cpp` 00:10:37 → obj 00:12:32；
+  `src\train_cmd.cpp` 00:12:35 → obj 00:12:53；`build\openttd.exe` 00:16:26（53 672 448 B）；
+  `ReadLints` 0 诊断。发布树未编（仍为 v1.1.4gamma）。详见
+  `R3R_v114gamma_three_issues_round641_memo.md` §2/§3。
+
+
+### 第 641 轮续二（2026-12-26）：KI-879 现场更正（修偏，重查）
+
+- **玩家更正**：问题 3 现场是「机车挂上车底、出站预留已铺、出站信号绿、耦合后链的调度命令
+  是『前往其它车站』，列车理应离站，但速度 0 且不 stuck，强行通过信号与调头都无反应」。
+  ⇒ §2.3 的「等待方只有 [WAIT_COUPLE] 表」不是本现场根因。
+- **新假设（待验证）**：耦合后停在某个 R3R 扣留门（每 tick 清速度、不看 `force_proceed`）：
+  `R3RCouplePrepBlocksMovement()` 的 `here == 1` 自锁（仍站在锚点格且 `cur_speed == 0`）、
+  `R3RCouplePrepStationHold()`、`VehState::Stopped` 冻结门，或残留配对锁使
+  `R3RShouldWaitForCouplePair()` 为真。详见 `R3R_v114gamma_three_issues_round641_memo.md` §4。
+
+
+### 第 641 轮续三（2026-12-26）：KI-879 初版修法回退（修偏）+ 剩余候选
+
+- 玩家指出问题 3 现场是「耦合后链真正执行『前往其它车站』命令」，初版的「等待方只有
+  [WAIT_COUPLE] 表」假设不成立 ⇒ `Couple()` 的 `R3RWaiterScheduleHasRoute` 及等待点表回退
+  分支**已全部回退**（仅保留 KI-878 的 `R3RReturnDispatchPool` 与 KI-877 的 `order_cmd.cpp`
+  修复），内测树重编 `build/_r641b_build.log`。
+- 重读代码后，能让「GOTO_STATION + 速度 0 + 非 Stuck + 强制通过/调头无效」的剩余候选：
+  ①`R3RShouldWaitForCouplePair()` 的提前配对窗口扣留（here==0 锚点到位或 here==1 停在锚点格
+  且 cur_speed==0，**不看 force_proceed**；但同一判据也是 TryPathReserve 路线闸门，与
+  「出站预留已铺/信号绿」有冲突，需先确认预留来源）；②`VehState::Stopped` 冻结门；
+  ③合并链未再被 tick（链头非 FrontEngine 等）/ 最大速度缓存 0，等待车底整线站台预留残留
+  可伪装成「出站预留 + 绿信号」。
+- 待玩家提供：复现时刻存档、或探针内测树复现后的 `build\R3R_debug.log`；以及车辆窗口状态
+  文字、该排程是否设了提前配对锚点、车底是否无自有排程。详见
+  `R3R_v114gamma_three_issues_round641_memo.md` §5。
+
+
+### 第 641 轮续四（2026-12-26）：KI-879 补充口径复审（仍不唯一，未改码）
+
+- 玩家补充：无存档/难复现；状态文字 = 蓝字「前往车站XX，0千米/时」（普通 GOTO_STATION 分支，
+  排除黄「等待配对车底」/红「停运」/橙「等待空余轨道」/「发车」/「装载」）；订单无 R3R 属性；
+  双方排程与耦合后进度正常；唯一 R3R 挂钩 = 刚刚耦合完。玩家配置（openttd.cfg）：
+  Realistic 加速度模型、TBM_REALISTIC 制动、train_flip_reverse_allowed=none、
+  reverse_at_signals=false、reserve_paths=false、new_nonstop=true。
+- 复审：Realistic 模型 `DoUpdateSpeed` 非刹车时 `min_speed=2` ⇒ 调用过 UpdateSpeed 则
+  cur_speed≥2；故「恒 0 + 蓝字」只能是 (A) 被某个门直接 return 而未到 UpdateSpeed
+  （旧解挂缝 `R3RDecoupleInterlockWait` / 纯车底无牵引门 / `r3r_may_reverse` /
+  `R3RShouldWaitForCouplePair`）；(B) AS_BRAKE 标志瞬态成立；(C) 速度起来后被
+  `TrainController` 红灯分支清零（progress=255，KI-348 第 243 轮同款原地踏步稳态，Stuck 不置位、
+  蓝字、黑预留仍在；`reverse_at_signals=false` 永不自愈）。
+- 仍无足够证据唯一定案（「出站信号绿+预留已铺」与 C 冲突，可能是等待车底整线站台预留残留
+  或 `origin.okay` 早退造成的假成功）。**本轮不改行为**；待在有探针的 build\openttd.exe 上复现，
+  或授权加窄诊断探针 `SPD0-DIAG`（见备忘 §6）。
+
+
+### 第 641 轮收口（2026-12-26）：KI-877/KI-878 玩家实机复测通过
+
+- 玩家结论：问题 1、2 实测通过。KI-877（`src\order_cmd.cpp` 持有者/书签/池槽/无主排程编辑同步）与
+  KI-878（`src\train_cmd.cpp` `R3RReturnDispatchPool()` 保留 `OT_LEAVESTATION` 让原生离站流程接管）
+  两项可视为已关闭。
+- KI-879（问题 3）仍未定位，见「续四」「续五」。
+
+
+### 第 641 轮续五（2026-12-26）：KI-879 新现场 + 只读诊断探针 `R3R_stall.log`
+
+- 玩家新信息：简单耦合后执行普通「前往车站」；长预留穿透两灯；手动调头/反向预留/再调头重铺同一正向预留
+  均正常；列车脚下与前方有预留但不走；强制通过无反应；速度 0、不 stuck。无法提供存档/日志，同意加探针。
+- 代码复审：Realistic 加速度模型调用 `UpdateSpeed` 即得 `cur_speed>=2`；显示 0 km/h ⇒ 恒 0 速度
+  ⇒ 每 tick 未到加速或 AS_BRAKE。状态蓝字 + 非 Stuck 排除 Stopped/Stuck/WAIT/LEAVING/LOADING；
+  handler 内能持续 0 速返回且蓝字的只剩 `R3RDecoupleInterlockWait`（`_r3r_decomp_seams` 条目，
+  不看 force_proceed）与 `R3RIsCarOnlyFormation && !R3RChainHasRealTraction`；R3RShouldWaitForCouplePair
+  的提前配对门会显示黄字且与长预留矛盾。证据不足，不改行为。
+- 已加只读探针（仅 `src\train_cmd.cpp`）：`R3RStallDiag`（handler 入口，候选滞留 ≥96 tick 落
+  `STALL-DIAG`/`STALL-STATE` 两行到 `build\R3R_stall.log`，后续每 2048 tick 一行）+ `R3RStallNote`
+  各处记录 `exit=` 落点标签（interlock/caronly/hold-speed/stopped-branch/move-zeroed/...）。
+  详见 `R3R_v114gamma_three_issues_round641_memo.md` §8。待玩家用内测树复现并回传日志。
+
+
+### 第 641 轮续六（2026-12-26）：KI-879 根因定位 = 链头带着陈旧 `BreakdownBraking` 位
+
+- 玩家回传 `build\R3R_stall.log`（`veh=238` 三组快照）：`exit=stopped-branch`、`spd=0` 恒定、
+  `brkBrake=1 consistBrk=0`、`stopped=0 stuck=0 rev=0`、`isFront=1`、`follow=1 borrow=1`；
+  tick 34979 出现 `tflags=18`(含 `TCF_NO_DRIVING_CAB`)、`strict/adv` 140→32、`mf` 换端，
+  即玩家手动调头后的反向预留现场。
+- 根因：`GetAccelerationStatus()`（`train.h:672`）在 `BreakdownBraking` 置位时返回 `AS_BRAKE`，
+  Realistic 加速度模型下 `UpdateSpeed` 以 `min_speed=0` + 制动步长把 `cur_speed` 钳在 0
+  ⇒ 恒进 `j<adv_spd` 停驶分支。该位由 `vehicle.cpp:2504` 打在**故障引擎自身**（非链头引擎
+  故障时），故障结束只由 `CheckBreakdownFlags(First())`（`vehicle.cpp:2569`）清链头位，引擎身上
+  留下陈旧位；R3R 耦合/换头把该引擎升为链头后即恒 `AS_BRAKE`。`force_proceed` 不改变
+  `AS_BRAKE`，GUI 状态文字又不看该位 ⇒ 蓝字「前往车站，0 千米/时」+ 非 Stuck + 强制通过无效。
+  对照现象（同样耦合却不卡）取决于新链头是否恰是带陈旧位的车辆。
+- 修法（仅 `src\train_cmd.cpp`）：`Train::ConsistChanged()` 的 `if (this->IsFrontEngine())` 块
+  在补 `ConsistBreakdown` 的同一次遍历中重建链头 `BreakdownBraking`：任 `IsEngine()||IsMultiheaded()`
+  的车辆 `breakdown_ctr==2` 则置位，否则清位（与 `CheckBreakdownFlags` 判据一致）。
+  `ConsistChanged` 是所有换头路径的公共收尾，且读档经 `vehicle_sl.cpp:626` 的
+  `ConsistChanged(CCF_SAVELOAD)` ⇒ 旧存档滞留车也会自愈。
+- 状态：已实现 + 已编译（内测树 `build\openttd.exe` 2026-12-26 02:36:14，日志
+  `build\_r641d_build.log`，RC=0、0 error、lint 0；发布树未编），游戏内复测待做。
