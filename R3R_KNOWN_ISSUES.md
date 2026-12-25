@@ -36227,3 +36227,35 @@ tick 探针不会触发；要么用 `R3R_UNPAUSE` 这类开关，要么让玩家
   - 增量构建：`build\_r644d_build.log` `[2/3] train_cmd.cpp.obj` → `[3/3] Linking`，`RC=0`、
     0 error/warning；`build\openttd.exe` 2026-12-26 04:50（53 905 408 B）；`ReadLints` 0。
   - 结论：**已修复该隐患；本批改动合并后可作为 v1.1.4epsilon 发行**。
+
+
+### 第 644 轮发行：提交 + 发行版 R3R-v1.1.4epsilon（2026-12-26）
+
+- **玩家要求**：「现在开始筹备 R3R-v1.1.4epsilon 发行版：检查联机不同步，更改版本串，提交变更，编译发行版，打包」。
+- **联机不同步审计**：发现并修复 1 处挂单同步隐患（`R3RUpdateStateChecksum()` 开头按同步状态
+  `R3RMarketPruneInvalid()`，防止失效挂单只留在内存而 `Save_R3MK` 跳过导致加入客户端校验和/池下标
+  分叉）；其余第 641 轮（KI-877/KI-878/KI-879 + 只读探针）与市场全部改动确定性、无新增 RNG、
+  无未存档模拟态。详见 `R3R_mp_desync_audit_round644_memo.md`。
+- **提交 / 标签**：`601f45cb1c`「R3R: add second-hand market and fix stale-listing sync (round 644)」
+  （含二手市场、审计修复、第 642~644 轮文档，以及此前已存在的 `6dd0c45e07` 第 641 轮）；
+  附注标签 `R3R-v1.1.4epsilon` 打在 `601f45cb1c`。
+- **版本号**：`build-release/generated/rev.cpp` 为 `R3R-v1.1.4epsilon`、hash
+  `601f45cb1c3ff31a233d5ebd1508221f3500e3bb`、modified 0、tagged 1；exe 串 `R3R-v1.1.4epsilon`
+  1 次、`R3R-v1.1.4gamma` / `R3R-v1.1.4beta` 各 0 次；探针串均 0 次。
+- **发行版构建**：`build-release` 先 `ninja -t clean`（1245 文件）后全量重编（手补 MSVC 14.51.36231 +
+  Windows Kits 10.0.26100.0 环境，`TMP/TEMP=build-release\tmp`，`ninja -C build-release -j2 openttd.exe`）；
+  日志 `build-release/R3R_v114epsilon_build.log`，`build-release/R3R_v114epsilon.done` = `NINJA_EXIT=0`，
+  `[994/995] Linking CXX executable openttd.exe`，error/LNK/FAILED/warning 计数 0；
+  `build-release/openttd.exe` 2026-12-26 05:29:09，24 247 296 B，md5
+  `7734962084e65e96cb981de9748cc415`；`build.ninja` 含 `-DR3R_PROBES_DEFAULT=0` / `-DR3R_PROBES=1`
+  及 zlib/lzma/zstd 定义，无 `/Od`。
+- **语言文件**：66 个 `.lng` 已全部替换进包；语言包版本 `0xD882EB5`（新增二手市场串）与
+  `build-release/generated/table/strings.h` 一致；`simplified_chinese.lng` 含「二手市场」等、
+  `english.lng` 含 `Second-hand market`。
+- **发布包**：`R3R-v1.1.4epsilon-win64-2026-12-26.zip`（19 122 368 B，149 条目：137 文件 + 12 目录，
+  顶层 `OpenTTD-R3R-v1.1.4epsilon/`，md5 `3962ce3cd72ad2cf30a8fc81961d5f71`），由 gamma 包替换
+  `openttd.exe` 与全部 `lang/*.lng` 生成；`testzip()` None、反斜杠条目 0、包内 exe md5 与
+  build-release 一致、包内 66 个 lng 与 build-release 逐字节一致。发行记录
+  `R3R_release_v1.1.4epsilon_memo.md`。
+- **未做**：未推送 `origin`；未运行 exe 冒烟（GUI 需人工启动）；内测树 `build\openttd.exe`
+  为 2026-12-26 04:50 增量版（版本串仍是提交前的 `R3R-v1.1.4gamma-2-g6dd0c45e0-m`）。
