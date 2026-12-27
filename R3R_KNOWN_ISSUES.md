@@ -36406,3 +36406,31 @@ tick 探针不会触发；要么用 `R3R_UNPAUSE` 这类开关，要么让玩家
   - 其余为绘制、语言串、文档与 `.gitignore`。
 - 未做联机实机复测；建议复测点见备忘 §3（旧编码订单加入、混合链控制者在客户端执行控制命令、
   二手市场启动被拒、旧 unbunch 列车进库）。
+
+### 第 648 轮发行：提交 + 发行版 R3R-v1.1.4zeta（2026-12-27）
+
+- **玩家要求**：「请编译版本号为R3R-v1.1.4zeta发行版并打包」。
+- **提交 / 标签**：`68b0390d06`（第 645-648 轮修复）之后，`823e7fed05`
+  「docs: record round 648 desync audit and release notes」记录不同步审计与各轮条目；
+  附注标签 `R3R-v1.1.4zeta` 打在 `823e7fed05`。构建前 `git describe` = `R3R-v1.1.4zeta`（干净）。
+- **版本号**：`build-release/generated/rev.cpp` 为 `R3R-v1.1.4zeta`、hash
+  `823e7fed05446e73b1d66741fc048f987e364290`、modified 0、tagged 1；exe 内存串 `R3R-v1.1.4zeta`
+  命中 1 次、`R3R-v1.1.4epsilon` / `R3R-v1.1.4gamma` 0 次、探针串均 0 次。
+- **发行版构建**：`build-release` 先 `ninja -t clean`（14:16:48）后全量重编（手设 MSVC 14.51.36231 +
+  Windows Kits 10.0.26100.0 环境，`TMP/TEMP=build-release\tmp`，`ninja -C build-release -j2 openttd.exe`）；
+  日志 `build-release/R3R_v114zeta_build.log`，`build-release/R3R_v114zeta.done` = `NINJA_EXIT=0`，
+  `[994/994] Linking CXX executable openttd.exe`，error/LNK/FAILED/warning 计数 0；耗时约 43 分钟；
+  `build-release/openttd.exe` 2026-12-27 14:59:51，24 252 416 B，md5
+  `b404e4bb60008829ccb35b1897a553b4`；`build.ninja` 含 `-DR3R_PROBES_DEFAULT=0`（634 处）/
+  `-DR3R_PROBES=1`（634 处），无 `FLAGS = /Od`。
+- **语言文件**：66 个 `.lng` 全部替换进包；语言包版本 `0x2275C469`（第 647 轮新增
+  `STR_ERROR_R3R_MARKET_VEHICLE_LISTED`）与 `build-release/generated/table/strings.h` 一致；
+  `simplified_chinese.lng` 含「列车正在二手市场」、`english.lng` 含
+  `This vehicle is on the second-hand market`。
+- **发布包**：`R3R-v1.1.4zeta-win64-2026-12-27.zip`（19 123 524 B，149 条目：137 文件 + 12 目录，
+  顶层 `OpenTTD-R3R-v1.1.4zeta/`，md5 `4b857cf90026cfdf55de1501f9f95345`），由 epsilon 包重命名顶层目录并
+  替换 `openttd.exe` 与全部 `lang/*.lng` 生成；`testzip()` None、反斜杠条目 0、包内 exe md5 与
+  build-release 一致、包内 66 个 lng 与 build-release 逐字节一致。发行记录
+  `R3R_release_v1.1.4zeta_memo.md`。
+- **未做**：未推送 `origin`；未运行 exe 冒烟（GUI 需人工启动）；内测树 `build\openttd.exe` 为 2026-12-27
+  13:21:08 增量版（53 910 016 B）。
