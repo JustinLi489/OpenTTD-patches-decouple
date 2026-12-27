@@ -36387,3 +36387,22 @@ tick 探针不会触发；要么用 `R3R_UNPAUSE` 这类开关，要么让玩家
   2026-12-27 13:21:08、53 910 016 B；未编发布树。详见 `R3R_round648_mixed_gui_control_memo.md`。
 - **复测判据**：见备忘 §3（控制段主人可编辑订单/时刻表/班次、调头/强行通过/回库按钮可用、
   各自段主人可改装自己段、单公司链与原生一致）。
+
+### 第 648 轮附：第 645-648 轮改动联机不同步审计
+
+- 范围：提交 `68b0390d06`（相对 `c66face4ca`），即第 645-648 轮全部改动。报告：
+  `R3R_mp_desync_audit_round648_memo.md`。
+- **结论：未发现新的联机不同步源。**
+  - 存档转换修复（`R3RIsConversionSavegameVersionBefore/BeforeOrAt`、损坏 unbunch 修复、旧订单
+    `0x10/0x11` 迁移）均为纯读档期确定性逻辑，且 `saveload.cpp` 3 处替换只位于 Load/LoadCheck 分支
+    （不影响存盘写出）。
+  - 跑车路径 `VehicleEnterDepot` unbunch 修复输入仅 `_state_ticks`（同步）与 VEHS 存档的
+    `depot_unbunch_state`；无 RNG、无静态表。
+  - 跨公司权限改动（命令层用 `_current_company` + `CheckOwnership`；GUI 用 `_local_company`）读取的
+    `r3r_priority` 已由 R3VP 存档并计入 `R3RUpdateStateChecksum()`（train_cmd.cpp:21932），
+    命令判定在两端一致；GUI 不写模拟状态；单公司链/非火车退回原行为。
+  - 二手市场启动拦截只读 `MarketListing` 池，挂单池沿用第 644 轮结论（R3MK 存档 +
+    `R3RMarketStateChecksum` + 两端每 tick `R3RMarketPruneInvalid` 先行），不新增状态/RNG。
+  - 其余为绘制、语言串、文档与 `.gitignore`。
+- 未做联机实机复测；建议复测点见备忘 §3（旧编码订单加入、混合链控制者在客户端执行控制命令、
+  二手市场启动被拒、旧 unbunch 列车进库）。
