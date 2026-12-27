@@ -67,6 +67,8 @@
 
 #include "safeguards.h"
 
+extern Owner R3RGetChainControlOwner(const Vehicle *v);
+
 
 static EnumIndexArray<VehicleTypeIndexArray<BaseVehicleListWindow::GroupBy>, VehicleListType, VehicleListType::End> _grouping{};
 std::array<Sorting, BaseVehicleListWindow::GB_END> _sorting{};
@@ -4567,7 +4569,7 @@ public:
 			default: NOT_REACHED();
 		}
 		this->FinishInitNested(window_number);
-		this->owner = v->owner;
+		this->owner = R3RGetChainControlOwner(v);
 		this->GetWidget<NWidgetViewport>(WID_VV_VIEWPORT)->InitializeViewport(this, this->window_number | (1 << 31), ScaleZoomGUI(_vehicle_view_zoom_levels[v->type]));
 
 		this->GetWidget<NWidgetCore>(WID_VV_START_STOP)->SetToolTip(STR_VEHICLE_VIEW_TRAIN_STATUS_START_STOP_TOOLTIP + to_underlying(v->type));
@@ -4634,6 +4636,8 @@ public:
 	void UpdateButtons()
 	{
 		const Vehicle *v = Vehicle::Get(this->window_number);
+		const Owner r3r_control_owner = R3RGetChainControlOwner(v);
+		const bool r3r_is_control_owner = r3r_control_owner == _local_company;
 		bool is_localcompany = v->owner == _local_company;
 		bool can_control = IsVehicleControlAllowed(v, _local_company);
 		bool refittable_and_stopped_in_depot = IsVehicleRefittable(v);
@@ -4642,10 +4646,15 @@ public:
 		 * segment as well, so it is not offered here (the command layer refuses
 		 * it too). Decouple the chain first when it has to be reconfigured. */
 		bool r3r_chain_spans_companies = v->type == VehicleType::Train && R3RChainSpansCompanies(v, _local_company);
+		/* R3R (round 648): for a mixed-company train the control segment owner has
+		 * the control actions (turn around, force proceed, send to depot); each
+		 * segment owner keeps the disposal rights of their own vehicles (refit). */
+		if (r3r_chain_spans_companies) can_control = r3r_is_control_owner;
+		const bool can_send_to_depot = r3r_chain_spans_companies ? r3r_is_control_owner : is_localcompany;
 
 		this->SetWidgetDisabledState(WID_VV_RENAME, !is_localcompany);
-		this->SetWidgetDisabledState(WID_VV_GOTO_DEPOT, !is_localcompany);
-		this->SetWidgetDisabledState(WID_VV_REFIT, !refittable_and_stopped_in_depot || !is_localcompany || r3r_chain_spans_companies);
+		this->SetWidgetDisabledState(WID_VV_GOTO_DEPOT, !can_send_to_depot);
+		this->SetWidgetDisabledState(WID_VV_REFIT, !refittable_and_stopped_in_depot || (!is_localcompany && !r3r_chain_spans_companies));
 		this->SetWidgetDisabledState(WID_VV_CLONE, !is_localcompany);
 
 		this->UpdateDepotButton();

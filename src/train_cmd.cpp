@@ -83,6 +83,9 @@ extern std::string R3RControlSegmentAuthoritativeName(const Vehicle *chain);
 
 #include "safeguards.h"
 
+extern Owner R3RGetChainControlOwner(const Vehicle *v);
+extern bool R3RChainSpansAnyCompanies(const Vehicle *v);
+
 extern btree::btree_multimap<VehicleID, PendingSpeedRestrictionChange> _pending_speed_restriction_change_map;
 
 
@@ -6113,7 +6116,10 @@ CommandCost CmdReverseTrainDirection(DoCommandFlags flags, VehicleID veh_id, boo
 	Train *v = Train::GetIfValid(veh_id);
 	if (v == nullptr) return CMD_ERROR;
 
-	CommandCost ret = CheckOwnership(v->owner);
+	/* R3R (round 647): reversing the whole train is a control action of the chain's
+	 * control segment owner. Flipping a single unit inside a depot is disposal of the
+	 * segment that unit belongs to, so its own owner stays allowed. */
+	CommandCost ret = CheckOwnership(reverse_single_veh ? v->owner : R3RGetChainControlOwner(v));
 	if (ret.Failed()) return ret;
 
 	if (reverse_single_veh) {
@@ -6462,7 +6468,10 @@ CommandCost CmdForceTrainProceed(DoCommandFlags flags, VehicleID veh_id)
 
 	if (!t->IsPrimaryVehicle()) return CMD_ERROR;
 
-	CommandCost ret = CheckVehicleControlAllowed(t);
+	/* R3R (round 647): force-proceeding a train which spans companies is a control
+	 * action, reserved to the owner of the chain's control segment. Single-company
+	 * chains keep the native track/ownership rule. */
+	CommandCost ret = R3RChainSpansAnyCompanies(t) ? CheckOwnership(R3RGetChainControlOwner(t)) : CheckVehicleControlAllowed(t);
 	if (ret.Failed()) return ret;
 
 
@@ -8771,7 +8780,7 @@ CommandCost CmdR3RExitAssignedSchedule(DoCommandFlags flags, uint32_t veh_index)
 	if (!Vehicle::IsValidID(VehicleID(veh_index))) return CMD_ERROR;
 	Vehicle *const veh = Vehicle::Get(VehicleID(veh_index));
 	if (veh == nullptr || veh->type != VehicleType::Train || !veh->IsPrimaryVehicle()) return CMD_ERROR;
-	CommandCost ret = CheckOwnership(veh->owner);
+	CommandCost ret = CheckOwnership(R3RGetChainControlOwner(veh));
 	if (ret.Failed()) return ret;
 
 	Train *const v = Train::From(veh->First());

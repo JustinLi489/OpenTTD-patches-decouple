@@ -10,6 +10,8 @@
 #include "stdafx.h"
 #include "window_gui.h"
 #include "command_func.h"
+#include "company_base.h"
+#include "company_func.h"
 #include "train.h"
 #include "train_cmd.h"
 #include "strings_func.h"
@@ -67,6 +69,38 @@ static const Train *GetSegmentTail(const Train *seg)
 	const Train *tail = seg;
 	while (!tail->IsSegmentBack() && tail->Next() != nullptr && !tail->Next()->IsSegmentFront()) tail = tail->Next();
 	return tail;
+}
+
+/**
+ * R3R (round 646): does the physical chain contain vehicles of more than one owner?
+ * A chain coupled across a company boundary keeps the original owner on every car,
+ * so the details/view window marks each car with its owner's colour in that case.
+ */
+static bool R3RChainHasMultipleOwners(const Train *v)
+{
+	if (v == nullptr) return false;
+	const Train *const head = Train::From(v->First());
+	const Owner first_owner = head->owner;
+	for (const Train *u = head; u != nullptr; u = u->Next()) {
+		if (u->owner != first_owner) return true;
+	}
+	return false;
+}
+
+/**
+ * R3R (round 646): draw a small company-coloured frame in front of one car.
+ * @param owner  Owner company of the car.
+ * @param left   Left edge of the frame in the caller's draw coordinates.
+ * @param top    Top edge of the frame in the caller's draw coordinates.
+ * @param width  Width of the frame.
+ * @param height Height of the frame.
+ */
+static void R3RDrawCompanyOwnerFrame(Owner owner, int left, int top, int width, int height)
+{
+	if (width <= 0 || height <= 0 || !Company::IsValidID(owner)) return;
+	const Rect r = {left, top, left + width - 1, top + height - 1};
+	GfxFillRect(r, GetColourGradient(_company_colours[owner], Shade::Normal));
+	DrawFrameRect(r.Expand(1), Colours::White, FrameFlag::BorderOnly);
 }
 
 /**
@@ -783,7 +817,15 @@ void DrawTrainDetails(const Train *v, const Rect &r, int vscroll_pos, uint16_t v
 	/* draw the first 3 details tabs */
 	if (det_tab != TDW_TAB_TOTALS && det_tab != TDW_TAB_PERF) {
 		Direction dir = rtl ? Direction::E : Direction::W;
-		int x = rtl ? r.right : r.left;
+		/* R3R (round 646/647): when the chain spans companies, mark each row
+		 * (articulated vehicle group) with the company colour of its owner. The
+		 * marker sits in its own reserved column in front of the sprites so it
+		 * never overlaps the vehicle image. */
+		const bool r3r_mixed_chain = R3RChainHasMultipleOwners(v);
+		const int r3r_marker_w = std::max(2, ScaleSpriteTrad(3));
+		const int r3r_marker_h = std::max(4, ScaleSpriteTrad(8));
+		const int r3r_marker_reserve = r3r_mixed_chain ? (r3r_marker_w + 3) : 0;
+		int x = rtl ? (r.right - r3r_marker_reserve) : (r.left + r3r_marker_reserve);
 		uint8_t line_number = 0;
 		for (; v != nullptr && vscroll_pos > -vscroll_cap; v = v->GetNextVehicle()) {
 			GetCargoSummaryOfArticulatedVehicle(v, _cargo_summary);
@@ -812,6 +854,16 @@ void DrawTrainDetails(const Train *v, const Rect &r, int vscroll_pos, uint16_t v
 				u = u->Next();
 			} while (u != nullptr && u->IsArticGroupMember());
 
+			/* One company-colour marker per details row, in the reserved column. */
+			if (r3r_mixed_chain && vscroll_pos <= 0 && vscroll_pos > -vscroll_cap && line_number == 0) {
+				int pitch = 0;
+				const Engine *e = Engine::Get(v->engine_type);
+				if (e->GetGRF() != nullptr) pitch = ScaleSpriteTrad(e->GetGRF()->traininfo_vehicle_pitch);
+				const int row_y = r.top - line_height * vscroll_pos + sprite_y_offset + pitch;
+				const int frame_x = rtl ? (r.right - r3r_marker_w) : (r.left + 1);
+				R3RDrawCompanyOwnerFrame(v->owner, frame_x, row_y - r3r_marker_h / 2, r3r_marker_w, r3r_marker_h);
+			}
+
 			bool separate_sprite_row = (dx > (uint)ScaleSpriteTrad(TRAIN_DETAILS_MAX_INDENT));
 			if (separate_sprite_row) {
 				vscroll_pos--;
@@ -819,7 +871,7 @@ void DrawTrainDetails(const Train *v, const Rect &r, int vscroll_pos, uint16_t v
 			}
 
 			int sprite_width = std::max<int>(dx, ScaleSpriteTrad(TRAIN_DETAILS_MIN_INDENT)) + WidgetDimensions::scaled.hsep_normal;
-			Rect dr = r.Indent(sprite_width, rtl);
+			Rect dr = r.Indent(sprite_width + r3r_marker_reserve, rtl);
 			uint num_lines = (det_tab == TDW_TAB_CARGO) ? R3RGetCargoTabLineCount(_cargo_summary, r3r_cargo_expanded) : std::max(1u, (unsigned)_cargo_summary.size());
 			for (uint i = 0; i < num_lines;) {
 				if (vscroll_pos <= 0 && vscroll_pos > -vscroll_cap) {

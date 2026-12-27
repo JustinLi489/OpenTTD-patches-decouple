@@ -76,8 +76,7 @@ R3R_KNOWN_ISSUES.damaged_*.bak
 /R3R_REBUILD_COMMANDS.txt
 /R3R_ki710_fix_and_build_round530.md
 
-# One-off R3R helper scripts (local only; the build entry stays tracked:
-# R3R_fullbuild.cmd / R3R_fullbuild_detach.cmd / R3R_inc_guard.ps1)
+# One-off R3R helper scripts (local only)
 /R3R_AB_probe.*
 /R3R_check.cmd
 /R3R_fix_gbk.ps1
@@ -88,3 +87,8 @@ R3R_KNOWN_ISSUES.damaged_*.bak
 /R3R_shot_ocr.ps1
 /R3R_release_fullbuild.cmd
 /R3R_release_fullbuild_run.ps1
+
+# Build entry scripts are local tooling tied to this machine's paths
+/R3R_fullbuild.cmd
+/R3R_fullbuild_detach.cmd
+/R3R_inc_guard.ps1

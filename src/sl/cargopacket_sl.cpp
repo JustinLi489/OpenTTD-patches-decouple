@@ -18,6 +18,8 @@
 
 #include "../safeguards.h"
 
+bool R3RIsConversionSavegameVersionBefore(SaveLoadVersion major);
+
 extern btree::btree_map<uint64_t, Money> _cargo_packet_deferred_payments;
 
 /**
@@ -84,7 +86,7 @@ extern btree::btree_map<uint64_t, Money> _cargo_packet_deferred_payments;
 	}
 
 	/* Before this version, we didn't track how far cargo actually traveled in vehicles. Make best-effort estimates of this. */
-	if (IsSavegameVersionBefore(SLV_CARGO_TRAVELLED) && SlXvIsFeatureMissing(XSLFI_CARGO_TRAVELLED)) {
+	if (R3RIsConversionSavegameVersionBefore(SLV_CARGO_TRAVELLED) && SlXvIsFeatureMissing(XSLFI_CARGO_TRAVELLED)) {
 		/* Update the cargo-traveled in stations as if they arrived from the source tile. */
 		for (Station *st : Station::Iterate()) {
 			for (size_t i = 0; i < NUM_CARGO; i++) {

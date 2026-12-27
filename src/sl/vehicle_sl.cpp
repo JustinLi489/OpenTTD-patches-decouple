@@ -43,6 +43,9 @@
 
 #include "../safeguards.h"
 
+bool R3RIsConversionSavegameVersionBefore(SaveLoadVersion major);
+bool R3RIsConversionSavegameVersionBeforeOrAt(SaveLoadVersion major);
+
 extern btree::btree_multimap<VehicleID, PendingSpeedRestrictionChange> _pending_speed_restriction_change_map;
 
 extern SaveLoadStructHandlerFactory MakeOrderExtraDataStructHandler();
@@ -550,7 +553,7 @@ void AfterLoadVehiclesPhase1(bool part_of_load)
 			}
 		}
 
-		if (IsSavegameVersionBefore(SLV_VEHICLE_ECONOMY_AGE) && SlXvIsFeatureMissing(XSLFI_VEHICLE_ECONOMY_AGE)) {
+		if (R3RIsConversionSavegameVersionBefore(SLV_VEHICLE_ECONOMY_AGE) && SlXvIsFeatureMissing(XSLFI_VEHICLE_ECONOMY_AGE)) {
 			/* Set vehicle economy age based on calendar age. */
 			for (Vehicle *v : Vehicle::Iterate()) {
 				v->economy_age = ToEconTimeCast(v->age);

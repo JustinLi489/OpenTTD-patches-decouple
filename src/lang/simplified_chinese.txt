@@ -4253,6 +4253,7 @@ STR_ERROR_R3R_MARKET_ALREADY_LISTED                             :{WHITE}这辆�
 STR_ERROR_R3R_MARKET_OWN_LISTING                                :{WHITE}不能购买或还价自己公司的载具
 STR_ERROR_R3R_MARKET_BUY_FAILED                                 :{WHITE}这辆载具已无法购买
 STR_ERROR_R3R_MARKET_NO_OFFER                                   :{WHITE}当前没有买方的还价可以处理
+STR_ERROR_R3R_MARKET_VEHICLE_LISTED                               :{WHITE}列车正在二手市场
 
 STR_STATION_VIEW_EDIT_STATION_SIGN                              :{WHITE}编辑车站标志
 

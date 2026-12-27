@@ -4257,6 +4257,7 @@ STR_ERROR_R3R_MARKET_ALREADY_LISTED                             :{WHITE}This veh
 STR_ERROR_R3R_MARKET_OWN_LISTING                                :{WHITE}You cannot buy or make an offer on your own vehicle
 STR_ERROR_R3R_MARKET_BUY_FAILED                                 :{WHITE}This vehicle can no longer be bought
 STR_ERROR_R3R_MARKET_NO_OFFER                                   :{WHITE}There is no offer from a buyer to answer
+STR_ERROR_R3R_MARKET_VEHICLE_LISTED                               :{WHITE}This vehicle is on the second-hand market
 
 STR_STATION_VIEW_EDIT_STATION_SIGN                              :{WHITE}Edit station sign
 

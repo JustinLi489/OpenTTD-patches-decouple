@@ -358,22 +358,22 @@ void Order::MakeCoupleEnd()
  */
 void Order::R3RMigrateOldTypeEncoding(bool old_encoding)
 {
-	if (!old_encoding) return;
-
-	switch (this->type) {
-		case 0x10: // old OT_GOTO_COUPLE
-			this->SetType(OT_GOTO_COUPLE);
-			break;
-
-		case 0x11: // old OT_WAIT_COUPLE, or a station order with a "middle" stop location
-			/* A wait couple order carries no destination, a station order always
-			 * does. (The only station order this cannot tell apart is one going to
-			 * station #0, as the station pool is not loaded yet.) */
-			if (this->dest.base() == 0) this->SetType(OT_WAIT_COUPLE);
-			break;
-
-		default:
-			break;
+	/* R3R (round 647): the old 5-bit encoding left raw bytes 0x10 (OT_GOTO_COUPLE)
+	 * and 0x11 (OT_WAIT_COUPLE) in saves. The new encoding stores those types as
+	 * base OT_DECOUPLE (0x0F) plus the sub-type in bits 4..5, so 0x10 decodes as
+	 * OT_NOTHING (low nibble 0) and is not displayable -- DrawOrderString() hits
+	 * NOT_REACHED. Byte 0x10 can never be produced by the new encoding, so repair
+	 * it unconditionally (also covers saves re-saved by builds which failed to
+	 * migrate the ORDL order_vector). Byte 0x11 is ambiguous with a station order
+	 * stopping in the middle of the platform; only migrate it when it carries no
+	 * destination and no flags (the exact shape MakeWaitCouple() wrote), or on the
+	 * old encoding unconditionally (as before). */
+	if (this->type == 0x10) {
+		this->SetType(OT_GOTO_COUPLE);
+		return;
+	}
+	if (this->type == 0x11 && this->dest.base() == 0 && (old_encoding || this->flags == 0)) {
+		this->SetType(OT_WAIT_COUPLE);
 	}
 }
 
@@ -1438,18 +1438,33 @@ uint GetOrderDistance(const Order *prev, const Order *cur, const Vehicle *v, int
  * @param v Vehicle to test.
  * @return true when the order list is shared with another company.
  */
+extern Owner R3RGetChainControlOwner(const Vehicle *v);
+
+/**
+ * R3R (round 647): permission for editing a vehicle's schedule.
+ *
+ * In a chain which spans companies, the chain runs the schedule of its control
+ * segment (the segment with the lowest r3r_priority). The owner of that control
+ * segment -- and only that company -- has the right to edit the schedule,
+ * regardless of who owns the physical chain head. Single-company chains keep
+ * the native owner check.
+ */
+static CommandCost R3RCheckScheduleEditOwnership(const Vehicle *v)
+{
+	if (v == nullptr) return CMD_ERROR;
+	if (v->type == VehicleType::Train) return CheckOwnership(R3RGetChainControlOwner(v));
+	return CheckOwnership(v->owner);
+}
+
 static bool R3ROrdersSharedWithOtherCompany(const Vehicle *v)
 {
-	/* R3R (KI-465 修法 D): compare the schedules the vehicles actually run, not the
-	 * ownership pointers -- a follower keeps `orders` on its own (idle) list while
-	 * running the borrowed one, so `orders` alone would miss the foreign schedule. */
+	/* R3R (round 647): replaces the KI-132 blanket refusal. The schedule belongs
+	 * to the control segment; its owner company may edit it, every other company
+	 * sharing the physical chain must not. */
+	if (v == nullptr || v->type != VehicleType::Train) return false;
 	const OrderList *const ol = v->GetEffectiveOrders();
 	if (ol == nullptr) return false;
-
-	for (const Vehicle *w = v->First(); w != nullptr; w = w->Next()) {
-		if (w != v && w->GetEffectiveOrders() == ol && w->owner != v->owner) return true;
-	}
-	return false;
+	return R3RGetChainControlOwner(v) != _current_company;
 }
 
 CommandCost CmdInsertOrder(DoCommandFlags flags, const InsertOrderCmdData &data)
@@ -1473,7 +1488,7 @@ CommandCost CmdDuplicateOrder(DoCommandFlags flags, VehicleID veh_id, VehicleOrd
 
 	if (v == nullptr || !IsCompanyBuildableVehicleType(v) || !v->IsPrimaryVehicle()) return CMD_ERROR;
 
-	CommandCost ret = CheckOwnership(v->owner);
+	CommandCost ret = R3RCheckScheduleEditOwnership(v);
 	if (ret.Failed()) return ret;
 
 	/* R3R (KI-132): refuse to edit an order list which a cross-company coupling
@@ -1511,7 +1526,7 @@ CommandCost CmdSetRouteOverlayColour(DoCommandFlags flags, VehicleID veh_id, Col
 	Vehicle *v = Vehicle::GetIfValid(veh_id);
 	if (v == nullptr || !IsCompanyBuildableVehicleType(v) || !v->IsPrimaryVehicle() || v->GetEffectiveOrders() == nullptr) return CMD_ERROR;
 
-	CommandCost ret = CheckOwnership(v->owner);
+	CommandCost ret = R3RCheckScheduleEditOwnership(v);
 	if (ret.Failed()) return ret;
 
 	/* R3R (KI-132): refuse to edit an order list which a cross-company coupling
@@ -1530,7 +1545,7 @@ static CommandCost PreInsertOrderCheck(Vehicle *v, const Order &new_order, CmdIn
 {
 	if (v == nullptr || !IsCompanyBuildableVehicleType(v) || !v->IsPrimaryVehicle()) return CMD_ERROR;
 
-	CommandCost ret = CheckOwnership(v->owner);
+	CommandCost ret = R3RCheckScheduleEditOwnership(v);
 	if (ret.Failed()) return ret;
 
 	/* R3R (KI-132): refuse to edit an order list which a cross-company coupling
@@ -2338,7 +2353,7 @@ CommandCost CmdDeleteOrder(DoCommandFlags flags, VehicleID veh_id, VehicleOrderI
 
 	if (v == nullptr || !IsCompanyBuildableVehicleType(v) || !v->IsPrimaryVehicle()) return CMD_ERROR;
 
-	CommandCost ret = CheckOwnership(v->owner);
+	CommandCost ret = R3RCheckScheduleEditOwnership(v);
 	if (ret.Failed()) return ret;
 
 	/* R3R (KI-132): refuse to edit an order list which a cross-company coupling
@@ -2485,7 +2500,7 @@ CommandCost CmdSkipToOrder(DoCommandFlags flags, VehicleID veh_id, VehicleOrderI
 
 	if (v == nullptr || !IsCompanyBuildableVehicleType(v) || !v->IsPrimaryVehicle() || sel_ord == v->cur_implicit_order_index || sel_ord >= v->GetNumOrders() || v->GetNumOrders() < 2) return CMD_ERROR;
 
-	CommandCost ret = CheckOwnership(v->owner);
+	CommandCost ret = R3RCheckScheduleEditOwnership(v);
 	if (ret.Failed()) return ret;
 
 	/* R3R (KI-132): refuse to edit an order list which a cross-company coupling
@@ -2552,7 +2567,7 @@ CommandCost CmdMoveOrder(DoCommandFlags flags, VehicleID veh, VehicleOrderID mov
 	Vehicle *v = Vehicle::GetIfValid(veh);
 	if (v == nullptr || !IsCompanyBuildableVehicleType(v) || !v->IsPrimaryVehicle()) return CMD_ERROR;
 
-	CommandCost ret = CheckOwnership(v->owner);
+	CommandCost ret = R3RCheckScheduleEditOwnership(v);
 	if (ret.Failed()) return ret;
 
 	/* R3R (KI-132): refuse to edit an order list which a cross-company coupling
@@ -2726,7 +2741,7 @@ CommandCost CmdReverseOrderList(DoCommandFlags flags, VehicleID veh, ReverseOrde
 	Vehicle *v = Vehicle::GetIfValid(veh);
 	if (v == nullptr || !IsCompanyBuildableVehicleType(v) || !v->IsPrimaryVehicle()) return CMD_ERROR;
 
-	CommandCost ret = CheckOwnership(v->owner);
+	CommandCost ret = R3RCheckScheduleEditOwnership(v);
 	if (ret.Failed()) return ret;
 
 	/* R3R (KI-132): refuse to edit an order list which a cross-company coupling
@@ -2954,7 +2969,7 @@ CommandCost CmdModifyOrder(DoCommandFlags flags, VehicleID veh, VehicleOrderID s
 	R3ROrderHost host;
 	host.list = v->GetEffectiveOrders();
 	host.vtype = v->type;
-	host.company = v->owner;
+	host.company = (v->type == VehicleType::Train) ? R3RGetChainControlOwner(v) : v->owner;
 	host.veh = v;
 	return R3RModifyOrderHost(flags, host, sel_ord, mof, data, cargo_id, text);
 }
@@ -4388,7 +4403,7 @@ CommandCost CmdOrderRefit(DoCommandFlags flags, VehicleID veh, VehicleOrderID or
 	Vehicle *v = Vehicle::GetIfValid(veh);
 	if (v == nullptr || !IsCompanyBuildableVehicleType(v) || !v->IsPrimaryVehicle()) return CMD_ERROR;
 
-	CommandCost ret = CheckOwnership(v->owner);
+	CommandCost ret = R3RCheckScheduleEditOwnership(v);
 	if (ret.Failed()) return ret;
 
 	/* R3R (KI-132): refuse to edit an order list which a cross-company coupling
@@ -5160,14 +5175,14 @@ CommandCost CmdR3RAssignSchedule(DoCommandFlags flags, uint32_t veh_index, uint3
 	 * priority) or which has a parked schedule must be left alone. */
 	if (!IsCompanyBuildableVehicleType(v) || !v->IsPrimaryVehicle()) return CMD_ERROR;
 
-	CommandCost ret = CheckOwnership(v->owner);
+	CommandCost ret = R3RCheckScheduleEditOwnership(v);
 	if (ret.Failed()) return ret;
 	if (v->r3r_orders_borrowed || v->orders_backup != nullptr || v->IsR3RFollower()) return CMD_ERROR;
 
 	/* R3R (第 418 轮 排程池): the ownership check above only covers the train. A train
 	 * may only be pointed at a schedule of another company while that schedule is
 	 * public (C-5), otherwise a shared list would leak between companies. */
-	if (!R3RScheduleAccessibleBy(list, v->owner)) return CMD_ERROR;
+	if (!R3RScheduleAccessibleBy(list, R3RGetChainControlOwner(v))) return CMD_ERROR;
 
 	/* Anti-crash guard: the native game shares order lists only between vehicles of
 	 * the same type (see CmdShareVehicleOrders), and an order list built for one type
@@ -6598,7 +6613,7 @@ CommandCost CmdMassChangeOrder(DoCommandFlags flags, DestinationID from_dest, Ve
 {
 	if (flags.Test(DoCommandFlag::Execute)) {
 		for (Vehicle *v : Vehicle::IterateTypeFrontOnly(vehtype)) {
-			if (v->IsPrimaryVehicle() && CheckOwnership(v->owner).Succeeded() && VehicleCargoFilter(v, cargo_filter)) {
+			if (v->IsPrimaryVehicle() && R3RCheckScheduleEditOwnership(v).Succeeded() && VehicleCargoFilter(v, cargo_filter)) {
 				uint index = 0;
 				for (const Order *order : v->Orders()) {
 					if (order->GetDestination() == from_dest && order->IsType(order_type) &&
@@ -6737,7 +6752,7 @@ CommandCost CmdBulkOrder(DoCommandFlags flags, const BulkOrderCmdData &cmd_data)
 	Vehicle *v = Vehicle::GetIfValid(cmd_data.veh);
 	if (v == nullptr || !IsCompanyBuildableVehicleType(v) || !v->IsPrimaryVehicle()) return CMD_ERROR;
 
-	CommandCost ret = CheckOwnership(v->owner);
+	CommandCost ret = R3RCheckScheduleEditOwnership(v);
 	if (ret.Failed()) return ret;
 
 	/* R3R (KI-132): refuse to edit an order list which a cross-company coupling

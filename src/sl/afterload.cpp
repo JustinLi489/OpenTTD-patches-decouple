@@ -90,6 +90,9 @@
 
 #include "../safeguards.h"
 
+bool R3RIsConversionSavegameVersionBefore(SaveLoadVersion major);
+bool R3RIsConversionSavegameVersionBeforeOrAt(SaveLoadVersion major);
+
 extern bool IndividualRoadVehicleController(RoadVehicle *v, const RoadVehicle *prev);
 
 /**
@@ -660,7 +663,7 @@ bool AfterLoadGame()
 	const uint32_t map_size = Map::Size();
 
 	/* Only new games can use wallclock units. */
-	if (SlXvIsFeatureMissing(XSLFI_VARIABLE_DAY_LENGTH, 5) && IsSavegameVersionBefore(SLV_ECONOMY_MODE_TIMEKEEPING_UNITS)) {
+	if (SlXvIsFeatureMissing(XSLFI_VARIABLE_DAY_LENGTH, 5) && R3RIsConversionSavegameVersionBefore(SLV_ECONOMY_MODE_TIMEKEEPING_UNITS)) {
 		_settings_game.economy.timekeeping_units = TimekeepingUnits::Calendar;
 	}
 	/* Wallclock unit games which previously ran at an effective day length of 1 should remain that way */
@@ -882,7 +885,7 @@ bool AfterLoadGame()
 	 * must be done before loading sprites as some newgrfs check it */
 	CalTime::Detail::SetDate(CalTime::CurDate(), CalTime::CurDateFract());
 
-	if (SlXvIsFeaturePresent(XSLFI_VARIABLE_DAY_LENGTH, 5) || !IsSavegameVersionBefore(SLV_ECONOMY_DATE)) {
+	if (SlXvIsFeaturePresent(XSLFI_VARIABLE_DAY_LENGTH, 5) || !R3RIsConversionSavegameVersionBefore(SLV_ECONOMY_DATE)) {
 		EconTime::Detail::SetDate(EconTime::CurDate(), EconTime::CurDateFract());
 	} else {
 		/* Set economy date from calendar date */
@@ -938,7 +941,7 @@ bool AfterLoadGame()
 	}
 
 	/* Convert linkgraph update settings from days to seconds. */
-	if (IsSavegameVersionBefore(SLV_LINKGRAPH_SECONDS) && SlXvIsFeatureMissing(XSLFI_LINKGRAPH_DAY_SCALE, 3)) {
+	if (R3RIsConversionSavegameVersionBefore(SLV_LINKGRAPH_SECONDS) && SlXvIsFeatureMissing(XSLFI_LINKGRAPH_DAY_SCALE, 3)) {
 		_settings_game.linkgraph.recalc_interval *= SECONDS_PER_DAY;
 		_settings_game.linkgraph.recalc_time     *= SECONDS_PER_DAY;
 	}
@@ -1073,7 +1076,7 @@ bool AfterLoadGame()
 		cp->current_station = cp->front->last_station_visited;
 	}
 
-	if (IsSavegameVersionBefore(SLV_WATER_TILE_TYPE) && SlXvIsFeatureMissing(XSLFI_WATER_TILE_TYPE)) {
+	if (R3RIsConversionSavegameVersionBefore(SLV_WATER_TILE_TYPE) && SlXvIsFeatureMissing(XSLFI_WATER_TILE_TYPE)) {
 		/* Prior to SLV_WATER_TILE_TYPE, the water tile type was stored differently from the enumeration. This has to be
 		 * converted before SLV_72 and SLV_82 conversions which use GetWaterTileType. */
 		static constexpr uint8_t WBL_COAST_FLAG = 0; ///< Flag for coast.
@@ -1149,7 +1152,7 @@ bool AfterLoadGame()
 		}
 	}
 
-	if (SlXvIsFeatureMissing(XSLFI_MORE_STATION_TYPES) && IsSavegameVersionBefore(SLV_INCREASE_STATION_TYPE_FIELD_SIZE)) {
+	if (SlXvIsFeatureMissing(XSLFI_MORE_STATION_TYPES) && R3RIsConversionSavegameVersionBefore(SLV_INCREASE_STATION_TYPE_FIELD_SIZE)) {
 		/* Expansion of station type field in m6 */
 		for (TileIndex t(0); t < Map::Size(); t++) {
 			if (IsTileType(t, TileType::Station)) {
@@ -1873,7 +1876,7 @@ bool AfterLoadGame()
 		EconTime::Detail::years_elapsed = EconTime::CurYear() - EconTime::Year{1};
 		EconTime::Detail::period_display_offset = EconTime::YearDelta{0};
 		for (Company *c : Company::Iterate()) {
-			if (!IsSavegameVersionBefore(SLV_COMPANY_INAUGURATED_PERIOD_V2)) {
+			if (!R3RIsConversionSavegameVersionBefore(SLV_COMPANY_INAUGURATED_PERIOD_V2)) {
 				/* inaugurated_year is calendar time, loaded from upstream inaugurated_year_calendar.
 				 * display_inaugurated_period is loaded from upstream inaugurated_year. */
 				c->age_years = std::max<EconTime::YearDelta>(EconTime::YearDelta{0}, ToEconTimeCast(CalTime::CurYear() - c->inaugurated_year));
@@ -1953,7 +1956,7 @@ bool AfterLoadGame()
 		}
 	}
 
-	if (IsSavegameVersionBefore(SLV_INCREASE_HOUSE_LIMIT) && SlXvIsFeatureMissing(XSLFI_MORE_HOUSES, 3)) {
+	if (R3RIsConversionSavegameVersionBefore(SLV_INCREASE_HOUSE_LIMIT) && SlXvIsFeatureMissing(XSLFI_MORE_HOUSES, 3)) {
 		for (TileIndex t(0); t < map_size; t++) {
 			if (IsTileType(t, TileType::House)) {
 				if (SlXvIsFeaturePresent(XSLFI_MORE_HOUSES, 1, 2)) {
@@ -2035,7 +2038,7 @@ bool AfterLoadGame()
 		for (Company *c : Company::Iterate()) {
 			c->face = ConvertFromOldCompanyManagerFace(c->face.bits);
 		}
-	} else if (IsSavegameVersionBefore(SLV_FACE_STYLES) && SlXvIsFeatureMissing(XSLFI_FACE_STYLES)) {
+	} else if (R3RIsConversionSavegameVersionBefore(SLV_FACE_STYLES) && SlXvIsFeatureMissing(XSLFI_FACE_STYLES)) {
 		/* Convert old gender and ethnicity bits to face style. */
 		for (Company *c : Company::Iterate()) {
 			SetCompanyManagerFaceStyle(c->face, GB(c->face.bits, 0, 2));
@@ -2187,7 +2190,7 @@ bool AfterLoadGame()
 
 	/* Industry cargo slots were fixed size before (and including) SLV_VEHICLE_ECONOMY_AGE (either 2/3 or 16/16),
 	 * after this they are dynamic. Trim excess slots. */
-	if (SlXvIsFeatureMissing(XSLFI_INDUSTRY_CARGO_REORGANISE) && IsSavegameVersionBeforeOrAt(SLV_VEHICLE_ECONOMY_AGE)) {
+	if (SlXvIsFeatureMissing(XSLFI_INDUSTRY_CARGO_REORGANISE) && R3RIsConversionSavegameVersionBeforeOrAt(SLV_VEHICLE_ECONOMY_AGE)) {
 		for (Industry *i : Industry::Iterate()) {
 			TrimIndustryAcceptedProduced(i);
 		}
@@ -2238,7 +2241,7 @@ bool AfterLoadGame()
 		});
 	}
 
-	if (IsSavegameVersionBefore(SLV_DEPOT_UNBUNCHING) && SlXvIsFeatureMissing(XSLFI_DEPOT_UNBUNCHING)) {
+	if (R3RIsConversionSavegameVersionBefore(SLV_DEPOT_UNBUNCHING) && SlXvIsFeatureMissing(XSLFI_DEPOT_UNBUNCHING)) {
 		/* OrderDepotActionFlags were moved, instead of starting at bit 4 they now start at bit 3,
 		 * this clobbers the wait is timetabled flag of XSLFI_TT_WAIT_IN_DEPOT (version 1). */
 		IterateVehicleAndOrderListOrders([](Order *order) {
@@ -2256,7 +2259,7 @@ bool AfterLoadGame()
 			if (order->IsType(OT_GOTO_DEPOT)) order->SetWaitTimetabled(HasBit(order->GetRawFlags(), 3));
 		});
 	}
-	if (!IsSavegameVersionBefore(SLV_DEPOT_UNBUNCHING)) {
+	if (!R3RIsConversionSavegameVersionBefore(SLV_DEPOT_UNBUNCHING)) {
 		/* Move unbunch depot action from bit 2 to bit 3 */
 		IterateVehicleAndOrderListOrders([](Order *order) {
 			if (!order->IsType(OT_GOTO_DEPOT)) return;
@@ -3164,7 +3167,7 @@ bool AfterLoadGame()
 		}
 	}
 
-	if (IsSavegameVersionBefore(SLV_CONSISTENT_PARTIAL_Z) && SlXvIsFeatureMissing(XSLFI_CONSISTENT_PARTIAL_Z)) {
+	if (R3RIsConversionSavegameVersionBefore(SLV_CONSISTENT_PARTIAL_Z) && SlXvIsFeatureMissing(XSLFI_CONSISTENT_PARTIAL_Z)) {
 		/*
 		 * The logic of GetPartialPixelZ has been changed, so the resulting Zs on
 		 * the map are consistent. This requires that the Z position of some
@@ -3371,7 +3374,7 @@ bool AfterLoadGame()
 		}
 	}
 
-	if (IsSavegameVersionBefore(SLV_DRIVE_BACKWARDS) && SlXvIsFeatureMissing(XSLFI_DRIVE_BACKWARDS)) {
+	if (R3RIsConversionSavegameVersionBefore(SLV_DRIVE_BACKWARDS) && SlXvIsFeatureMissing(XSLFI_DRIVE_BACKWARDS)) {
 		/* Vehicles used to be reversed immediately when entering depot.
 		 * Now they are reversed when the whole consist has entered.
 		 * Find trains in the process of entering a depot and un-reverse them. */
@@ -3532,7 +3535,7 @@ bool AfterLoadGame()
 		_settings_game.locale.units_height   = Clamp(_old_units, 0, 2);
 	}
 
-	if (IsSavegameVersionBefore(SLV_VELOCITY_NAUTICAL)) {
+	if (R3RIsConversionSavegameVersionBefore(SLV_VELOCITY_NAUTICAL)) {
 		/* Match nautical velocity with land velocity units. */
 		_settings_game.locale.units_velocity_nautical = _settings_game.locale.units_velocity;
 	}
@@ -3770,7 +3773,7 @@ bool AfterLoadGame()
 		}
 	}
 
-	if (!IsSavegameVersionBefore(SLV_TIMETABLE_START_TICKS)) {
+	if (!R3RIsConversionSavegameVersionBefore(SLV_TIMETABLE_START_TICKS)) {
 		/* Convert timetable start from a date to an absolute tick in TimerGameTick::counter. */
 		for (Vehicle *v : Vehicle::Iterate()) {
 			/* If the start date is 0, the vehicle is not waiting to start and can be ignored. */
@@ -3798,7 +3801,7 @@ bool AfterLoadGame()
 		_old_timetable_start_subticks_map.clear();
 	}
 
-	if (!IsSavegameVersionBefore(SLV_DEPOT_UNBUNCHING)) {
+	if (!R3RIsConversionSavegameVersionBefore(SLV_DEPOT_UNBUNCHING)) {
 		for (Vehicle *v : Vehicle::IterateFrontOnly()) {
 			if (v->unbunch_state != nullptr) {
 				if (v->unbunch_state->depot_unbunching_last_departure > 0) {
@@ -3813,6 +3816,19 @@ bool AfterLoadGame()
 				}
 			}
 		}
+	}
+
+	/* R3R (round 645): repair unbunch state corrupted by earlier R3R builds whose base
+	 * savegame version made the conversion block above run on native saves. A shifted
+	 * departure timestamp lies far beyond the current state ticks, and the measured
+	 * round trip time then went negative, which tripped the Clamp assertion in
+	 * VehicleEnterDepot(). Reset such state to its defaults. */
+	for (Vehicle *v : Vehicle::IterateFrontOnly()) {
+		if (v->unbunch_state == nullptr) continue;
+		VehicleUnbunchState &ubs = *v->unbunch_state;
+		bool corrupt = ubs.round_trip_time < 0;
+		if (ubs.depot_unbunching_last_departure != INVALID_STATE_TICKS && ubs.depot_unbunching_last_departure > _state_ticks) corrupt = true;
+		if (corrupt) *v->unbunch_state = VehicleUnbunchState();
 	}
 
 	if (SlXvIsFeaturePresent(XSLFI_SPRINGPP, 1, 1)) {
@@ -4091,7 +4107,7 @@ bool AfterLoadGame()
 	}
 
 	/* Use current order time to approximate last loading time */
-	if (IsSavegameVersionBefore(SLV_LAST_LOADING_TICK) && SlXvIsFeatureMissing(XSLFI_LAST_LOADING_TICK)) {
+	if (R3RIsConversionSavegameVersionBefore(SLV_LAST_LOADING_TICK) && SlXvIsFeatureMissing(XSLFI_LAST_LOADING_TICK)) {
 		for (Vehicle *v : Vehicle::Iterate()) {
 			v->last_loading_tick = _state_ticks - v->current_order_time;
 		}
@@ -4105,7 +4121,7 @@ bool AfterLoadGame()
 		}
 	}
 
-	if (!IsSavegameVersionBefore(SLV_MULTITRACK_LEVEL_CROSSINGS)) {
+	if (!R3RIsConversionSavegameVersionBefore(SLV_MULTITRACK_LEVEL_CROSSINGS)) {
 		_settings_game.vehicle.adjacent_crossings = true;
 	} else if (SlXvIsFeatureMissing(XSLFI_ADJACENT_CROSSINGS)) {
 		_settings_game.vehicle.adjacent_crossings = false;
@@ -4226,7 +4242,7 @@ bool AfterLoadGame()
 				order->SetConditionVariable(static_cast<OrderConditionVariable>((uint)order->GetConditionVariable() + 1));
 			}
 		});
-	} else if (!IsSavegameVersionBefore(SLV_DRIVE_BACKWARDS)) {
+	} else if (!R3RIsConversionSavegameVersionBefore(SLV_DRIVE_BACKWARDS)) {
 		IterateAllNonVehicleOrders([&](Order *order) {
 			/* Move upstream OrderConditionVariable::DrivingBackwards from value 8. */
 			if (order->IsType(OT_CONDITIONAL) && to_underlying(order->GetConditionVariable()) == 8) {
@@ -4505,7 +4521,7 @@ bool AfterLoadGame()
 	}
 
 	if (SlXvIsFeatureMissing(XSLFI_MORE_CARGO_AGE)) {
-		_settings_game.economy.payment_algorithm = IsSavegameVersionBefore(SLV_MORE_CARGO_AGE) ? CPA_TRADITIONAL : CPA_MODERN;
+		_settings_game.economy.payment_algorithm = R3RIsConversionSavegameVersionBefore(SLV_MORE_CARGO_AGE) ? CPA_TRADITIONAL : CPA_MODERN;
 	}
 
 	if (SlXvIsFeatureMissing(XSLFI_ROAD_VEH_FLAGS)) {
@@ -4516,7 +4532,7 @@ bool AfterLoadGame()
 		}
 	}
 
-	if (SlXvIsFeatureMissing(XSLFI_AI_START_DATE) && IsSavegameVersionBefore(SLV_AI_START_DATE)) {
+	if (SlXvIsFeatureMissing(XSLFI_AI_START_DATE) && R3RIsConversionSavegameVersionBefore(SLV_AI_START_DATE)) {
 		/* For older savegames, we don't now the actual interval; so set it to the newgame value. */
 		_settings_game.difficulty.competitors_interval = _settings_newgame.difficulty.competitors_interval;
 
@@ -4526,18 +4542,18 @@ bool AfterLoadGame()
 		_new_competitor_timeout.fired = _new_competitor_timeout.period.value == 0;
 	}
 
-	if (SlXvIsFeatureMissing(XSLFI_SAVEGAME_ID) && IsSavegameVersionBefore(SLV_SAVEGAME_ID)) {
+	if (SlXvIsFeatureMissing(XSLFI_SAVEGAME_ID) && R3RIsConversionSavegameVersionBefore(SLV_SAVEGAME_ID)) {
 		GenerateSavegameId();
 	}
 
-	if (IsSavegameVersionBefore(SLV_NEWGRF_LAST_SERVICE) && SlXvIsFeatureMissing(XSLFI_NEWGRF_LAST_SERVICE)) {
+	if (R3RIsConversionSavegameVersionBefore(SLV_NEWGRF_LAST_SERVICE) && SlXvIsFeatureMissing(XSLFI_NEWGRF_LAST_SERVICE)) {
 		/* Set service date provided to NewGRF. */
 		for (Vehicle *v : Vehicle::Iterate()) {
 			v->date_of_last_service_newgrf = ToCalTimeCast(v->date_of_last_service);
 		}
 	}
 
-	if (IsSavegameVersionBefore(SLV_SHIP_ACCELERATION) && SlXvIsFeatureMissing(XSLFI_SHIP_ACCELERATION)) {
+	if (R3RIsConversionSavegameVersionBefore(SLV_SHIP_ACCELERATION) && SlXvIsFeatureMissing(XSLFI_SHIP_ACCELERATION)) {
 		/* NewGRF acceleration information was added to ships. */
 		for (Ship *s : Ship::Iterate()) {
 			if (s->acceleration == 0) s->acceleration = ShipVehInfo(s->engine_type)->acceleration;
@@ -4550,15 +4566,15 @@ bool AfterLoadGame()
 		}
 	}
 
-	if (IsSavegameVersionBefore(SLV_SCRIPT_RANDOMIZER) && SlXvIsFeatureMissing(XSLFI_SCRIPT_RANDOMIZER)) {
+	if (R3RIsConversionSavegameVersionBefore(SLV_SCRIPT_RANDOMIZER) && SlXvIsFeatureMissing(XSLFI_SCRIPT_RANDOMIZER)) {
 		ScriptObject::InitializeRandomizers();
 	}
 
-	if (IsSavegameVersionBeforeOrAt(SLV_MULTITRACK_LEVEL_CROSSINGS) && SlXvIsFeatureMissing(XSLFI_AUX_TILE_LOOP)) {
+	if (R3RIsConversionSavegameVersionBeforeOrAt(SLV_MULTITRACK_LEVEL_CROSSINGS) && SlXvIsFeatureMissing(XSLFI_AUX_TILE_LOOP)) {
 		_settings_game.construction.flood_from_edges = false;
 	}
 
-	if ((!IsSavegameVersionBefore(SLV_INCREASE_HOUSE_LIMIT) && IsSavegameVersionBeforeOrAt(SLV_SCRIPT_SAVE_INSTANCES)) ||
+	if ((!R3RIsConversionSavegameVersionBefore(SLV_INCREASE_HOUSE_LIMIT) && R3RIsConversionSavegameVersionBeforeOrAt(SLV_SCRIPT_SAVE_INSTANCES)) ||
 			((SlXvGetUpstreamVersion() == SLV_FIX_SCC_ENCODED_NEGATIVE || SlXvGetUpstreamVersion() == SLV_ORDERS_OWNED_BY_ORDERLIST) && SlXvIsFeatureMissing(XSLFI_PR_13745_APPLIED))) {
 		/* Between these two versions (actually from f8b1e303 to 77236258) EngineFlags had an off-by-one. Depending
 		 * on when the save was started, this may or may not affect existing engines. Here we try to detect invalid flags
@@ -4578,14 +4594,14 @@ bool AfterLoadGame()
 		_settings_game.station.truncate_cargo = true;
 	}
 
-	if (!IsSavegameVersionBefore(SLV_INDUSTRY_ACCEPTED_HISTORY)) {
+	if (!R3RIsConversionSavegameVersionBefore(SLV_INDUSTRY_ACCEPTED_HISTORY)) {
 		uint8_t accumulated_wait_count = EconTime::CurDay() - 1;
 		for (Industry *i : Industry::Iterate()) {
 			i->accumulated_wait_count = accumulated_wait_count;
 		}
 	}
 
-	if (!IsSavegameVersionBefore(SLV_ENGINE_MULTI_RAILTYPE)) {
+	if (!R3RIsConversionSavegameVersionBefore(SLV_ENGINE_MULTI_RAILTYPE)) {
 		_settings_game.construction.map_edge_mode = _settings_game.construction.freeform_edges ? MapEdgeMode::Normal : MapEdgeMode::InfiniteWater;
 	}
 
@@ -4603,7 +4619,7 @@ bool AfterLoadGame()
 		}
 	}
 
-	if (!IsSavegameVersionBefore(SLV_STATIONS_UNDER_BRIDGES) && IsSavegameVersionBeforeOrAt(SLV_DRIVE_BACKWARDS)) {
+	if (!R3RIsConversionSavegameVersionBefore(SLV_STATIONS_UNDER_BRIDGES) && R3RIsConversionSavegameVersionBeforeOrAt(SLV_DRIVE_BACKWARDS)) {
 		/* Default waypoints were built with an incorrect layout that prevents building bridges over them. */
 		for (TileIndex tile(0); tile < map_size; tile++) {
 			if (!IsRailWaypointTile(tile)) continue; // Not a waypoint.
@@ -4619,7 +4635,7 @@ bool AfterLoadGame()
 	/* Update free group numbers data for each company, required regardless of savegame version. */
 	for (Group *g : Group::Iterate()) {
 		Company *c = Company::Get(g->owner);
-		if (IsSavegameVersionBefore(SLV_GROUP_NUMBERS) && SlXvIsFeatureMissing(XSLFI_GROUP_NUMBERS)) {
+		if (R3RIsConversionSavegameVersionBefore(SLV_GROUP_NUMBERS) && SlXvIsFeatureMissing(XSLFI_GROUP_NUMBERS)) {
 			/* Use the index as group number when converting old savegames. */
 			g->number = c->freegroups.UseID(g->index.base());
 		} else {

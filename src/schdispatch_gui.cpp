@@ -49,6 +49,8 @@
 
 #include "safeguards.h"
 
+extern Owner R3RGetChainControlOwner(const Vehicle *v);
+
 enum SchdispatchWidgets : WidgetID {
 	WID_SCHDISPATCH_CAPTION,         ///< Caption of window.
 	WID_SCHDISPATCH_RENAME,          ///< Rename button.
@@ -279,7 +281,7 @@ struct SchdispatchWindow : GeneralVehicleWindow {
 		this->vscroll = this->GetScrollbar(WID_SCHDISPATCH_V_SCROLL);
 		this->FinishInitNested(window_number);
 
-		this->owner = this->vehicle->owner;
+		this->owner = R3RGetChainControlOwner(this->vehicle);
 		this->AutoSelectSchedule();
 	}
 
@@ -419,7 +421,7 @@ struct SchdispatchWindow : GeneralVehicleWindow {
 		const Vehicle *v = this->vehicle;
 
 		const bool unviewable = (v->GetEffectiveOrders() == nullptr) || !this->TimeUnitsUsable();
-		const bool uneditable = (v->GetEffectiveOrders() == nullptr) || (v->owner != _local_company);
+		const bool uneditable = (v->GetEffectiveOrders() == nullptr) || (R3RGetChainControlOwner(v) != _local_company);
 		const bool unusable = unviewable || uneditable;
 
 		this->SetWidgetDisabledState(WID_SCHDISPATCH_ENABLED, uneditable || (!v->vehicle_flags.Test(VehicleFlag::ScheduledDispatch) && (unviewable || v->vehicle_flags.Test(VehicleFlag::TimetableSeparation) || v->HasUnbunchingOrder())));

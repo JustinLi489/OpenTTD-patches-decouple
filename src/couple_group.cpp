@@ -844,6 +844,27 @@ bool R3RIsFrozenForeignSegment(const Vehicle *v, Owner company)
 	return R3RChainSpansCompanies(v, company);
 }
 
+bool R3RChainSpansAnyCompanies(const Vehicle *v)
+{
+	if (v == nullptr) return false;
+	const Vehicle *const head = v->First();
+	const Owner first_owner = head->owner;
+	for (const Vehicle *t = head; t != nullptr; t = t->Next()) {
+		if (t->owner != first_owner) return true;
+	}
+	return false;
+}
+
+Owner R3RGetChainControlOwner(const Vehicle *v)
+{
+	if (v == nullptr) return INVALID_OWNER;
+	const Train *ctrl = nullptr;
+	if (v->type == VehicleType::Train && R3RGetChainScheduleOwner(Train::From(v), &ctrl, nullptr, nullptr) && ctrl != nullptr) {
+		return ctrl->owner;
+	}
+	return v->First()->owner;
+}
+
 uint R3RCountSegmentsInCoupleGroup(CoupleGroupID group)
 {
 	const CoupleGroupMask bit = R3RCoupleGroupBit(group);

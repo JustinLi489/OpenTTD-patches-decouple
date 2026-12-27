@@ -55,6 +55,8 @@
 
 #include "safeguards.h"
 
+extern Owner R3RGetChainControlOwner(const Vehicle *v);
+
 enum CargoTypeOrdersWindowVariant {
 	CTOWV_LOAD   = 0,
 	CTOWV_UNLOAD = 1,
@@ -2194,10 +2196,10 @@ private:
 		return ol != nullptr ? ol->GetOrderAt(index) : nullptr;
 	}
 
-	/** R3R: company the shown schedule belongs to (vehicle owner, or the schedule's recorded owner). */
+	/** R3R: company the shown schedule belongs to (control segment owner, or the schedule's recorded owner). */
 	CompanyID GetOrderListCompany() const
 	{
-		if (this->host.veh != nullptr) return this->host.veh->owner;
+		if (this->host.veh != nullptr) return R3RGetChainControlOwner(this->host.veh);
 		return this->host.company;
 	}
 
@@ -2669,7 +2671,7 @@ private:
 		if (r3r_head->IsR3RFollower()) {
 			Command<Commands::ExitR3RSchedule>::Post(STR_ERROR_CAN_T_DO_THIS, r3r_head->index.base());
 		} else {
-			ShowR3RScheduleWindow(r3r_head->owner, r3r_head->index);
+			ShowR3RScheduleWindow(R3RGetChainControlOwner(r3r_head), r3r_head->index);
 		}
 		this->UpdateButtonState();
 	}
@@ -2757,7 +2759,8 @@ public:
 		this->current_aux_planes.fill(SZSP_NONE);
 		this->current_value_plane = DP_COND_VALUE_NUMBER;
 		this->current_mgmt_plane = this->GetOrderManagementPlane();
-		if (v->owner == _local_company) {
+		const CompanyID r3r_schedule_owner = R3RGetChainControlOwner(v);
+		if (r3r_schedule_owner == _local_company) {
 			auto setup_plane = [&](WidgetID id, int current, bool independent) {
 				NWidgetStacked *sel = this->GetWidget<NWidgetStacked>(id);
 				sel->independent_planes = independent;
@@ -2771,18 +2774,18 @@ public:
 		}
 		this->FinishInitNested(v->index);
 
-		this->owner = v->owner;
+		this->owner = r3r_schedule_owner;
 
 		/* R3R: stage 1 -- fill the host abstraction. When a vehicle is bound its
 		 * order list is left null on purpose: GetOrders() queries the effective
 		 * list dynamically so borrowed control keeps working. */
 		this->host.veh = v;
-		this->host.company = v->owner;
+		this->host.company = r3r_schedule_owner;
 		this->host.vtype = v->type;
 
 		this->UpdateAutoRefitState();
 
-		if (_settings_client.gui.quick_goto && v->owner == _local_company) {
+		if (_settings_client.gui.quick_goto && r3r_schedule_owner == _local_company) {
 			/* If there are less than 2 station, make Go To active. */
 			int station_orders = 0;
 			for (const Order *order : v->Orders()) {
@@ -2958,7 +2961,7 @@ public:
 
 	void UpdateButtonState()
 	{
-		if (this->vehicle->owner != _local_company) {
+		if (this->GetOrderListCompany() != _local_company) {
 			this->GetWidget<NWidgetStacked>(WID_O_SEL_OCCUPANCY)->SetDisplayedPlane(IsWidgetLowered(WID_O_OCCUPANCY_TOGGLE) ? 0 : SZSP_NONE);
 			return; // No buttons are displayed with competitor order windows.
 		}
@@ -3475,7 +3478,7 @@ public:
 
 	void OnPaint() override
 	{
-		if (this->vehicle->owner != _local_company) {
+		if (this->GetOrderListCompany() != _local_company) {
 			this->selected_order = -1; // Disable selection any selected row at a competitor order window.
 		} else {
 			this->SetWidgetLoweredState(WID_O_GOTO, this->goto_type != OPOS_NONE && this->goto_type != OPOS_COND_VIA
@@ -3551,7 +3554,7 @@ public:
 			/* R3R (第 581 轮): pass the order list so the "提前配对" suffixes can be drawn on
 			 * the coupling order and on its anchor. */
 			DrawOrderString(this->vehicle, order, i, y, i == this->selected_order, false, ir.left, middle, ir.right,
-					this->vehicle->type, this->vehicle->GetEffectiveOrders(), this->vehicle->owner);
+					this->vehicle->type, this->vehicle->GetEffectiveOrders(), this->GetOrderListCompany());
 			y += line_height;
 
 			i++;
@@ -3931,7 +3934,7 @@ public:
 
 				const bool was_selected = (sel == this->selected_order);
 
-				if (sel == INVALID_VEH_ORDER_ID || this->vehicle->owner != _local_company) {
+				if (sel == INVALID_VEH_ORDER_ID || this->GetOrderListCompany() != _local_company) {
 					/* Deselect clicked order */
 					this->selected_order = -1;
 					this->UpdateButtonState();
@@ -3991,7 +3994,7 @@ public:
 					this->UpdateButtonState();
 				}
 
-				if (this->vehicle->owner == _local_company) {
+				if (this->GetOrderListCompany() == _local_company) {
 					/* Activate drag and drop */
 					this->drag_selected = was_selected;
 					this->drag_start_pt = pt;
@@ -4224,7 +4227,7 @@ public:
 
 			case WID_O_COUPLE_TEMP_GROUP: { // R3R (KI-170): choose the couple group joined while the order runs
 				int selected;
-				DropDownList list = CoupleTempGroupDropDownList(this->GetOrder(this->OrderGetSel()), this->vehicle->owner, selected);
+				DropDownList list = CoupleTempGroupDropDownList(this->GetOrder(this->OrderGetSel()), this->GetOrderListCompany(), selected);
 				ShowDropDownList(this, std::move(list), selected, WID_O_COUPLE_TEMP_GROUP, 0, {}, DDSF_SHARED);
 				break;
 			}
@@ -4263,7 +4266,7 @@ public:
 				int selected;
 				const Order *order = this->GetOrder(this->OrderGetSel());
 				TraceRestrictSlotID value{order->GetXDataLow()};
-				DropDownList list = GetSlotDropDownList(this->vehicle->owner, value, selected, this->vehicle->type, order->GetConditionVariable() == OrderConditionVariable::SlotOccupancy);
+				DropDownList list = GetSlotDropDownList(this->GetOrderListCompany(), value, selected, this->vehicle->type, order->GetConditionVariable() == OrderConditionVariable::SlotOccupancy);
 				if (!list.empty()) ShowDropDownList(this, std::move(list), selected, WID_O_COND_SLOT, 0, DropDownOptions{}, DDSF_SHARED);
 				break;
 			}
@@ -4272,7 +4275,7 @@ public:
 				int selected;
 				const Order *order = this->GetOrder(this->OrderGetSel());
 				TraceRestrictSlotGroupID value{order->GetXDataLow()};
-				DropDownList list = GetSlotGroupDropDownList(this->vehicle->owner, value, selected, this->vehicle->type);
+				DropDownList list = GetSlotGroupDropDownList(this->GetOrderListCompany(), value, selected, this->vehicle->type);
 				if (!list.empty()) ShowDropDownList(this, std::move(list), selected, WID_O_COND_SLOT_GROUP, 0, DropDownOptions{}, DDSF_SHARED);
 				break;
 			}
@@ -4280,7 +4283,7 @@ public:
 			case WID_O_COND_COUNTER: {
 				int selected;
 				TraceRestrictCounterID value{this->GetOrder(this->OrderGetSel())->GetXDataHigh()};
-				DropDownList list = GetCounterDropDownList(this->vehicle->owner, value, selected);
+				DropDownList list = GetCounterDropDownList(this->GetOrderListCompany(), value, selected);
 				if (!list.empty()) ShowDropDownList(this, std::move(list), selected, WID_O_COND_COUNTER, 0, DropDownOptions{}, DDSF_SHARED);
 				break;
 			}
@@ -4580,14 +4583,14 @@ public:
 				if (o->IsType(OT_SLOT_GROUP)) {
 					int selected;
 					TraceRestrictSlotGroupID value = this->GetOrder(this->OrderGetSel())->GetDestination().ToSlotGroupID();
-					DropDownList list = GetSlotGroupDropDownList(this->vehicle->owner, value, selected, this->vehicle->type);
+					DropDownList list = GetSlotGroupDropDownList(this->GetOrderListCompany(), value, selected, this->vehicle->type);
 					if (!list.empty()) ShowDropDownList(this, std::move(list), selected, WID_O_SLOT, 0, DropDownOptions{}, DDSF_SHARED);
 					break;
 				}
 
 				int selected;
 				TraceRestrictSlotID value = this->GetOrder(this->OrderGetSel())->GetDestination().ToSlotID();
-				DropDownList list = GetSlotDropDownList(this->vehicle->owner, value, selected, this->vehicle->type, false);
+				DropDownList list = GetSlotDropDownList(this->GetOrderListCompany(), value, selected, this->vehicle->type, false);
 				if (!list.empty()) ShowDropDownList(this, std::move(list), selected, WID_O_SLOT, 0, DropDownOptions{}, DDSF_SHARED);
 				break;
 			}
@@ -4605,7 +4608,7 @@ public:
 			case WID_O_CHANGE_COUNTER: {
 				int selected;
 				TraceRestrictCounterID value = this->GetOrder(this->OrderGetSel())->GetDestination().ToCounterID();
-				DropDownList list = GetCounterDropDownList(this->vehicle->owner, value, selected);
+				DropDownList list = GetCounterDropDownList(this->GetOrderListCompany(), value, selected);
 				if (!list.empty()) ShowDropDownList(this, std::move(list), selected, WID_O_CHANGE_COUNTER, 0, DropDownOptions{}, DDSF_SHARED);
 				break;
 			}
@@ -5118,7 +5121,7 @@ public:
 
 	EventState OnHotkey(int hotkey) override
 	{
-		if (this->vehicle->owner != _local_company) return EventState::NotHandled;
+		if (this->GetOrderListCompany() != _local_company) return EventState::NotHandled;
 
 		switch (hotkey) {
 			case OHK_SKIP:           this->OrderClick_Skip(); break;
@@ -5347,7 +5350,7 @@ public:
 	{
 		switch (widget) {
 			case WID_O_SHARED_ORDER_LIST: {
-				if (this->vehicle->owner == _local_company) {
+				if (this->GetOrderListCompany() == _local_company) {
 					GuiShowTooltips(this, GetEncodedString(STR_ORDERS_VEH_WITH_SHARED_ORDERS_LIST_TOOLTIP_EXTRA, STR_ORDERS_VEH_WITH_SHARED_ORDERS_LIST_TOOLTIP), close_cond);
 					return true;
 				}
@@ -5837,7 +5840,7 @@ void ShowOrdersWindow(const Vehicle *v)
 	 * in crashed due to missing widget.
 	 * TODO Rewrite the order GUI to not use different WindowDescs.
 	 */
-	if (v->owner != _local_company) {
+	if (R3RGetChainControlOwner(v) != _local_company) {
 		new OrdersWindow(_other_orders_desc, v);
 	} else {
 		new OrdersWindow(v->IsGroundVehicle() ? _orders_train_desc : _orders_desc, v);

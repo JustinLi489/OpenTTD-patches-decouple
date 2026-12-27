@@ -48,6 +48,8 @@
 
 #include "safeguards.h"
 
+extern Owner R3RGetChainControlOwner(const Vehicle *v);
+
 /**
  * R3R (第 419 轮): open the picker which assigns \a schedule to one of our trains.
  *
@@ -175,7 +177,7 @@ private:
 		/* The target train may have been sold in the meantime. It is only used to mark
 		 * the schedule it runs, so no replacement train is picked any more. */
 		const Vehicle *const t = Vehicle::GetIfValid(this->target);
-		if (t == nullptr || t->owner != this->company || t->type != VehicleType::Train || !t->IsPrimaryVehicle()) {
+		if (t == nullptr || t->type != VehicleType::Train || !t->IsPrimaryVehicle() || R3RGetChainControlOwner(t) != this->company) {
 			this->target = VehicleID::Invalid();
 		}
 	}
@@ -544,7 +546,7 @@ private:
 		this->rows.clear();
 		for (Vehicle *v : Vehicle::Iterate()) {
 			if (v->type != VehicleType::Train) continue;
-			if (v->owner != this->company) continue;
+			if (R3RGetChainControlOwner(v) != this->company) continue;
 			/* Only the head of a train owns the schedule pointer, see CmdR3RAssignSchedule. */
 			if (!v->IsPrimaryVehicle()) continue;
 			this->rows.push_back(v->index);

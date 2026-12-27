@@ -86,6 +86,19 @@ bool R3RMarketListingIsBuyable(const MarketListing *m, CompanyID buyer)
 	return R3RMarketVehicleCanList(v, m->seller);
 }
 
+/**
+ * R3R (round 647): is this vehicle chain currently put up for sale on the
+ * second-hand market? A listed vehicle must not be started (or otherwise
+ * driven) by the seller while the listing is live.
+ */
+bool R3RMarketIsVehicleListed(VehicleID vehicle)
+{
+	for (const MarketListing *m : MarketListing::Iterate()) {
+		if (m->vehicle == vehicle && R3RMarketListingDisplayable(m)) return true;
+	}
+	return false;
+}
+
 void R3RMarketPruneInvalid()
 {
 	std::vector<MarketListingID> dead;

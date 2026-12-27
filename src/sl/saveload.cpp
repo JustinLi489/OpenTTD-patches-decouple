@@ -111,6 +111,9 @@ extern bool _sl_maybe_springpp;
 extern bool _sl_maybe_chillpp;
 extern bool _sl_upstream_mode;
 
+bool R3RIsConversionSavegameVersionBefore(SaveLoadVersion major);
+bool R3RIsConversionSavegameVersionBeforeOrAt(SaveLoadVersion major);
+
 [[noreturn]] void SlErrorCorruptWithChunk(std::string_view msg);
 
 namespace upstream_sl {
@@ -1280,7 +1283,7 @@ void SlString(void *ptr, size_t length, VarType conv)
 		}
 		case SaveLoadAction::LoadCheck:
 		case SaveLoadAction::Load: {
-			if (conv.flags.Test(SLF_ALLOW_CONTROL) && IsSavegameVersionBefore(SLV_ENCODED_STRING_FORMAT) && SlXvIsFeatureMissing(XSLFI_ENCODED_STRING_FORMAT) && conv.mem != SLE_VAR_NULL) {
+			if (conv.flags.Test(SLF_ALLOW_CONTROL) && R3RIsConversionSavegameVersionBefore(SLV_ENCODED_STRING_FORMAT) && SlXvIsFeatureMissing(XSLFI_ENCODED_STRING_FORMAT) && conv.mem != SLE_VAR_NULL) {
 				/* Use std::string load path */
 				std::string buffer;
 				SlStdString(&buffer, conv);
@@ -1366,10 +1369,10 @@ void SlStdStringGeneric(std::string *ptr, VarType conv)
 			StringValidationSettings settings = StringValidationSetting::ReplaceWithQuestionMark;
 			if (conv.flags.Test(SLF_ALLOW_CONTROL)) {
 				settings.Set(StringValidationSetting::AllowControlCode);
-				if (IsSavegameVersionBefore(SLV_ENCODED_STRING_FORMAT) && SlXvIsFeatureMissing(XSLFI_ENCODED_STRING_FORMAT)) {
+				if (R3RIsConversionSavegameVersionBefore(SLV_ENCODED_STRING_FORMAT) && SlXvIsFeatureMissing(XSLFI_ENCODED_STRING_FORMAT)) {
 					upstream_sl::FixSCCEncoded(str, IsSavegameVersionBefore(SLV_169));
 				}
-				if (IsSavegameVersionBefore(SLV_FIX_SCC_ENCODED_NEGATIVE) && SlXvIsFeatureMissing(XSLFI_ENCODED_STRING_FORMAT, 2)) {
+				if (R3RIsConversionSavegameVersionBefore(SLV_FIX_SCC_ENCODED_NEGATIVE) && SlXvIsFeatureMissing(XSLFI_ENCODED_STRING_FORMAT, 2)) {
 					upstream_sl::FixSCCEncodedNegative(str);
 				}
 			}
@@ -4742,6 +4745,35 @@ bool SaveLoadFileTypeIsScenario()
 void SlUnreachablePlaceholder()
 {
 	NOT_REACHED();
+}
+
+/**
+ * R3R (round 645): version predicate for conversions that are gated on upstream
+ * (vanilla/merged) savegame versions.
+ *
+ * Upstream JGRPP keeps SAVEGAME_VERSION at SLV_CUSTOM_SUBSIDY_DURATION (292) for
+ * JGRPP extended savegames and records the merged upstream version separately in
+ * SLXI. Upstream-version-gated conversion blocks therefore rely on
+ * IsSavegameVersionBefore() returning true for every upstream version above 292
+ * when loading a JGRPP native save. R3R uses its own base versions in the
+ * SLV_R3R_ARTIC_OVERRIDE.. range, so plain IsSavegameVersionBefore() evaluates
+ * those conversions the other way round and re-runs them on every load.
+ *
+ * Map R3R native extended saves back to the upstream JGRPP base version when
+ * evaluating such conversion predicates. Table field gating uses _sl_version
+ * directly (via SlIsObjectValidInSavegame), so R3R field serialisation is
+ * unaffected.
+ */
+bool R3RIsConversionSavegameVersionBefore(SaveLoadVersion major)
+{
+	if (_sl_is_ext_version && _sl_version >= SLV_R3R_ARTIC_OVERRIDE) return SLV_CUSTOM_SUBSIDY_DURATION < major;
+	return IsSavegameVersionBefore(major);
+}
+
+bool R3RIsConversionSavegameVersionBeforeOrAt(SaveLoadVersion major)
+{
+	if (_sl_is_ext_version && _sl_version >= SLV_R3R_ARTIC_OVERRIDE) return SLV_CUSTOM_SUBSIDY_DURATION <= major;
+	return IsSavegameVersionBeforeOrAt(major);
 }
 
 SaveLoadVersion SlExecWithSlVersionStart(SaveLoadVersion use_version)

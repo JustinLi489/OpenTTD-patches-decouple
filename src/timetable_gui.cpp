@@ -40,6 +40,8 @@
 
 #include "safeguards.h"
 
+extern Owner R3RGetChainControlOwner(const Vehicle *v);
+
 enum TimetableArrivalDepartureFlags {
 	TADF_ARRIVAL_PREDICTED,
 	TADF_DEPARTURE_PREDICTED,
@@ -455,7 +457,7 @@ struct TimetableWindow : GeneralVehicleWindow {
 		this->UpdateSelectionStates();
 		this->FinishInitNested(window_number);
 
-		this->owner = this->vehicle->owner;
+		this->owner = R3RGetChainControlOwner(this->vehicle);
 	}
 
 	void Close(int data = 0) override
@@ -629,7 +631,7 @@ struct TimetableWindow : GeneralVehicleWindow {
 
 		this->vscroll->SetCount(order_count * 2);
 
-		if (v->owner == _local_company) {
+		if (R3RGetChainControlOwner(v) == _local_company) {
 			bool disable = true;
 			bool disable_time = true;
 			bool wait_lockable = false;
@@ -761,7 +763,7 @@ struct TimetableWindow : GeneralVehicleWindow {
 				return true;
 			}
 			case WID_VT_SHARED_ORDER_LIST: {
-				if (this->vehicle->owner == _local_company) {
+				if (R3RGetChainControlOwner(this->vehicle) == _local_company) {
 					GuiShowTooltips(this, GetEncodedString(STR_ORDERS_VEH_WITH_SHARED_ORDERS_LIST_TOOLTIP_EXTRA, STR_ORDERS_VEH_WITH_SHARED_ORDERS_LIST_TOOLTIP), close_cond);
 					return true;
 				}
@@ -1315,7 +1317,7 @@ struct TimetableWindow : GeneralVehicleWindow {
 	{
 		this->GetWidget<NWidgetStacked>(WID_VT_ARRIVAL_DEPARTURE_SELECTION)->SetDisplayedPlane(_settings_client.gui.timetable_arrival_departure ? 0 : SZSP_NONE);
 		this->GetWidget<NWidgetStacked>(WID_VT_EXPECTED_SELECTION)->SetDisplayedPlane(_settings_client.gui.timetable_arrival_departure ? 0 : 1);
-		this->GetWidget<NWidgetStacked>(WID_VT_SEL_SHARED)->SetDisplayedPlane(this->vehicle->owner == _local_company && _ctrl_pressed ? 1 : 0);
+		this->GetWidget<NWidgetStacked>(WID_VT_SEL_SHARED)->SetDisplayedPlane(R3RGetChainControlOwner(this->vehicle) == _local_company && _ctrl_pressed ? 1 : 0);
 	}
 
 	const Vehicle *GetVehicle()

@@ -79,8 +79,12 @@
 #include "table/strings.h"
 
 #include <algorithm>
+#include <limits>
 
 #include "safeguards.h"
+
+extern Owner R3RGetChainControlOwner(const Vehicle *v);
+extern bool R3RChainSpansAnyCompanies(const Vehicle *v);
 
 /** @{
  * Number of bits in the hash to use from each vehicle coord. */
@@ -2894,12 +2898,15 @@ void VehicleEnterDepot(Vehicle *v)
 		if (v->current_order.GetDepotActionType() & ODATFB_UNBUNCH && v->unbunch_state != nullptr && v->unbunch_state->depot_unbunching_last_departure != INVALID_STATE_TICKS) {
 			Ticks measured_round_trip = (_state_ticks - v->unbunch_state->depot_unbunching_last_departure).AsTicks();
 			Ticks &rtt = v->unbunch_state->round_trip_time;
-			if (rtt == 0) {
-				/* This might be our first round trip. */
-				rtt = measured_round_trip;
-			} else {
+			if (rtt <= 0) {
+				/* R3R (round 645): treat a missing or corrupt round trip time as the first
+				 * measurement; a negative value would make the Clamp bounds below inverted. */
+				rtt = std::max<Ticks>(measured_round_trip, 0);
+			} else if (measured_round_trip > 0) {
 				/* If we have a previous trip, smooth the effects of outlier trip calculations caused by jams or other interference. */
-				rtt = Clamp(measured_round_trip, (rtt / 2), ClampTo<Ticks>(rtt * 2));
+				const int64_t max_rtt = static_cast<int64_t>(rtt) * 2;
+				const Ticks clamp_max = (max_rtt > std::numeric_limits<Ticks>::max()) ? std::numeric_limits<Ticks>::max() : static_cast<Ticks>(max_rtt);
+				rtt = Clamp(measured_round_trip, (rtt / 2), clamp_max);
 			}
 		}
 
@@ -4244,7 +4251,10 @@ bool Vehicle::IsWaitingForUnbunching() const
  */
 CommandCost Vehicle::SendToDepot(DoCommandFlags flags, DepotCommandFlags command, TileIndex specific_depot)
 {
-	CommandCost ret = CheckOwnership(this->owner);
+	/* R3R (round 647): sending a mixed-company train to the depot is a control action
+	 * of the chain's control segment owner. Single-company vehicles are unchanged. */
+	const Owner r3r_owner_to_check = R3RChainSpansAnyCompanies(this) ? R3RGetChainControlOwner(this) : this->owner;
+	CommandCost ret = CheckOwnership(r3r_owner_to_check);
 	if (ret.Failed()) return ret;
 
 	if (this->vehstatus.Test(VehState::Crashed)) return CMD_ERROR;

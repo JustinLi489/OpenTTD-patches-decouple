@@ -456,8 +456,14 @@ struct OrderVectorStructHandlerBase : public SaveLoadStructHandler {
 	void LoadOrders(std::vector<Order> &orders) const
 	{
 		orders.resize(SlGetStructListLength(UINT32_MAX));
+		const bool old_encoding = SlXvIsFeatureMissing(XSLFI_R3R_ORDER_TYPE_ENC);
 		for (Order &order : orders) {
 			SlObjectLoadFiltered(&order, this->GetLoadDescription());
+			/* R3R (round 647): also migrate orders stored in ORDL's order_vector
+			 * (and OrderBackup's copy). Previously only the legacy ORDR chunk
+			 * called this, so old R3R savegames loaded through ORDL kept raw
+			 * 0x10/0x11 order type bytes and crashed DrawOrderString. */
+			order.R3RMigrateOldTypeEncoding(old_encoding);
 		}
 	}
 };

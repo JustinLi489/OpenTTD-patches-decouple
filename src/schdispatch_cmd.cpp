@@ -29,6 +29,8 @@
 
 #include "safeguards.h"
 
+extern Owner R3RGetChainControlOwner(const Vehicle *v);
+
 /**
  * R3R (AUD-390-4): apply a scheduled dispatch operation to every vehicle which
  * actually drives the same order list as \a v_start.
@@ -68,7 +70,7 @@ CommandCost CmdSchDispatchSetEnabled(DoCommandFlags flags, VehicleID veh, bool e
 	Vehicle *v = Vehicle::GetIfValid(veh);
 	if (v == nullptr || !IsCompanyBuildableVehicleType(v) || !v->IsPrimaryVehicle()) return CMD_ERROR;
 
-	CommandCost ret = CheckOwnership(v->owner);
+	CommandCost ret = CheckOwnership(R3RGetChainControlOwner(v));
 	if (ret.Failed()) return ret;
 
 	if (enable && (v->vehicle_flags.Test(VehicleFlag::TimetableSeparation) || v->HasUnbunchingOrder())) return CommandCost(STR_ERROR_SEPARATION_MUTUALLY_EXCLUSIVE);
@@ -101,7 +103,7 @@ CommandCost CmdSchDispatchAdd(DoCommandFlags flags, VehicleID veh, uint32_t sche
 	if (v == nullptr || !IsCompanyBuildableVehicleType(v) || !v->IsPrimaryVehicle()) return CMD_ERROR;
 	if ((slot_flags & DispatchSlot::PERMITTED_FLAG_MASK) != slot_flags) return CMD_ERROR;
 
-	CommandCost ret = CheckOwnership(v->owner);
+	CommandCost ret = CheckOwnership(R3RGetChainControlOwner(v));
 	if (ret.Failed()) return ret;
 
 	if (v->GetEffectiveOrders() == nullptr) return CMD_ERROR;
@@ -142,7 +144,7 @@ CommandCost CmdSchDispatchRemove(DoCommandFlags flags, VehicleID veh, uint32_t s
 	Vehicle *v = Vehicle::GetIfValid(veh);
 	if (v == nullptr || !IsCompanyBuildableVehicleType(v) || !v->IsPrimaryVehicle()) return CMD_ERROR;
 
-	CommandCost ret = CheckOwnership(v->owner);
+	CommandCost ret = CheckOwnership(R3RGetChainControlOwner(v));
 	if (ret.Failed()) return ret;
 
 	if (v->GetEffectiveOrders() == nullptr) return CMD_ERROR;
@@ -171,7 +173,7 @@ CommandCost CmdSchDispatchSetDuration(DoCommandFlags flags, VehicleID veh, uint3
 	Vehicle *v = Vehicle::GetIfValid(veh);
 	if (v == nullptr || !IsCompanyBuildableVehicleType(v) || !v->IsPrimaryVehicle() || duration == 0) return CMD_ERROR;
 
-	CommandCost ret = CheckOwnership(v->owner);
+	CommandCost ret = CheckOwnership(R3RGetChainControlOwner(v));
 	if (ret.Failed()) return ret;
 
 	if (v->GetEffectiveOrders() == nullptr) return CMD_ERROR;
@@ -202,7 +204,7 @@ CommandCost CmdSchDispatchSetStartDate(DoCommandFlags flags, VehicleID veh, uint
 	Vehicle *v = Vehicle::GetIfValid(veh);
 	if (v == nullptr || !IsCompanyBuildableVehicleType(v) || !v->IsPrimaryVehicle()) return CMD_ERROR;
 
-	CommandCost ret = CheckOwnership(v->owner);
+	CommandCost ret = CheckOwnership(R3RGetChainControlOwner(v));
 	if (ret.Failed()) return ret;
 
 	if (v->GetEffectiveOrders() == nullptr) return CMD_ERROR;
@@ -233,7 +235,7 @@ CommandCost CmdSchDispatchSetDelay(DoCommandFlags flags, VehicleID veh, uint32_t
 	Vehicle *v = Vehicle::GetIfValid(veh);
 	if (v == nullptr || !IsCompanyBuildableVehicleType(v) || !v->IsPrimaryVehicle()) return CMD_ERROR;
 
-	CommandCost ret = CheckOwnership(v->owner);
+	CommandCost ret = CheckOwnership(R3RGetChainControlOwner(v));
 	if (ret.Failed()) return ret;
 
 	if (v->GetEffectiveOrders() == nullptr) return CMD_ERROR;
@@ -262,7 +264,7 @@ CommandCost CmdSchDispatchSetReuseSlots(DoCommandFlags flags, VehicleID veh, uin
 	Vehicle *v = Vehicle::GetIfValid(veh);
 	if (v == nullptr || !IsCompanyBuildableVehicleType(v) || !v->IsPrimaryVehicle()) return CMD_ERROR;
 
-	CommandCost ret = CheckOwnership(v->owner);
+	CommandCost ret = CheckOwnership(R3RGetChainControlOwner(v));
 	if (ret.Failed()) return ret;
 
 	if (v->GetEffectiveOrders() == nullptr) return CMD_ERROR;
@@ -295,7 +297,7 @@ CommandCost CmdSchDispatchResetLastDispatch(DoCommandFlags flags, VehicleID veh,
 	Vehicle *v = Vehicle::GetIfValid(veh);
 	if (v == nullptr || !IsCompanyBuildableVehicleType(v) || !v->IsPrimaryVehicle()) return CMD_ERROR;
 
-	CommandCost ret = CheckOwnership(v->owner);
+	CommandCost ret = CheckOwnership(R3RGetChainControlOwner(v));
 	if (ret.Failed()) return ret;
 
 	if (v->GetEffectiveOrders() == nullptr) return CMD_ERROR;
@@ -324,7 +326,7 @@ CommandCost CmdSchDispatchSetLastDispatch(DoCommandFlags flags, VehicleID veh, u
 	Vehicle *v = Vehicle::GetIfValid(veh);
 	if (v == nullptr || !IsCompanyBuildableVehicleType(v) || !v->IsPrimaryVehicle()) return CMD_ERROR;
 
-	CommandCost ret = CheckOwnership(v->owner);
+	CommandCost ret = CheckOwnership(R3RGetChainControlOwner(v));
 	if (ret.Failed()) return ret;
 
 	if (v->orders == nullptr) return CMD_ERROR;
@@ -356,7 +358,7 @@ CommandCost CmdSchDispatchClear(DoCommandFlags flags, VehicleID veh, uint32_t sc
 	Vehicle *v = Vehicle::GetIfValid(veh);
 	if (v == nullptr || !IsCompanyBuildableVehicleType(v) || !v->IsPrimaryVehicle()) return CMD_ERROR;
 
-	CommandCost ret = CheckOwnership(v->owner);
+	CommandCost ret = CheckOwnership(R3RGetChainControlOwner(v));
 	if (ret.Failed()) return ret;
 
 	if (v->GetEffectiveOrders() == nullptr) return CMD_ERROR;
@@ -385,7 +387,7 @@ CommandCost CmdSchDispatchAddNewSchedule(DoCommandFlags flags, VehicleID veh, St
 	Vehicle *v = Vehicle::GetIfValid(veh);
 	if (v == nullptr || !IsCompanyBuildableVehicleType(v) || !v->IsPrimaryVehicle() || duration == 0) return CMD_ERROR;
 
-	CommandCost ret = CheckOwnership(v->owner);
+	CommandCost ret = CheckOwnership(R3RGetChainControlOwner(v));
 	if (ret.Failed()) return ret;
 
 	if (v->GetEffectiveOrders() != nullptr && v->GetEffectiveOrders()->GetScheduledDispatchScheduleCount() >= 4096) return CMD_ERROR;
@@ -422,7 +424,7 @@ CommandCost CmdSchDispatchRemoveSchedule(DoCommandFlags flags, VehicleID veh, ui
 	Vehicle *v = Vehicle::GetIfValid(veh);
 	if (v == nullptr || !IsCompanyBuildableVehicleType(v) || !v->IsPrimaryVehicle()) return CMD_ERROR;
 
-	CommandCost ret = CheckOwnership(v->owner);
+	CommandCost ret = CheckOwnership(R3RGetChainControlOwner(v));
 	if (ret.Failed()) return ret;
 
 	if (v->GetEffectiveOrders() == nullptr) return CMD_ERROR;
@@ -488,7 +490,7 @@ CommandCost CmdSchDispatchRenameSchedule(DoCommandFlags flags, VehicleID veh, ui
 	Vehicle *v = Vehicle::GetIfValid(veh);
 	if (v == nullptr || !IsCompanyBuildableVehicleType(v) || !v->IsPrimaryVehicle()) return CMD_ERROR;
 
-	CommandCost ret = CheckOwnership(v->owner);
+	CommandCost ret = CheckOwnership(R3RGetChainControlOwner(v));
 	if (ret.Failed()) return ret;
 
 	if (v->GetEffectiveOrders() == nullptr) return CMD_ERROR;
@@ -528,7 +530,7 @@ CommandCost CmdSchDispatchRenameTag(DoCommandFlags flags, VehicleID veh, uint32_
 	Vehicle *v = Vehicle::GetIfValid(veh);
 	if (v == nullptr || !IsCompanyBuildableVehicleType(v) || !v->IsPrimaryVehicle()) return CMD_ERROR;
 
-	CommandCost ret = CheckOwnership(v->owner);
+	CommandCost ret = CheckOwnership(R3RGetChainControlOwner(v));
 	if (ret.Failed()) return ret;
 
 	if (v->GetEffectiveOrders() == nullptr) return CMD_ERROR;
@@ -561,7 +563,7 @@ CommandCost CmdSchDispatchEditRoute(DoCommandFlags flags, VehicleID veh, uint32_
 	Vehicle *v = Vehicle::GetIfValid(veh);
 	if (v == nullptr || !IsCompanyBuildableVehicleType(v) || !v->IsPrimaryVehicle()) return CMD_ERROR;
 
-	CommandCost ret = CheckOwnership(v->owner);
+	CommandCost ret = CheckOwnership(R3RGetChainControlOwner(v));
 	if (ret.Failed()) return ret;
 
 	if (v->GetEffectiveOrders() == nullptr) return CMD_ERROR;
@@ -661,7 +663,7 @@ CommandCost CmdSchDispatchDuplicateSchedule(DoCommandFlags flags, VehicleID veh,
 	Vehicle *v = Vehicle::GetIfValid(veh);
 	if (v == nullptr || !IsCompanyBuildableVehicleType(v) || !v->IsPrimaryVehicle()) return CMD_ERROR;
 
-	CommandCost ret = CheckOwnership(v->owner);
+	CommandCost ret = CheckOwnership(R3RGetChainControlOwner(v));
 	if (ret.Failed()) return ret;
 
 	if (v->GetEffectiveOrders() == nullptr) return CMD_ERROR;
@@ -694,7 +696,7 @@ CommandCost CmdSchDispatchAppendVehSchedules(DoCommandFlags flags, VehicleID dst
 	const Vehicle *v2 = Vehicle::GetIfValid(src_veh);
 	if (v2 == nullptr || !IsCompanyBuildableVehicleType(v2) || !v2->IsPrimaryVehicle()) return CMD_ERROR;
 
-	CommandCost ret = CheckOwnership(v1->owner);
+	CommandCost ret = CheckOwnership(R3RGetChainControlOwner(v1));
 	if (ret.Failed()) return ret;
 
 	/* R3R (KI-465 修法 D): "同一张表"按有效表比较，跟随者自己的 orders 可能是无关的空表。 */
@@ -729,7 +731,7 @@ CommandCost CmdSchDispatchAdjust(DoCommandFlags flags, VehicleID veh, uint32_t s
 	Vehicle *v = Vehicle::GetIfValid(veh);
 	if (v == nullptr || !IsCompanyBuildableVehicleType(v) || !v->IsPrimaryVehicle()) return CMD_ERROR;
 
-	CommandCost ret = CheckOwnership(v->owner);
+	CommandCost ret = CheckOwnership(R3RGetChainControlOwner(v));
 	if (ret.Failed()) return ret;
 
 	if (v->GetEffectiveOrders() == nullptr) return CMD_ERROR;
@@ -826,7 +828,7 @@ CommandCost CmdSchDispatchAdjustSlot(DoCommandFlags flags, VehicleID veh, uint32
 	Vehicle *v = Vehicle::GetIfValid(veh);
 	if (v == nullptr || !IsCompanyBuildableVehicleType(v) || !v->IsPrimaryVehicle()) return CMD_ERROR;
 
-	CommandCost ret = CheckOwnership(v->owner);
+	CommandCost ret = CheckOwnership(R3RGetChainControlOwner(v));
 	if (ret.Failed()) return ret;
 
 	if (v->GetEffectiveOrders() == nullptr) return CMD_ERROR;
@@ -878,7 +880,7 @@ CommandCost CmdSchDispatchSwapSchedules(DoCommandFlags flags, VehicleID veh, uin
 	Vehicle *v = Vehicle::GetIfValid(veh);
 	if (v == nullptr || !IsCompanyBuildableVehicleType(v) || !v->IsPrimaryVehicle()) return CMD_ERROR;
 
-	CommandCost ret = CheckOwnership(v->owner);
+	CommandCost ret = CheckOwnership(R3RGetChainControlOwner(v));
 	if (ret.Failed()) return ret;
 
 	if (v->GetEffectiveOrders() == nullptr) return CMD_ERROR;
@@ -948,7 +950,7 @@ CommandCost CmdSchDispatchSetSlotFlags(DoCommandFlags flags, VehicleID veh, uint
 	Vehicle *v = Vehicle::GetIfValid(veh);
 	if (v == nullptr || !IsCompanyBuildableVehicleType(v) || !v->IsPrimaryVehicle()) return CMD_ERROR;
 
-	CommandCost ret = CheckOwnership(v->owner);
+	CommandCost ret = CheckOwnership(R3RGetChainControlOwner(v));
 	if (ret.Failed()) return ret;
 
 	if (v->GetEffectiveOrders() == nullptr) return CMD_ERROR;
@@ -989,7 +991,7 @@ CommandCost CmdSchDispatchSetSlotRoute(DoCommandFlags flags, VehicleID veh, uint
 	Vehicle *v = Vehicle::GetIfValid(veh);
 	if (v == nullptr || !IsCompanyBuildableVehicleType(v) || !v->IsPrimaryVehicle()) return CMD_ERROR;
 
-	CommandCost ret = CheckOwnership(v->owner);
+	CommandCost ret = CheckOwnership(R3RGetChainControlOwner(v));
 	if (ret.Failed()) return ret;
 
 	if (v->GetEffectiveOrders() == nullptr) return CMD_ERROR;

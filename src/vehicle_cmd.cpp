@@ -75,6 +75,8 @@ void R3RSettleAfterSegmentMarkerEdit(Train *chain);
 
 #include "safeguards.h"
 
+extern bool R3RMarketIsVehicleListed(VehicleID vehicle);
+
 /**
  * @name Tables used to find the right error message for a certain vehicle type.
  * @see vehicle_func.h
@@ -882,7 +884,10 @@ CommandCost CmdSellVehicle(DoCommandFlags flags, TileIndex tile, VehicleID v_id,
 
 	Vehicle *front = v->First();
 
-	CommandCost ret = CheckOwnership(front->owner);
+	/* R3R (round 647): a segment's owner may dispose of their own segment even when
+	 * the physical chain head belongs to another company. The frozen-foreign check
+	 * below prevents selling any other company's vehicles. */
+	CommandCost ret = CheckOwnership(v->owner);
 	if (ret.Failed()) return ret;
 
 	if (HasFlag(sell_flags, SellVehicleFlags::VirtualOnly) != HasBit(front->subtype, GVSF_VIRTUAL)) return CMD_ERROR;
@@ -1299,6 +1304,9 @@ CommandCost CmdStartStopVehicle(DoCommandFlags flags, VehicleID veh_id, bool eva
 	if (ret.Failed()) return ret;
 
 	if (v->vehstatus.Test(VehState::Crashed)) return CommandCost(STR_ERROR_VEHICLE_IS_DESTROYED);
+
+	/* R3R (round 647): a vehicle listed on the second-hand market cannot be started. */
+	if (R3RMarketIsVehicleListed(v->index)) return CommandCost(STR_ERROR_R3R_MARKET_VEHICLE_LISTED);
 
 	switch (v->type) {
 		case VehicleType::Train:

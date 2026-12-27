@@ -17,6 +17,8 @@
 
 #include "../safeguards.h"
 
+bool R3RIsConversionSavegameVersionBefore(SaveLoadVersion major);
+
 typedef LinkGraph::BaseNode Node;
 typedef LinkGraph::BaseEdge Edge;
 
@@ -174,7 +176,7 @@ void GetLinkGraphJobDayLengthScaleAfterLoad(LinkGraphJob *lgj)
 	lgj->join_tick += LinkGraphSchedule::SPAWN_JOIN_TICK;
 
 	uint recalc_scale;
-	if (IsSavegameVersionBefore(SLV_LINKGRAPH_SECONDS) && SlXvIsFeatureMissing(XSLFI_LINKGRAPH_DAY_SCALE, 3)) {
+	if (R3RIsConversionSavegameVersionBefore(SLV_LINKGRAPH_SECONDS) && SlXvIsFeatureMissing(XSLFI_LINKGRAPH_DAY_SCALE, 3)) {
 		/* recalc time is in days */
 		recalc_scale = DAY_TICKS;
 	} else {

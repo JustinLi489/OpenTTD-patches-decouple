@@ -36259,3 +36259,131 @@ tick 探针不会触发；要么用 `R3R_UNPAUSE` 这类开关，要么让玩家
   `R3R_release_v1.1.4epsilon_memo.md`。
 - **未做**：未推送 `origin`；未运行 exe 冒烟（GUI 需人工启动）；内测树 `build\openttd.exe`
   为 2026-12-26 04:50 增量版（版本串仍是提交前的 `R3R-v1.1.4gamma-2-g6dd0c45e0-m`）。
+
+### 第 645 轮：崩溃修复 —— unbunch Clamp 断言（R3R 存档版本号抬高导致 afterload 转换误触发）
+
+- **玩家报告**：R3R-v1.1.4epsilon 产出两份相同断言点崩溃日志
+  `crash-20261227T015624Z.log`（veh 270）与 `crash-20261227T020754Z.log`（veh 236）：
+  `Assertion failed at line 82 of src/core/math_func.hpp: min <= max`。
+- **定位**：用 `build-release/openttd.pdb` 解析栈 = `Clamp` ← `VehicleEnterDepot`
+  (`src/vehicle.cpp:2902` 的 unbunch `rtt = Clamp(measured_round_trip, rtt/2, rtt*2)`)
+  ← `VehicleEnterTile_Rail` ← `TrainController`；两份紧急存档里 veh 236/270 的
+  `round_trip_time` 分别为 `-28602563` / `-28594792`（负值 ⇒ `rtt/2 > rtt*2` ⇒ `min <= max` 失败）。
+- **根因（R3R 独有）**：上游 JGRPP 0.73.5 的 `SAVEGAME_VERSION = SLV_CUSTOM_SUBSIDY_DURATION (292)`，
+  upstream 版本另存 SLXI；R3R 把 `SAVEGAME_VERSION` 抬到 373（`SLV_R3R_DEST_FLOWS`），
+  导致 `src/sl/afterload.cpp` 中所有 `IsSavegameVersionBefore(SLV_3xx)`（>292）在 R3R 扩展存档上判反。
+  `:3801` 的 `!IsSavegameVersionBefore(SLV_DEPOT_UNBUNCHING)` 因而每次读档给
+  `depot_unbunching_last_departure/next_departure` 多加 `_state_ticks - _tick_counter`（≈1436 万），
+  叠加后 `measured_round_trip` 变负 → rtt 变负 → 下次进库 Clamp 断言。
+  同根因还会误触发 `:2259`（depot 卖车标志）、`:3773`（timetable_start）、`:4108`、`:4229`、
+  `:4581`、`:4588` 等高版本转换块。
+- **修复（已实施+内测树已编译，游戏内复测待做）**：新增 `R3RIsConversionSavegameVersionBefore/BeforeOrAt`
+  （`src/sl/saveload.cpp`，R3R 扩展存档 369+ 按基线 292 比较），替换 `src/sl` 内 39 处
+  >292 版本判断；`afterload.cpp` unbunch 块后清理负 rtt / 未来 last_departure 的损坏状态；
+  `src/vehicle.cpp:2894-2903` 增加 rtt<=0 / measured<=0 防御与 int64 倍增防溢出。
+  构建：`R3R_fullbuild_579.cmd` 手补 INCLUDE/LIB 后 `ninja -C build -j4 openttd.exe`，
+  `build\_r645_ninja.log` `[10/10] Linking CXX executable openttd.exe`、`NINJA_EXIT=0`、
+  `build\openttd.exe` 2026-12-27 11:07（53 905 408 B）、无 error/warning、ReadLints 0；
+  未编发布树。详见 `R3R_unbunch_clamp_crash_round645_memo.md`。
+- **复测判据**：两份 crash .sav 可读且进库不崩；连续读档 last_departure 不再叠加 1436 万；
+  unbunch 列车正常；存档 version/字段往返无缺失。
+
+### 第 646 轮：静态审计（跨公司挂接 / 二手市场 / 地基改动）+ 列车详情跨公司归属色框
+
+- **玩家要求**：今日做静态检查，三点：①跨公司挂接（A 机车挂 B 车底）并加图像功能，在列车详情界面用
+  公司颜色的色框标出每节车厢归属；②二手市场（上架后启动/事件是否出问题、过户是否继承车龄）；
+  ③R3R 是否动了存档地基/构建工具。报告：`R3R_static_audit_round646_memo.md`。
+- **落地（需求 ① 图像）**：仅改 `src/train_gui.cpp`：新增 `R3RChainHasMultipleOwners()` 与
+  `R3RDrawCompanyOwnerFrame()`（公司色 `_company_colours[owner]` 填充 + 1px 白框，
+  `ScaleSpriteTrad(3)×ScaleSpriteTrad(8)`）；`DrawTrainDetails` 每个车厢（含铰接组内每节）精灵前的
+  前沿画色框；`DrawTrainImage` 仅在 `EngineImageType::InDetails` 且跨公司链时同样绘制。
+  链内 owner 单一或非 InDetails 上下文（列表/车库/购买预览）不画。未碰头文件、未改命令/存档。
+  构建：手补 MSVC 环境 `ninja -C build -j4 openttd.exe`，`build\_r646_ninja2.log`
+  `[2/2] Linking CXX executable openttd.exe`、退出码 0、无 error/warning、`ReadLints` 0；
+  `train_gui.cpp` 11:35:43 → obj 11:36:17 → `build\openttd.exe` 2026-12-27 11:45:37（53 910 016 B）。
+  未编发布树，观感待玩家实机确认。
+- **静态检查结论（未改玩法，详见备忘）**：
+  - 跨公司：核心冻结已覆盖卖车（vehicle_cmd.cpp:897-912）、改装（:1210-1235 + vehicle_gui.cpp:4644）、
+    自动替换（autoreplace_cmd.cpp:958-968）、模板替换（train_cmd.cpp:27238-27245）、订单编辑
+    （order_cmd.cpp:1441-1450 + 10 处）、二手市场上架（second_hand_market.cpp:39-69）。**缺口**：
+    时刻表/班次调度命令（timetable_cmd.cpp:210/398/433/529/596/645/686、schdispatch_cmd.cpp 多个
+    `CmdSchDispatch*`）只查 `CheckOwnership(v->owner)` 后直接改 `v->GetEffectiveOrders()`，未套
+    `R3ROrdersSharedWithOtherCompany()`，链头公司可改借用的他公司排程的时刻表/班次（KI-132 同类）；
+    `CmdCloneVehicle`（vehicle_cmd.cpp:2171）无混合链检查可克隆他公司车辆；`CmdReverseTrainDirection`
+    （train_cmd.cpp:6111）只查被点车 owner；车库窗口按地皮 owner 列出非本公司车辆（depot_gui.cpp:657、
+    vehiclelist.cpp:80-100 不按 owner 过滤）。
+  - 二手市场：不会崩溃——`IsBuyable` 每次重跑完整 `R3RMarketVehicleCanList`（停运/整链同公司/非坠毁/
+    速度 0），prune + `PreDestructor` 清理；启动/改装/卖车/拆链后要么拒绝购买要么挂单清除。
+    缺口：挂单不冻结链成员（上架后加挂同公司车辆按旧价整链成交）；`Displayable` 弱于 `Buyable`
+    （失效挂单仍显示/存档）；位置不变使买方车辆留在卖方车库（depot 列表跨公司显示）、
+    车站装卸态未结算 cargo_payment 风险；`R3RMarketTransferChain` 未 `ResetDepotUnbunching()`，
+    卖方 unbunch 状态（next_departure/rtt）随车过户；`lateness_counter/timetable_start` 未清。
+    **车龄继承=是**：`age/economy_age/max_age/build_year/date_of_last_service/reliability/利润/value/cargo`
+    均未被 `R3RMarketTransferChain` 修改。
+  - 地基：存档版本号由上游 `SLV_CUSTOM_SUBSIDY_DURATION`(292) 改为 R3R `SLV_R3R_DEST_FLOWS`（现档 373）
+    是最高风险改动（已致第 645 轮 unbunch 崩溃，工作区已有 39 处 `R3RIsConversionSavegameVersionBefore*`
+    修复未提交）；新增 R3SG/R3DS/R3SM/R3MK/R3SY 等 chunk 与多字段（表头驱动，向后兼容）；
+    `XSLFI_DECOUPLE_ORDERS` 未登记进 SLXI 子块表（对应字段已休眠恒 0，不错位但注释失实）；
+    `src/saveload/*` 上游兜底加载器被改 3 个文件（labelmaps_sl.cpp 死变量、saveload.h 枚举镜像、
+    vehicle_sl.cpp 3 个 override 字段）；构建系统改 `CMakeLists.txt` 探针宏、`GenerateWidget.cmake`
+    注释截断修复、新源文件列表；`R3R_fullbuild.cmd/.detach/.ps1` 已入库且写死本机 D:/ 路径，
+    `.gitignore` +80 行本地忽略规则。
+- **未做/待拍板**：是否封堵时刻表/班次跨公司越权、克隆/反向补冻结、二手市场是否冻结链成员/
+  是否重置 unbunch 与结算装卸态；发布树未编。
+
+### 第 647 轮：混合链控制段权限 / 二手市场禁启动 / 旧档订单崩溃 / 构建脚本忽略 / 色框修正
+
+- **需求 ① 混合公司链排程编辑权**：新增 `R3RChainSpansAnyCompanies()` / `R3RGetChainControlOwner()`
+  （`src/couple_group.cpp`，不碰 .h）；`order_cmd.cpp` 的 `R3RCheckScheduleEditOwnership()` 与
+  `R3ROrdersSharedWithOtherCompany()` 改为按控制段 owner 判定（控制段主人可编辑，其他公司拒绝）；
+  `timetable_cmd.cpp`(7 处) 与 `schdispatch_cmd.cpp`(21 处) 的 `CheckOwnership(v->owner)` 改为
+  `CheckOwnership(R3RGetChainControlOwner(v))`，封掉第 646 轮审计的跨公司时刻表/班次越权。
+- **需求 ② 控制段主人控制权 / 各段主人处分权**：`CmdReverseTrainDirection` 整列调头按控制段 owner
+  （单节翻转保留 v->owner）；`CmdForceTrainProceed` 混合链按控制段 owner（单公司链保留原生
+  CheckVehicleControlAllowed）；`Vehicle::SendToDepot` 混合链按控制段 owner；`CmdSellVehicle` 所有权
+  从 front->owner 改为 v->owner（配合已有 frozen 逐车拦截，段主人可卖自己段、买不到他段）。
+- **需求 ③ 二手市场车辆禁止启动**：新增 `R3RMarketIsVehicleListed()`（second_hand_market.cpp），
+  `CmdStartStopVehicle` 命中返回 `STR_ERROR_R3R_MARKET_VEHICLE_LISTED`（en `This vehicle is on the
+  second-hand market` / zh `{WHITE}列车正在二手市场`，弹窗标题沿用原生"不能停止/启动列车……"）。
+- **需求 ④ 构建脚本入库移除**：`.gitignore` 加入 `/R3R_fullbuild.cmd`、`/R3R_fullbuild_detach.cmd`、
+  `/R3R_inc_guard.ps1`，并 `git rm --cached` 三文件（本地保留）。
+- **需求 ⑤ 旧 R3R 档订单窗口崩溃**：crash-20261227T040818Z/040731Z `NOT_REACHED order_gui.cpp:1711`
+  （DrawOrderString default）。根因：旧编码订单类型 0x10/0x11 只经 ORDR 迁移，ORDL `order_vector`
+  走 `OrderVectorStructHandlerBase::LoadOrders` 未迁移；`0x10` 低 4 位变 OT_NOTHING 未覆盖而崩。
+  修：`LoadOrders` 内调用 `Order::R3RMigrateOldTypeEncoding()`；迁移函数对 0x10 无条件修复
+  （新编码不会产生该字节），0x11 在 dest==0 且（旧编码或 flags==0）时修复为 OT_WAIT_COUPLE。
+- **需求 ⑥ 详情色框**：`DrawTrainImage` 不再画框；`DrawTrainDetails` 改为每行（`v->GetNextVehicle()`
+  一节车/铰接车组）只画一个前导公司色框，颜色取该行 `v->owner`，并用 `r3r_marker_reserve=marker_w+3`
+  预留独立列 + `dr` 缩进，色框与车厢图像留 1px 间隙不互相遮挡；非跨公司链布局不变。
+- **构建**：改语言 txt 触发字符串表重建与全量重编 334 步，`build\_r647_ninja.log`
+  `[334/334] Linking CXX executable openttd.exe`、`EXIT=0`、0 error/warning、ReadLints 0；
+  `build\openttd.exe` 2026-12-27 12:48:09（53 910 016 B）；未编发布树。详见
+  `R3R_round647_fixes_memo.md`。
+- 待确认：红框标题仍为"不能停止/启动列车……"（第二行"列车正在二手市场"）；混合链控制段玩家的订单
+  GUI 入口未改，命令层已按控制段 owner 放行。
+
+### 第 648 轮：混合控制链 GUI 入口放开（控制段主人可用）
+
+- **背景**：玩家反馈第 645-647 轮命令层修复通过，但 GUI 入口仍被旧 `v->owner == _local_company`
+  判定封死：控制段主人（非链头 owner）打开订单/时刻表/班次窗口只读或按钮全禁，车辆视图
+  调头/强行通过/回库按钮禁用。
+- **修改（仅 .cpp，未碰 .h，未新增语言串）**：所有控制/排程 GUI 判定改用
+  `R3RGetChainControlOwner()`（手写 extern，单公司链/非火车与原行为等价）：
+  - `order_gui.cpp`：`OrdersWindow::GetOrderListCompany()` 返回控制段 owner；构造函数平面初始化/
+    `owner`/`host.company`/quick-goto 改用控制段 owner；`UpdateButtonState`/`OnPaint`/列表选择/
+    排序/`OnHotkey`/共享 tooltip/下拉 owner 参数全改控制段 owner；`ShowOrdersWindow()` 按控制段 owner
+    选择可编辑与竞品只读窗口；排程池按钮传控制段 owner。
+  - `timetable_gui.cpp`：窗口 owner、`SetButtonDisabledStates()` 的本地可编辑分支、共享 tooltip、
+    `UpdateSelectionStates()` 改用控制段 owner。
+  - `schdispatch_gui.cpp`：窗口 owner、`OnPaint()` 的 `uneditable` 改用控制段 owner。
+  - `vehicle_gui.cpp`：车辆视图 owner 及 `UpdateButtons()`：混合链 `can_control` 按控制段 owner
+    （调头/强行通过）；回库按钮混合链按控制段 owner；改装按钮混合链对本机公司拥有的段开放
+    （命令层 frozen 校验保证只能改自己段）；rename/clone 维持原生。
+  - 配套：`r3r_schedule_gui.cpp` 目标车校验与指派可选车列表改用控制段 owner；
+    `order_cmd.cpp` `CmdR3RAssignSchedule` 的 `R3RScheduleAccessibleBy` 用控制段 owner；
+    `train_cmd.cpp` `CmdR3RExitAssignedSchedule` 权限改控制段 owner。
+- **构建**：手补 MSVC 环境 `ninja -C build -j4 openttd.exe`，`build\_r648_ninja.log`
+  `[9/9] Linking CXX executable openttd.exe`、`EXIT=0`、0 error/warning；`build\openttd.exe`
+  2026-12-27 13:21:08、53 910 016 B；未编发布树。详见 `R3R_round648_mixed_gui_control_memo.md`。
+- **复测判据**：见备忘 §3（控制段主人可编辑订单/时刻表/班次、调头/强行通过/回库按钮可用、
+  各自段主人可改装自己段、单公司链与原生一致）。
