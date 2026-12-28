@@ -21210,14 +21210,31 @@ void R3RPruneStaleCoupleSessionRows()
 	 * 同一 tick，残留行两边同时消失，历史差异不再能污染校验和。 */
 	R3RPruneNonHeadSessionRows();
 
-	/* 车已经不在挂接流程里 ⇒ 服务端那边这条记录一定已被 erase 过。 */
+	/* 车已经不在挂接流程里 ⇒ 服务端那边这条记录一定已被 erase 过。
+	 *
+	 * R3R (第 649 轮, REG-649-A): 判据必须与运行期 `R3REnsureCouplePair()`
+	 * （`:13961-13965`）的"仍持有一张耦合表"判据同口径。运行期只在
+	 * `coupling_order == nullptr` 时擦这三张表；而 `coupling_order` 除
+	 * `current_order.IsType(OT_GOTO_COUPLE)` 外，还包括第 581 轮的「提前配对窗口」
+	 * （订单不是挂接命令，但链正处在锚点之后 / 挂接命令之前：持有 `r3r_couple_target`
+	 * 用全窗口，否则用活动窗口）。此前这里只看 `current_order` 类型，把提前配对窗口
+	 * 内的链误判为 stale 并擦除：新加入客户端读档后的下一 tick 由 `:14013-14015`
+	 * 重新写戳为当前 tick，服务端保留旧戳 ⇒ 加入后首个 `FRAME_DONE, state checksum`
+	 * 失配（日志现场 veh=272：client 52119/52123 vs server 51639；该戳被
+	 * `R3RUpdateStateChecksum()` `:22116` 计入校验和）。 */
 	auto stale = [](VehicleID id) -> bool {
 		const Vehicle *const v = Vehicle::GetIfValid(id);
 		if (v == nullptr) return true;
-		/* 只有"还在执行挂接命令"的链才允许保留优先权/退避/结论这三条记录。
+		/* 只有"还在挂接流程里"的链才允许保留优先权/退避/结论这三条记录。
 		 * 注意判链头：这些表的键就是链头索引（写入端用 `coupler->index`），
 		 * 而 `current_order` 只有链头会被推进。 */
-		return !v->current_order.IsType(OT_GOTO_COUPLE);
+		if (v->current_order.IsType(OT_GOTO_COUPLE)) return false;
+		const Train *const t = Train::From(v);
+		if (t == nullptr) return true;
+		const Order *const coupling_order = (v->r3r_couple_target != VehicleID::Invalid())
+				? R3RCouplePrepWindowOrder(t, nullptr, nullptr)
+				: R3RCouplePrepActiveWindowOrder(t);
+		return coupling_order == nullptr;
 	};
 
 	for (auto it = _r3r_couple_enter_tick.begin(); it != _r3r_couple_enter_tick.end(); ) {
@@ -21297,8 +21314,14 @@ void Save_R3DS()
 	_r3r_saved_kinds = 0;
 
 	/* R3R (第 540 轮, KI-761): 存档前先把"已经不是链头"的会话行清掉，让**写进档的
-	 * 状态本身就是规范形**，读档端（单机读档、客户端中途加入）不必再猜历史。 */
-	R3RPruneNonHeadSessionRows();
+	 * 状态本身就是规范形**，读档端（单机读档、客户端中途加入）不必再猜历史。
+	 *
+	 * R3R (第 650 轮, REG-650-A): 连同 `R3RPruneStaleCoupleSessionRows()` 的"已不在挂接
+	 * 流程"判据一起跑 —— 与每 tick 的校验和入口、读档的 afterload 用**同一个函数**。
+	 * 否则停在提前配对窗口/故障/停止等早退路径上的链头，其 couple_enter / pair_scan /
+	 * pair_verdict 行会在服务端永久残留，而新加入客户端读档时被 afterload 清掉 ⇒
+	 * 首个 FRAME_DONE 的 state checksum 失配。 */
+	R3RPruneStaleCoupleSessionRows();
 
 	/* kind 0. 解挂缝：键是后车（见 R3RRecordDecoupleSeam），a 是前车链头。 */
 	for (const auto &kv : _r3r_decomp_seams) {
@@ -21874,8 +21897,16 @@ void R3RUpdateStateChecksum()
 	 * 会话行，然后再算校验和。服务端过去只在 `TrainLocoHandler()` 里按
 	 * `consist->index` 清，车一旦被并入别的链就再也轮不到它；客户端却在读档时
 	 * 全清 ⇒ 两端必然不同，而这三张表都进校验和 ⇒ 新加入的客户端第一个
-	 * FRAME_DONE 就失配（本地回环 3 分半 6 次，见函数定义处的现场）。 */
-	R3RPruneNonHeadSessionRows();
+	 * FRAME_DONE 就失配（本地回环 3 分半 6 次，见函数定义处的现场）。
+	 *
+	 * R3R (第 650 轮, REG-650-A): 同一位置把"已不在挂接流程"的剩余会话行
+	 * （couple_enter / pair_scan / pair_verdict，键仍是链头）也按统一判据清掉。
+	 * `R3REnsureCouplePair()` 的擦除只在链头真正走到它时发生；被停止、故障等
+	 * 早退路径上的链头永远走不到，而 afterload 的 `R3RPruneStaleCoupleSessionRows()`
+	 * 却在每次读档时清它们 ⇒ 服务端保留、新加入客户端清掉 ⇒ 首个 FRAME_DONE 失配。
+	 * 统一到两端每 tick 都执行的这里（函数内部先调 `R3RPruneNonHeadSessionRows()`），
+	 * 读档清理只是同一函数的提前执行，运行期与读档永远一致。 */
+	R3RPruneStaleCoupleSessionRows();
 
 	/* R3R (第 537 轮续, L-11): 声明本函数覆盖哪些 R3DS kind。
 	 *
@@ -22259,6 +22290,12 @@ static bool R3RVehicleHasSyncState(const Vehicle *v)
 	return v->r3r_follow_orders != nullptr ||
 			v->r3r_follow_owner != VehicleID::Invalid() ||
 			v->r3r_pool_orders != nullptr ||
+			/* R3R (第 650 轮, REG-650-C): 这几个字段 R3VP 会写（见 R3RHasParkState），
+			 * 这里漏了会导致"只带这些字段的链"读档被判成无 R3R 状态而走重建规范化，
+			 * 与服务端运行期保态不一致。两处判据必须同源。 */
+			v->r3r_pool_real_index != INVALID_VEH_ORDER_ID ||
+			v->r3r_pool_implicit_index != INVALID_VEH_ORDER_ID ||
+			v->r3r_pool_timetable_index != INVALID_VEH_ORDER_ID ||
 			v->orders_backup != nullptr ||
 			v->orders_backup_real_index != INVALID_VEH_ORDER_ID ||
 			v->orders_backup_implicit_index != INVALID_VEH_ORDER_ID ||
@@ -22270,6 +22307,7 @@ static bool R3RVehicleHasSyncState(const Vehicle *v)
 			/* R3R (KI-752): 只有挂接配对的车也必须出现在摘要里，否则它两端不同时看不见。 */
 			v->r3r_couple_target != VehicleID::Invalid() ||
 			v->r3r_couple_requester != VehicleID::Invalid() ||
+			v->r3r_couple_snap_tile != INVALID_TILE ||
 			v->group_id_backup != GroupID::Invalid() ||
 			v->r3r_priority != 1 ||
 			v->r3r_segment_id != R3R_SEGMENT_NONE;
