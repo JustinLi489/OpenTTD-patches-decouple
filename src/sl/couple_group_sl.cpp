@@ -156,6 +156,11 @@ static const NamedSaveLoad _r3r_park_desc[] = {
 	NSL("pool_real_index",      SLE_VAR(Vehicle, r3r_pool_real_index, SLE_VEHORDERID)),
 	NSL("pool_implicit_index",  SLE_VAR(Vehicle, r3r_pool_implicit_index, SLE_VEHORDERID)),
 	NSL("pool_timetable_index", SLE_VAR(Vehicle, r3r_pool_timetable_index, SLE_VEHORDERID)),
+	/* R3R (第 653 轮, KI-881): 调度池坑位归属（排程 / 站 / 场）。表驱动读写，
+	 * 旧存档没有这三个键 ⇒ 读回默认哨兵，读档对账按旧路径分配并回填。 */
+	NSL("pool_schedule",        SLE_VAR(Vehicle, r3r_pool_schedule, SLE_UINT32)),
+	NSL("pool_station",         SLE_VAR(Vehicle, r3r_pool_station, SLE_UINT16)),
+	NSL("pool_yard",            SLE_VAR(Vehicle, r3r_pool_yard, SLE_UINT16)),
 	NSL("priority",             SLE_VAR(Vehicle, r3r_priority, SLE_UINT16)),
 	/* R3R (第 538 轮, KI-752): 挂接配对关系。**这是真正会被"看不见"的状态**：
 	 *
@@ -200,6 +205,9 @@ static bool R3RHasParkState(const Vehicle *v)
 			v->r3r_pool_real_index != INVALID_VEH_ORDER_ID ||
 			v->r3r_pool_implicit_index != INVALID_VEH_ORDER_ID ||
 			v->r3r_pool_timetable_index != INVALID_VEH_ORDER_ID ||
+			v->r3r_pool_schedule != R3R_POOL_CLAIM_NO_SCHEDULE ||
+			v->r3r_pool_station != R3R_POOL_CLAIM_NO_STATION ||
+			v->r3r_pool_yard != R3R_POOL_CLAIM_NO_YARD ||
 			v->orders_backup != nullptr ||
 			v->orders_backup_real_index != INVALID_VEH_ORDER_ID ||
 			v->orders_backup_implicit_index != INVALID_VEH_ORDER_ID ||
@@ -240,6 +248,11 @@ static void Load_R3VP()
 		/* R3R (第 579 轮, KI-818): 锚点与锁同源，旧档没有这个键 ⇒ 显式归零，
 		 * 绝不沿用对象里可能残留的上一次值。 */
 		v->r3r_couple_snap_tile = INVALID_TILE;
+		/* R3R (第 653 轮, KI-881): 新字段同理显式归零；新存档随后会用真实值覆盖，
+		 * 旧存档没有这些键 ⇒ 保持默认哨兵，由读档对账回填。 */
+		v->r3r_pool_schedule = R3R_POOL_CLAIM_NO_SCHEDULE;
+		v->r3r_pool_station = R3R_POOL_CLAIM_NO_STATION;
+		v->r3r_pool_yard = R3R_POOL_CLAIM_NO_YARD;
 	}
 
 	int index;
@@ -282,12 +295,22 @@ static void Save_R3VP()
 			v->r3r_follow_owner = VehicleID::Invalid();
 			v->r3r_follow_pool = false;
 			v->r3r_orders_borrowed = false;
+			if (v->r3r_pool_orders == nullptr) {
+				v->r3r_pool_schedule = R3R_POOL_CLAIM_NO_SCHEDULE;
+				v->r3r_pool_station = R3R_POOL_CLAIM_NO_STATION;
+				v->r3r_pool_yard = R3R_POOL_CLAIM_NO_YARD;
+			}
 		}
 		if (v->r3r_pool_orders != nullptr && !R3ROrderListIsLive(v->r3r_pool_orders)) {
 			v->r3r_pool_orders = nullptr;
 			v->r3r_pool_real_index = INVALID_VEH_ORDER_ID;
 			v->r3r_pool_implicit_index = INVALID_VEH_ORDER_ID;
 			v->r3r_pool_timetable_index = INVALID_VEH_ORDER_ID;
+			if (!(v->r3r_follow_pool && v->r3r_follow_orders != nullptr)) {
+				v->r3r_pool_schedule = R3R_POOL_CLAIM_NO_SCHEDULE;
+				v->r3r_pool_station = R3R_POOL_CLAIM_NO_STATION;
+				v->r3r_pool_yard = R3R_POOL_CLAIM_NO_YARD;
+			}
 		}
 		SlSetArrayIndex(v->index);
 		SlObjectSaveFiltered(v, slt);
@@ -313,6 +336,11 @@ static void Ptrs_R3VP()
 			v->r3r_pool_real_index = INVALID_VEH_ORDER_ID;
 			v->r3r_pool_implicit_index = INVALID_VEH_ORDER_ID;
 			v->r3r_pool_timetable_index = INVALID_VEH_ORDER_ID;
+			if (!(v->r3r_follow_pool && v->r3r_follow_orders != nullptr)) {
+				v->r3r_pool_schedule = R3R_POOL_CLAIM_NO_SCHEDULE;
+				v->r3r_pool_station = R3R_POOL_CLAIM_NO_STATION;
+				v->r3r_pool_yard = R3R_POOL_CLAIM_NO_YARD;
+			}
 		}
 
 		/* R3R (第 144 轮 / 需求伍): 没有哪个段会"把自己借给自己"——备份与当前分组相同时

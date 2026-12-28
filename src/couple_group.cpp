@@ -818,6 +818,79 @@ bool R3RGetSegmentPosition(const Train *v, uint *index, uint *total)
 	return true;
 }
 
+/**
+ * R3R (第 653 轮, 需求3): 一个段的「自有原始排程」指针。
+ *
+ * 修法 D 之后自有表恒在 `orders`（跟随只体现为 r3r_follow_orders）；旧档的
+ * 借用布局把借来的表放在 `orders`、自有表停在 `orders_backup`，这里兼认。
+ */
+static const OrderList *R3RSegmentOwnScheduleOf(const Vehicle *seg)
+{
+	if (seg == nullptr) return nullptr;
+	if (seg->r3r_orders_borrowed && !seg->IsR3RFollower() && seg->orders_backup != nullptr) {
+		return seg->orders_backup;
+	}
+	return (seg->orders != nullptr) ? seg->orders : seg->orders_backup;
+}
+
+/** R3R (第 653 轮, 需求3): 取一个段的「分配来的排程」与「借用排程」两个指针。 */
+static void R3RSegmentAssignedBorrowedOf(const Vehicle *seg, const OrderList *&assigned, bool &parked, const OrderList *&borrowed)
+{
+	assigned = nullptr;
+	parked = false;
+	borrowed = nullptr;
+	if (seg == nullptr) return;
+
+	/* 指针二：调度池分配来的表（跑着时在 follow_orders + follow_pool，耦合期间挂起在 r3r_pool_orders）。 */
+	if (seg->r3r_follow_pool && seg->r3r_follow_orders != nullptr) {
+		assigned = seg->r3r_follow_orders;
+	} else if (seg->r3r_pool_orders != nullptr) {
+		assigned = seg->r3r_pool_orders;
+		parked = true;
+	}
+	/* 指针三：耦合借用（跟着别段的表，且不是调度池表）。旧档借用布局把借来的表放在 orders。 */
+	if (seg->r3r_follow_orders != nullptr && !seg->r3r_follow_pool) {
+		borrowed = seg->r3r_follow_orders;
+	} else if (!seg->IsR3RFollower() && seg->r3r_orders_borrowed && seg->orders_backup != nullptr) {
+		borrowed = seg->orders;
+	}
+}
+
+std::vector<R3RSegmentScheduleInfo> R3RGetChainSegmentSchedules(const Vehicle *chain)
+{
+	std::vector<R3RSegmentScheduleInfo> out;
+	if (chain == nullptr) return out;
+	const Vehicle *const first = chain->First();
+	if (first == nullptr) return out;
+
+	std::vector<const Vehicle *> heads;
+	for (const Vehicle *v = first; v != nullptr; v = v->Next()) {
+		if (v == first || Train::From(v)->IsSegmentFront()) heads.push_back(v);
+	}
+	out.reserve(heads.size());
+	for (size_t i = 0; i < heads.size(); i++) {
+		R3RSegmentScheduleInfo info{};
+		info.seg = heads[i];
+		info.index = static_cast<uint>(i + 1);
+		info.total = static_cast<uint>(heads.size());
+		info.own = R3RSegmentOwnScheduleOf(info.seg);
+		R3RSegmentAssignedBorrowedOf(info.seg, info.assigned, info.assigned_parked, info.borrowed);
+		out.push_back(info);
+	}
+	return out;
+}
+
+std::vector<R3RSegmentScheduleInfo> R3RGetAllSegmentSchedules()
+{
+	std::vector<R3RSegmentScheduleInfo> out;
+	for (const Train *t : Train::Iterate()) {
+		if (t->Previous() != nullptr) continue; // 只看链头
+		std::vector<R3RSegmentScheduleInfo> segs = R3RGetChainSegmentSchedules(t);
+		out.insert(out.end(), segs.begin(), segs.end());
+	}
+	return out;
+}
+
 bool R3RChainSpansCompanies(const Vehicle *v, Owner company)
 {
 	if (v == nullptr) return false;
@@ -1232,17 +1305,30 @@ void R3RForgetOrderList(const OrderList *ol)
 	 * r3r_pool_orders 与旧存档/旧构建留下的陈旧指针。 */
 	for (Vehicle *v : Vehicle::Iterate()) {
 		if (v->orders_backup == ol) v->orders_backup = nullptr;
+		/* R3R (第 653 轮, KI-881): 这张表若正被某车当作调度池坑位占用（跑着池表，
+		 * 或耦合期间挂起在 r3r_pool_orders），销毁前先把坑位还掉，否则 issued 永久泄漏。 */
+		const bool pool_holder = (v->r3r_follow_pool && v->r3r_follow_orders == ol) ||
+				v->r3r_pool_orders == ol || v->r3r_pool_schedule == ol->index.base();
+		if (pool_holder) (void)R3RReleaseDispatchPoolClaim(v, "forget-orderlist");
 		if (v->r3r_pool_orders == ol) {
 			v->r3r_pool_orders = nullptr;
 			v->r3r_pool_real_index = INVALID_VEH_ORDER_ID;
 			v->r3r_pool_implicit_index = INVALID_VEH_ORDER_ID;
 			v->r3r_pool_timetable_index = INVALID_VEH_ORDER_ID;
+			v->r3r_pool_schedule = R3R_POOL_CLAIM_NO_SCHEDULE;
+			v->r3r_pool_station = R3R_POOL_CLAIM_NO_STATION;
+			v->r3r_pool_yard = R3R_POOL_CLAIM_NO_YARD;
 		}
 		if (v->r3r_follow_orders == ol) {
 			v->r3r_follow_orders = nullptr;
 			v->r3r_follow_owner = VehicleID::Invalid();
 			v->r3r_follow_pool = false;
 			v->r3r_orders_borrowed = false;
+			if (v->r3r_pool_orders == nullptr) {
+				v->r3r_pool_schedule = R3R_POOL_CLAIM_NO_SCHEDULE;
+				v->r3r_pool_station = R3R_POOL_CLAIM_NO_STATION;
+				v->r3r_pool_yard = R3R_POOL_CLAIM_NO_YARD;
+			}
 		}
 	}
 }

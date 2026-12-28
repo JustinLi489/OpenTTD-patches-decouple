@@ -46,6 +46,16 @@ struct Vehicle;
  */
 bool R3RReturnDispatchPool(Vehicle *v);
 
+/** R3R (第 653 轮, KI-881): 归还车辆当前占用的调度池坑位（按记录的站+场+排程精确归还，
+ * 并清掉三个归属字段）。没有占用时是空操作。*/
+bool R3RReleaseDispatchPoolClaim(Vehicle *v, const char *why);
+
+/** R3R (第 653 轮, KI-881): 调度池领取归属字段的哨兵值。 */
+static constexpr uint32_t R3R_POOL_CLAIM_NO_SCHEDULE = 0xFFFFFFFFu;
+static constexpr uint16_t R3R_POOL_CLAIM_NO_STATION = 0xFFFF;
+static constexpr uint16_t R3R_POOL_CLAIM_NO_YARD = 0xFFFF;
+static constexpr uint16_t R3R_POOL_CLAIM_VOID_YARD = 0xFFFE;
+
 /** Vehicle state bits in #Vehicle::vehstatus. */
 enum class VehState : uint8_t {
 	Hidden         = 0, ///< Vehicle is not visible.
@@ -451,6 +461,13 @@ public:
 	VehicleOrderID r3r_pool_real_index = INVALID_VEH_ORDER_ID;
 	VehicleOrderID r3r_pool_implicit_index = INVALID_VEH_ORDER_ID;
 	VehicleOrderID r3r_pool_timetable_index = INVALID_VEH_ORDER_ID;
+	/* R3R (第 653 轮, KI-881): 领取调度池坑位时记下的精确归属。
+	 * 旧实现归还时按排程号裸扫所有车站/场，同一排程登记多处时会误放或漏放；
+	 * 且车辆销毁路径完全不还坑 ⇒ issued 永久多计。这三个字段跟着领取者走，
+	 * 归还/销毁/卖出/订单表销毁都按这里记录的站+场+排程精确归还。 */
+	uint32_t r3r_pool_schedule = R3R_POOL_CLAIM_NO_SCHEDULE; ///< 已占坑位的排程（OrderList 池下标；等于 Station::R3R_DISPATCH_NO_SCHEDULE 哨兵）
+	uint16_t r3r_pool_station = R3R_POOL_CLAIM_NO_STATION;   ///< 领取时所在车站 index（StationID::Invalid().base()）；旧存档/未记录时走兜底扫描
+	uint16_t r3r_pool_yard = R3R_POOL_CLAIM_NO_YARD;         ///< 领取时所在场 ID（0=整站）；#R3R_POOL_CLAIM_VOID_YARD 表示该坑位已被删除/作废（归还时不得误扣）
 	bool r3r_orders_borrowed = false;            ///< R3R: this vehicle runs another segment's schedule (route A). Since KI-465 修法 D this is expressed by r3r_follow_orders; the flag is kept as the legacy/borrow marker and is also set for an old-style borrow where `orders` itself was swapped (patched on load; those saves are migrated away by R3RRebuildCouplePriorities()). A borrowed list is owned by its owner and must never be freed by this vehicle. SAVED by the R3VP chunk.
 	uint16_t r3r_segment_id = R3R_SEGMENT_NONE;  ///< R3R (第 152 轮): the segment this car belongs to, or #R3R_SEGMENT_NONE while its chain holds a single segment (then the chain head's own fields are the only authority and nothing is looked up). Storing it on *every* car is what makes moving the SegmentFront marker free: the identity data stays in the segment table, only the marker moves. SAVED by the R3VP chunk.
 	CoupleGroupMask couple_groups = COUPLE_GROUP_MASK_NONE; ///< R3R: couple groups of the segment which this vehicle heads (only meaningful on a segment head, see couple_group.h). A segment may be in several groups at once (Q5); an empty mask forms one implicit group with every other unassigned segment. SAVED separately by the CGVR chunk, so the vehicle table layout is untouched.

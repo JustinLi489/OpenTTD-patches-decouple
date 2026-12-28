@@ -3563,6 +3563,11 @@ bool AfterLoadGame()
 	 * 确定性逻辑，结果逐字相同。声明只写在这里，避免动 src/*.h 触发全量重编。 */
 	extern void R3RDispatchPoolMigrateLegacyEntries();
 	R3RDispatchPoolMigrateLegacyEntries();
+	/* R3R (第 653 轮, KI-881): 调度池坑位 issued 以「实际占坑车辆」为唯一真相对账，
+	 * 清掉旧版本泄漏出来的幽灵占位（并给旧存档占坑车辆回填精确归属）。两端跑同一段
+	 * 确定性逻辑。 */
+	extern void R3RDispatchPoolReconcile();
+	R3RDispatchPoolReconcile();
 
 	/* R3R (第 537 轮续, KI-733): 丢掉"服务端已经结束的挂接流程"留下的会话记录。
 	 * 这三张表（couple_enter / pair_scan / pair_verdict）只在车辆仍执行

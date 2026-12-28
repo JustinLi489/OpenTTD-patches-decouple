@@ -5244,6 +5244,25 @@ CommandCost CmdSellRailWagon(DoCommandFlags flags, Vehicle *t, bool sell_chain, 
 					 * 从没跑过的空表，它马上要接过 first 的跟随关系、活索引变成
 					 * owner 那张表的坐标，所以位置必须**先**停好（否则归还落 0）。 */
 					R3RBeginBorrow(new_head, first->r3r_follow_orders, first->r3r_follow_owner, "sell-head");
+					/* R3R (第 653 轮, KI-881): 调度池层（follow_pool / 挂起的 pool_orders /
+					 * 池进度 / 坑位归属）必须一起交给新链头；否则旧链头析构时会把还在跑的
+					 * 列车坑位提前还掉，或新链头丢掉 follow_pool 后永远不归还。 */
+					new_head->r3r_follow_pool = first->r3r_follow_pool;
+					new_head->r3r_pool_orders = first->r3r_pool_orders;
+					new_head->r3r_pool_real_index = first->r3r_pool_real_index;
+					new_head->r3r_pool_implicit_index = first->r3r_pool_implicit_index;
+					new_head->r3r_pool_timetable_index = first->r3r_pool_timetable_index;
+					new_head->r3r_pool_schedule = first->r3r_pool_schedule;
+					new_head->r3r_pool_station = first->r3r_pool_station;
+					new_head->r3r_pool_yard = first->r3r_pool_yard;
+					first->r3r_follow_pool = false;
+					first->r3r_pool_orders = nullptr;
+					first->r3r_pool_real_index = INVALID_VEH_ORDER_ID;
+					first->r3r_pool_implicit_index = INVALID_VEH_ORDER_ID;
+					first->r3r_pool_timetable_index = INVALID_VEH_ORDER_ID;
+					first->r3r_pool_schedule = R3R_POOL_CLAIM_NO_SCHEDULE;
+					first->r3r_pool_station = R3R_POOL_CLAIM_NO_STATION;
+					first->r3r_pool_yard = R3R_POOL_CLAIM_NO_YARD;
 				} else {
 					new_head->orders = first->orders;
 					/* AddToShared() 要求两边都真的持有表；first 无表时直接跳过。 */
@@ -8638,7 +8657,12 @@ static void TrainDispatchHandler(Train *v)
 	const Vehicle *const pool_host = pool_orders->GetFirstSharedVehicle();
 	const VehicleID host = (pool_host != nullptr) ? pool_host->index : VehicleID::Invalid();
 
-	if (!st->R3RDispatchPoolAcquire(schedule)) return;
+	/* R3R (第 653 轮, KI-881): 精确占坑到 Pick 挑中的场，并把归属 (station/yard/schedule)
+	 * 记在领取车上；归还/销毁只按这里记录的归属扣，不再按排程跨站盲扫。 */
+	if (!st->R3RDispatchPoolAcquire(schedule, yard)) return;
+	v->r3r_pool_schedule = schedule;
+	v->r3r_pool_station = static_cast<uint16_t>(st->index.base());
+	v->r3r_pool_yard = yard;
 
 	/* R3R (第 423 轮, KI-608): 这里必须先结算装卸状态。
 	 *
@@ -8699,6 +8723,8 @@ bool R3RReturnDispatchPool(Vehicle *veh)
 	/* R3R (第 428 轮, KI-621): 坑位按排程归还 —— 无主排程没有模板车可查。 */
 	const OrderList *const borrowed = v->r3r_follow_orders;
 	const uint32_t pool_schedule = (borrowed != nullptr) ? borrowed->index.base() : Station::R3R_DISPATCH_NO_SCHEDULE;
+	/* R3R (第 653 轮, KI-881): 在清掉池标志/跟随指针之前按领取归属精确归还坑位。 */
+	(void)R3RReleaseDispatchPoolClaim(v, "pool-return");
 	const VehicleOrderID bk = v->orders_backup_real_index;
 	const VehicleOrderID bk_tt = v->orders_backup_timetable_index;
 
@@ -8746,12 +8772,9 @@ bool R3RReturnDispatchPool(Vehicle *veh)
 	v->lookahead.reset();
 	InvalidateVehicleOrder(v, 0);
 
-	/* R3R (第 428 轮, KI-621): 按排程归还，无主排程（host 无效）同样能释放坑位。 */
-	if (pool_schedule != Station::R3R_DISPATCH_NO_SCHEDULE) {
-		for (Station *st : Station::Iterate()) {
-			if (st->R3RDispatchPoolRelease(pool_schedule)) break;
-		}
-	}
+	/* R3R (第 653 轮, KI-881): 坑位归还已在上面清标志前由
+	 * R3RReleaseDispatchPoolClaim() 按领取归属完成；这里只保留旧返回值语义。 */
+	(void)pool_schedule;
 	return true;
 }
 
@@ -8794,7 +8817,10 @@ CommandCost CmdR3RExitAssignedSchedule(DoCommandFlags flags, uint32_t veh_index)
 	const bool running_pool = (v->r3r_follow_pool && v->r3r_follow_orders != nullptr);
 	OrderList *const pool_table = running_pool ? v->r3r_follow_orders : v->r3r_pool_orders;
 	const bool had_pool = (pool_table != nullptr);
-	const uint32_t pool_schedule = had_pool ? pool_table->index.base() : Station::R3R_DISPATCH_NO_SCHEDULE;
+	/* R3R (第 653 轮, KI-881): 按领取归属精确归还坑位（在清掉跟随/池指针之前调，
+	 * 旧存档兜底还需要从指针推导排程）。无条件调用：即使指针已不一致，也要把车上
+	 * 残留的归属字段清掉，否则它会被存档/校验和带出去并在析构时误扣条目。 */
+	const bool released_pool = R3RReleaseDispatchPoolClaim(v, "exit-assigned");
 
 	/* Own table. 修法 D keeps it in orders; legacy saves may still have it parked in
 	 * orders_backup with the borrowed list in orders. */
@@ -8858,11 +8884,9 @@ CommandCost CmdR3RExitAssignedSchedule(DoCommandFlags flags, uint32_t veh_index)
 	v->lookahead.reset();
 	InvalidateVehicleOrder(v, 0);
 
-	/* Release the dispatch pool slot after the pointers are clean. */
-	if (pool_schedule != Station::R3R_DISPATCH_NO_SCHEDULE) {
-		for (Station *st : Station::Iterate()) {
-			if (st->R3RDispatchPoolRelease(pool_schedule)) break;
-		}
+	/* R3R (第 653 轮, KI-881): 坑位归还已在清指针前完成，这里只刷新窗口。 */
+	if (had_pool) {
+		(void)released_pool;
 		InvalidateWindowClassesData(WindowClass::R3RSchedule);
 	}
 	return CommandCost();
@@ -11436,6 +11460,11 @@ static void R3RMoveSegmentOwner(Train *from, Train *to)
 	std::swap(to->r3r_pool_real_index, from->r3r_pool_real_index);
 	std::swap(to->r3r_pool_implicit_index, from->r3r_pool_implicit_index);
 	std::swap(to->r3r_pool_timetable_index, from->r3r_pool_timetable_index);
+	/* R3R (第 653 轮, KI-881): 调度池坑位归属也属于段身份，必须随池层一起走，
+	 * 否则翻转后领取车归还时找不到归属、坑位泄漏。 */
+	std::swap(to->r3r_pool_schedule, from->r3r_pool_schedule);
+	std::swap(to->r3r_pool_station, from->r3r_pool_station);
+	std::swap(to->r3r_pool_yard, from->r3r_pool_yard);
 
 	/* 在这份排程里的位置(当前/隐式/时刻表)。 */
 	std::swap(to->cur_real_order_index, from->cur_real_order_index);
@@ -11894,6 +11923,9 @@ static void R3RRelocateFrontIdentity(Train *from, Train *to, bool owner_moved_by
 	const VehicleOrderID kept_pool_real = to->r3r_pool_real_index;
 	const VehicleOrderID kept_pool_implicit = to->r3r_pool_implicit_index;
 	const VehicleOrderID kept_pool_timetable = to->r3r_pool_timetable_index;
+	const uint32_t kept_pool_schedule = to->r3r_pool_schedule;
+	const uint16_t kept_pool_station = to->r3r_pool_station;
+	const uint16_t kept_pool_yard = to->r3r_pool_yard;
 	const uint16_t kept_priority = to->r3r_priority;
 
 	/* R3R (第 144 轮 / 需求贰): 名字属于段头车自己。下面的
@@ -11964,6 +11996,9 @@ static void R3RRelocateFrontIdentity(Train *from, Train *to, bool owner_moved_by
 	to->r3r_pool_real_index = kept_pool_real;
 	to->r3r_pool_implicit_index = kept_pool_implicit;
 	to->r3r_pool_timetable_index = kept_pool_timetable;
+	to->r3r_pool_schedule = kept_pool_schedule;
+	to->r3r_pool_station = kept_pool_station;
+	to->r3r_pool_yard = kept_pool_yard;
 	to->r3r_priority = kept_priority;
 
 	/* orders 与订单位置。机车 orders 独有、不与他人共享,Couple 的 orders 交接
@@ -12000,6 +12035,9 @@ static void R3RRelocateFrontIdentity(Train *from, Train *to, bool owner_moved_by
 		std::swap(to->r3r_pool_real_index, from->r3r_pool_real_index);
 		std::swap(to->r3r_pool_implicit_index, from->r3r_pool_implicit_index);
 		std::swap(to->r3r_pool_timetable_index, from->r3r_pool_timetable_index);
+		std::swap(to->r3r_pool_schedule, from->r3r_pool_schedule);
+		std::swap(to->r3r_pool_station, from->r3r_pool_station);
+		std::swap(to->r3r_pool_yard, from->r3r_pool_yard);
 		std::swap(to->r3r_priority, from->r3r_priority);
 	}
 
@@ -21971,6 +22009,10 @@ void R3RUpdateStateChecksum()
 		UpdateStateChecksum((idx << 48) ^ ((uint64_t)v->r3r_pool_real_index << 32) ^
 				((uint64_t)v->r3r_pool_implicit_index << 16) ^
 				(uint64_t)v->r3r_pool_timetable_index ^ 0x31);
+		/* R3R (第 653 轮, KI-881): 调度池坑位归属（排程/站/场）决定归还扣哪个条目，
+		 * 是跨 tick 存活的同步状态，一并进校验和。 */
+		UpdateStateChecksum((idx << 40) ^ ((uint64_t)v->r3r_pool_schedule << 16) ^
+				((uint64_t)v->r3r_pool_station << 8) ^ (uint64_t)v->r3r_pool_yard ^ 0x35);
 
 		/* 借用关系：只取被引用表/车的编号（指针本身两端必然不同）。 */
 		const uint64_t follow_orders = R3ROrderListIndexOrZero(v->r3r_follow_orders, r3r_live_orders);

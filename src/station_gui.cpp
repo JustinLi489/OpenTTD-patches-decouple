@@ -46,6 +46,7 @@
 #include "newgrf_callbacks.h"
 #include "newgrf_cargo.h"
 #include "r3r_dispatch_program_gui.h"
+#include "r3r_schedule_gui.h"
 #include "core/format.hpp"
 #include "3rdparty/robin_hood/robin_hood.h"
 
@@ -3841,9 +3842,11 @@ static constexpr NWidgetPart _nested_station_dispatch_widgets[] = {
 		NWidget(NWID_VSCROLLBAR, Colours::Grey, WID_SD_SCROLLBAR),
 	EndContainer(),
 
-	/* R3R (第 451 轮续): 规则不再逐条池条目编辑，改为一个按钮弹出独立的「分配规则程序」窗口。 */
+	/* R3R (第 451 轮续): 规则不再逐条池条目编辑，改为一个按钮弹出独立的「分配规则程序」窗口。
+	 * R3R (第 653 轮, 需求3): 同排再加「查看分配得该排程的段」（Q3-8 = B，只列本场领取的段）。 */
 	NWidget(NWID_HORIZONTAL),
 		NWidget(WWT_PUSHTXTBTN, Colours::Grey, WID_SD_RULE), SetMinimalSize(120, 12), SetResize(1, 0), SetFill(1, 0), SetStringTip(STR_R3R_DISPATCH_RULE_BTN, STR_R3R_DISPATCH_RULE_TOOLTIP),
+		NWidget(WWT_PUSHTXTBTN, Colours::Grey, WID_SD_ASSIGNED_USERS), SetMinimalSize(130, 12), SetResize(1, 0), SetFill(1, 0), SetStringTip(STR_R3R_DISPATCH_POOL_ASSIGNED_USERS, STR_R3R_DISPATCH_POOL_ASSIGNED_USERS_TOOLTIP),
 	EndContainer(),
 
 	NWidget(NWID_HORIZONTAL),
@@ -4067,6 +4070,9 @@ public:
 		this->SetWidgetDisabledState(WID_SD_SLOTS_UP, !can_edit || !has_entry);
 		/* 第 451 轮续: 「规则」按钮打开整场（或整站）的规则程序，与有没有选中条目无关。 */
 		this->SetWidgetDisabledState(WID_SD_RULE, !can_edit);
+		/* R3R (第 653 轮, 需求3): 只读列表，选中条目且排程可用时可点。 */
+		const Station::R3RStationYard::R3RDispatchPoolEntry *const sel_entry = this->GetSelectedEntry();
+		this->SetWidgetDisabledState(WID_SD_ASSIGNED_USERS, sel_entry == nullptr || R3RDispatchEntryScheduleGui(*sel_entry) == nullptr);
 		this->DrawWidgets();
 	}
 
@@ -4161,6 +4167,16 @@ public:
 			case WID_SD_RULE:
 				this->OpenRuleProgram();
 				break;
+
+			case WID_SD_ASSIGNED_USERS: {
+				const Station::R3RStationYard::R3RDispatchPoolEntry *const e = this->GetSelectedEntry();
+				if (e == nullptr) break;
+				const OrderList *const ol = R3RDispatchEntryScheduleGui(*e);
+				if (ol == nullptr) break;
+				/* R3R (第 653 轮, 需求3 + Q3-8 B): 只列从本场领取该排程的段。 */
+				ShowR3RScheduleUsersWindow(ol->index, R3RScheduleUsersMode::Assigned, this->station_id, this->yard);
+				break;
+			}
 
 			default:
 				break;

@@ -4075,6 +4075,8 @@ STR_R3R_DISPATCH_POOL_DELETE_TOOLTIP                            :{BLACK}Remove t
 STR_R3R_DISPATCH_POOL_SLOTS_UP                                  :{BLACK}+
 STR_R3R_DISPATCH_POOL_SLOTS_DOWN                                :{BLACK}-
 STR_R3R_DISPATCH_POOL_SLOTS_TOOLTIP                             :{BLACK}How many trains may run this schedule at the same time
+STR_R3R_DISPATCH_POOL_ASSIGNED_USERS                            :{BLACK}Assigned users
+STR_R3R_DISPATCH_POOL_ASSIGNED_USERS_TOOLTIP                    :{BLACK}List the segments currently assigned this schedule from this yard
 STR_R3R_DISPATCH_RULE_SEL                                       :{BLACK}Rule: {STRING}
 STR_R3R_DISPATCH_RULE_VAR_NONE                                  :{BLACK}no limit
 STR_R3R_DISPATCH_RULE_VAR_SPEED                                 :{BLACK}max speed
@@ -4211,8 +4213,16 @@ STR_R3R_SCHEDULE_RENAME                                         :Rename
 STR_R3R_SCHEDULE_RENAME_TOOLTIP                                 :{BLACK}Give the selected schedule a name of your own
 STR_R3R_SCHEDULE_EDIT                                           :Edit schedule
 STR_R3R_SCHEDULE_EDIT_TOOLTIP                                   :{BLACK}Open the order window of the selected schedule
-STR_R3R_SCHEDULE_PREVIEW                                        :Users
-STR_R3R_SCHEDULE_PREVIEW_TOOLTIP                                :{BLACK}List the trains which currently run the selected schedule
+STR_R3R_SCHEDULE_PREVIEW                                        :{BLACK}Own users
+STR_R3R_SCHEDULE_PREVIEW_TOOLTIP                                :{BLACK}List the segments whose own schedule is the selected schedule
+STR_R3R_SCHEDULE_PREVIEW_ASSIGNED                               :{BLACK}Assigned users
+STR_R3R_SCHEDULE_PREVIEW_ASSIGNED_TOOLTIP                       :{BLACK}List the segments currently assigned this schedule by the dispatch pool (not couple borrows)
+STR_R3R_SCHEDULE_USERS_CAPTION_SELF                             :{BLACK}Segments using this schedule as own: {RAW_STRING}
+STR_R3R_SCHEDULE_USERS_CAPTION_ASSIGNED                         :{BLACK}Segments assigned this schedule: {RAW_STRING}
+STR_R3R_SCHEDULE_USERS_CAPTION_STATION                          :{BLACK}Segments assigned this schedule from this yard: {RAW_STRING}
+STR_R3R_SCHEDULE_USERS_EMPTY                                    :{BLACK}No matching segments
+STR_R3R_SCHEDULE_USERS_ROW                                      :{BLACK}Segment {NUM}/{NUM}: {RAW_STRING} (unit {NUM})
+STR_R3R_SCHEDULE_USERS_TOOLTIP                                  :{BLACK}Lists the matching segments; foreign companies' segments are listed read-only. Click a row to open the orders window of that segment's train
 STR_R3R_SCHEDULE_PUBLIC                                         :Public
 STR_R3R_SCHEDULE_PUBLIC_TOOLTIP                                 :{BLACK}Let other companies point their trains at this schedule
 STR_R3R_SCHEDULE_UNNAMED                                        :Unnamed schedule
@@ -4975,6 +4985,14 @@ STR_VEHICLE_DETAIL_TAB_CAPACITIES                               :{BLACK}Capaciti
 STR_VEHICLE_DETAILS_TRAIN_CAPACITIES_TOOLTIP                    :{BLACK}Show capacities of each vehicle
 STR_VEHICLE_DETAIL_TAB_TOTAL_CARGO                              :{BLACK}Total Cargo
 STR_VEHICLE_DETAILS_TRAIN_TOTAL_CARGO_TOOLTIP                   :{BLACK}Show total capacity of train, split by cargo type
+STR_VEHICLE_DETAIL_TAB_SCHEDULE                                 :{BLACK}Schedules
+STR_VEHICLE_DETAILS_TRAIN_SCHEDULE_TOOLTIP                      :{BLACK}Show each segment's own and assigned schedules; click a schedule to edit it
+STR_VEHICLE_DETAILS_SCHEDULE_SEGMENT                            :{BLACK}Segment {NUM}/{NUM}: {RAW_STRING} (unit {NUM})
+STR_VEHICLE_DETAILS_SCHEDULE_OWN                                :{BLACK}  Own schedule: {RAW_STRING}
+STR_VEHICLE_DETAILS_SCHEDULE_ASSIGNED                           :{BLACK}  Assigned schedule: {RAW_STRING}
+STR_VEHICLE_DETAILS_SCHEDULE_ASSIGNED_PARKED                    :{BLACK}  Assigned schedule: {RAW_STRING} (parked while coupled)
+STR_VEHICLE_DETAILS_SCHEDULE_BORROWED                           :{BLACK}  Borrowed schedule: {RAW_STRING}
+STR_VEHICLE_DETAILS_SCHEDULE_NONE                               :None
 
 STR_VEHICLE_DETAILS_TRAIN_ARTICULATED_RV_CAPACITY               :{BLACK}Capacity: {LTBLUE}{RAW_STRING}
 

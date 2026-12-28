@@ -1275,10 +1275,12 @@ public:
 	 * @param stats 领取方这列车的性能快照（第 451 轮起用于求值池条目的分配规则）。
 	 *              nullptr 或 !valid 时，带规则的条目一律视为不匹配。 */
 	int      R3RDispatchPoolPick(uint16_t yard, uint32_t except_schedule, uint32_t &out_schedule, const R3RDispatchClaimStats *stats = nullptr) const;
-	/** R3R: 领取成功后占掉一个坑位（按排程查找）。 */
-	bool     R3RDispatchPoolAcquire(uint32_t schedule);
-	/** R3R: 归还一个坑位（按排程查找全部车站的场）。 */
+	/** R3R: 领取成功后占掉一个坑位（精确到领取时所在场；第 653 轮改为不再跨场乱扣）。 */
+	bool     R3RDispatchPoolAcquire(uint32_t schedule, uint16_t yard);
+	/** R3R: 归还一个坑位（按排程查找全部车站的场；旧存档兜底用）。 */
 	bool     R3RDispatchPoolRelease(uint32_t schedule);
+	/** R3R (第 653 轮, KI-881): 精确归还本车站指定场里该排程的坑位。 */
+	bool     R3RDispatchPoolReleaseAt(uint16_t yard, uint32_t schedule);
 
 	void RecomputeCatchment(bool no_clear_nearby_lists = false);
 	static void RecomputeCatchmentForAll();

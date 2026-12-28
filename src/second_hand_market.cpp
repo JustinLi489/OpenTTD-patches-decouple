@@ -201,17 +201,11 @@ static void R3RMarketTransferChain(Vehicle *head, CompanyID seller, CompanyID bu
 
 	/* Release dispatch-pool slots and detach every schedule from the seller. */
 	for (Vehicle *u : chain) {
-		OrderList *pool_table = nullptr;
-		if (u->r3r_follow_pool && u->r3r_follow_orders != nullptr) {
-			pool_table = u->r3r_follow_orders;
-		} else if (u->r3r_pool_orders != nullptr) {
-			pool_table = u->r3r_pool_orders;
-		}
-		if (pool_table != nullptr) {
-			const uint32_t schedule = pool_table->index.base();
-			for (Station *st : Station::Iterate()) {
-				if (st->R3RDispatchPoolRelease(schedule)) break;
-			}
+		/* R3R (第 653 轮, KI-881): 按领取归属精确归还坑位（旧逻辑按排程跨站盲放）。 */
+		if ((u->r3r_follow_pool && u->r3r_follow_orders != nullptr) ||
+				u->r3r_pool_orders != nullptr ||
+				u->r3r_pool_schedule != R3R_POOL_CLAIM_NO_SCHEDULE) {
+			(void)R3RReleaseDispatchPoolClaim(u, "market-sold");
 		}
 
 		if (u->orders != nullptr || u->orders_backup != nullptr || u->IsR3RFollower() ||
@@ -231,6 +225,9 @@ static void R3RMarketTransferChain(Vehicle *head, CompanyID seller, CompanyID bu
 		u->r3r_pool_real_index = INVALID_VEH_ORDER_ID;
 		u->r3r_pool_implicit_index = INVALID_VEH_ORDER_ID;
 		u->r3r_pool_timetable_index = INVALID_VEH_ORDER_ID;
+		u->r3r_pool_schedule = R3R_POOL_CLAIM_NO_SCHEDULE;
+		u->r3r_pool_station = R3R_POOL_CLAIM_NO_STATION;
+		u->r3r_pool_yard = R3R_POOL_CLAIM_NO_YARD;
 		u->r3r_orders_borrowed = false;
 		u->orders_backup_real_index = INVALID_VEH_ORDER_ID;
 		u->orders_backup_implicit_index = INVALID_VEH_ORDER_ID;

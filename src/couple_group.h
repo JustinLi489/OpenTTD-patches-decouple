@@ -774,4 +774,30 @@ std::vector<const Vehicle *> R3RSegmentHiddenHeads(const Vehicle *chain);
  */
 void R3RSegmentTableReset();
 
+/**
+ * R3R (第 653 轮, 需求3): 一个段头车及其三条排程指针。
+ *
+ * 「段」= 链头或携带 SegmentFront 标记（★）的段头车（与 R3RGetSegmentHeads() /
+ * R3RSegmentHiddenHeads() 同口径）。三个指针（玩家口径）：
+ *  - #own      = 本来最原始的自有排程（Vehicle::orders，旧借用布局认 orders_backup）；
+ *  - #assigned = 调度池分配来的排程（跑着时是 r3r_follow_pool 的 follow_orders，
+ *                耦合期间挂起时是 r3r_pool_orders）；不含耦合借用；
+ *  - #borrowed = 耦合借用的排程（r3r_follow_orders 且非池表；旧布局为 orders）。
+ */
+struct R3RSegmentScheduleInfo {
+	const Vehicle *seg;        ///< 段头车（链头或 ★ 车）。
+	uint index;                ///< 段序号（1 起）。
+	uint total;                ///< 链内总段数。
+	const OrderList *own;      ///< 指针一：自有排程。
+	const OrderList *assigned; ///< 指针二：分配来的排程（调度池）。
+	const OrderList *borrowed; ///< 指针三：借用排程（耦合）。
+	bool assigned_parked;      ///< #assigned 来自挂起的 r3r_pool_orders（耦合期间）。
+};
+
+/** R3R (第 653 轮, 需求3): 按链序枚举一条链的全部段及其三条排程指针。 */
+std::vector<R3RSegmentScheduleInfo> R3RGetChainSegmentSchedules(const Vehicle *chain);
+
+/** R3R (第 653 轮, 需求3): 枚举全存档所有列车链的每一个段。 */
+std::vector<R3RSegmentScheduleInfo> R3RGetAllSegmentSchedules();
+
 #endif /* COUPLE_GROUP_H */

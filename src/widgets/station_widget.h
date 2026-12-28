@@ -62,6 +62,7 @@ enum StationDispatchWidgets : WidgetID {
 	WID_SD_SLOTS_DOWN,   ///< Decrease the slots of the selected entry.
 	WID_SD_SLOTS_UP,     ///< Increase the slots of the selected entry.
 	WID_SD_RULE,         ///< R3R (round 451): open the allocation rule program editor of this yard.
+	WID_SD_ASSIGNED_USERS, ///< R3R (round 653): list the segments assigned this schedule from this yard.
 };
 
 /** Widgets of the #DispatchProgramWindow class (R3R dispatch allocation rule program). */

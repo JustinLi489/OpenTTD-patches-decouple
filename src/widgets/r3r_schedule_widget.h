@@ -18,11 +18,19 @@ enum R3RScheduleWidgets : WidgetID {
 	WID_SCHED_NEW,            ///< Create an empty loose (ownerless) schedule right away.
 	WID_SCHED_RENAME,         ///< Rename the selected schedule.
 	WID_SCHED_EDIT,           ///< Open the order window of the selected schedule.
-	WID_SCHED_PREVIEW,        ///< List the trains which point at the selected schedule.
+	WID_SCHED_PREVIEW_SELF,   ///< R3R (round 653): list the segments whose own schedule is the selected schedule.
+	WID_SCHED_PREVIEW_ASSIGNED, ///< R3R (round 653): list the segments assigned the selected schedule by the dispatch pool.
 	WID_SCHED_PUBLIC,         ///< Publish the selected schedule (other companies may use it).
 	WID_SCHED_DELETE,         ///< Delete the selected loose schedule from the pool.
 	WID_SCHED_ASSIGN,         ///< Open the picker which points one of our trains at the selected schedule.
 	WID_SCHED_HINT,           ///< Permanent explanation of the assignment semantics.
+};
+
+/** Widgets of the #R3RScheduleUsersWindow class (round 653: segments using a schedule). */
+enum R3RScheduleUsersWidgets : WidgetID {
+	WID_SCHED_U_CAPTION,   ///< Caption of the window.
+	WID_SCHED_U_LIST,      ///< List of matching segments.
+	WID_SCHED_U_SCROLLBAR, ///< Scrollbar of the list.
 };
 
 /** Widgets of the #R3RScheduleAssignWindow class (the train picker of "Assign"). */

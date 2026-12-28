@@ -1278,6 +1278,17 @@ void Vehicle::PreDestructor()
 	InvalidateVehicleListWindows(this->type);
 
 	this->cargo.Truncate();
+	/* R3R (第 653 轮, KI-881): 车辆销毁（卖出/撞毁/公司清理）前必须归还它占用的
+	 * 调度池坑位。旧版这里只删订单表、全代码库没有任何销毁路径调用 Release ⇒
+	 * 一列正在跑调度池排程的列车被卖掉就永久泄漏一个坑位（玩家现场：3 列车
+	 * 领到排程，池里却显示占了 4 个坑）。放在 DeleteVehicleOrders 之前：旧存档
+	 * 兜底路径还需要从 r3r_follow_orders / r3r_pool_orders 推导排程。 */
+	if (this->type == VehicleType::Train &&
+			(this->r3r_pool_schedule != R3R_POOL_CLAIM_NO_SCHEDULE ||
+			 (this->r3r_follow_pool && this->r3r_follow_orders != nullptr) ||
+			 this->r3r_pool_orders != nullptr)) {
+		(void)R3RReleaseDispatchPoolClaim(this, "destroy");
+	}
 	DeleteVehicleOrders(this);
 	/* R3R: release the backed-up order list (the locomotive's own schedule
 	 * parked here while it was executing a coupled consist's schedule).

@@ -37,6 +37,7 @@
 #include "elrail_func.h"
 #include "station_base.h"
 #include "station_cmd.h"
+#include <map>
 #include "station_container.h"
 #include "station_func.h"
 #include "station_kdtree.h"
@@ -2337,13 +2338,30 @@ uint16_t Station::R3RDispatchPoolPrune(uint16_t yard)
 	if (pool_ptr == nullptr) return 0;
 	std::vector<R3RStationYard::R3RDispatchPoolEntry> &pool = *pool_ptr;
 	const size_t before = pool.size();
+	std::vector<uint32_t> removed_schedules;
+	for (const R3RStationYard::R3RDispatchPoolEntry &e : pool) {
+		if (!R3RDispatchEntryUsable(e)) {
+			const uint32_t schedule = R3RDispatchEntryScheduleIndex(e);
+			if (schedule != R3R_DISPATCH_NO_SCHEDULE) removed_schedules.push_back(schedule);
+		}
+	}
 	pool.erase(std::remove_if(pool.begin(), pool.end(), [](const R3RStationYard::R3RDispatchPoolEntry &e) {
 		return !R3RDispatchEntryUsable(e);
 	}), pool.end());
 	for (R3RStationYard::R3RDispatchPoolEntry &e : pool) {
 		if (e.limit == 0) e.limit = 1;
-		/* 陈旧占位（理论上不该出现）：宁可放掉也不要把坑位永久锁死。 */
-		if (e.issued > e.limit) e.issued = 0;
+		/* R3R (第 653 轮, KI-881): 这里不再把 issued 抹成 0（那是掩盖账实错位）。
+		 * 删除的条目已在上面记下排程，对应持有者的归属字段下一步标记作废。 */
+	}
+	if (!removed_schedules.empty()) {
+		const uint16_t station_index = static_cast<uint16_t>(this->index.base());
+		for (Vehicle *v : Vehicle::Iterate()) {
+			if (v->r3r_pool_station != station_index || v->r3r_pool_yard != yard) continue;
+			if (std::find(removed_schedules.begin(), removed_schedules.end(), v->r3r_pool_schedule) != removed_schedules.end()) {
+				v->r3r_pool_station = R3R_POOL_CLAIM_NO_STATION;
+				v->r3r_pool_yard = R3R_POOL_CLAIM_VOID_YARD;
+			}
+		}
 	}
 	return static_cast<uint16_t>(before - pool.size());
 }
@@ -2442,7 +2460,20 @@ bool Station::R3RDispatchPoolRemove(uint16_t yard, uint16_t index)
 	if (pool_ptr == nullptr) return false;
 	std::vector<R3RStationYard::R3RDispatchPoolEntry> &pool = *pool_ptr;
 	if (index >= pool.size()) return false;
+	const uint32_t removed_schedule = R3RDispatchEntryScheduleIndex(pool[index]);
 	pool.erase(pool.begin() + index);
+	if (removed_schedule != R3R_DISPATCH_NO_SCHEDULE) {
+		/* R3R (第 653 轮, KI-881): 条目被删除后，仍持有该条目的车辆归属于此的坑位
+		 * 已不存在。把它们的归属标记作废，之后归还/销毁时不会误扣重新加回来的条目。 */
+		const uint16_t station_index = static_cast<uint16_t>(this->index.base());
+		for (Vehicle *v : Vehicle::Iterate()) {
+			if (v->r3r_pool_schedule == removed_schedule &&
+					v->r3r_pool_station == station_index && v->r3r_pool_yard == yard) {
+				v->r3r_pool_station = R3R_POOL_CLAIM_NO_STATION;
+				v->r3r_pool_yard = R3R_POOL_CLAIM_VOID_YARD;
+			}
+		}
+	}
 	return true;
 }
 
@@ -2455,7 +2486,11 @@ bool Station::R3RDispatchPoolSetLimit(uint16_t yard, uint16_t index, uint16_t li
 	const uint16_t cap = R3RDispatchPoolCapacity();
 	R3RStationYard::R3RDispatchPoolEntry &e = pool[index];
 	e.limit = std::max<uint16_t>(1, std::min<uint16_t>(limit == 0 ? 1 : limit, cap));
-	if (e.issued > e.limit) e.issued = e.limit;
+	/* R3R (第 653 轮, KI-882, 玩家拍板 C-1): 不截断 issued。往下调 limit 不打断
+	 * 已经在跑的列车，允许 issued > limit 表示「超员在跑」；新领用由 Pick/Acquire
+	 * 的 `issued >= max(1, limit)` 挡住，等旧车归还降到 limit 以下才恢复发牌。
+	 * 旧实现把 issued 截成新 limit 会丢失在跑车占用 ⇒ 可超 limit 发牌、归还夹 0
+	 * 后账实永久错位。PoolRemaining 已按 limit>issued 取 0 处理，无需改。 */
 	return true;
 }
 
@@ -2733,30 +2768,35 @@ int Station::R3RDispatchPoolPick(uint16_t yard, uint32_t except_schedule, uint32
 	return static_cast<int>(pick);
 }
 
-bool Station::R3RDispatchPoolAcquire(uint32_t schedule)
+bool Station::R3RDispatchPoolAcquire(uint32_t schedule, uint16_t yard)
 {
 	if (schedule == R3R_DISPATCH_NO_SCHEDULE) return false;
-	/* 第 420 轮 (KI-599): 整站池（yard == R3R_YARD_NONE）同样参与坑位收发。 */
-	auto try_acquire = [schedule](std::vector<R3RStationYard::R3RDispatchPoolEntry> &pool) -> int {
-		for (R3RStationYard::R3RDispatchPoolEntry &e : pool) {
-			if (R3RDispatchEntryScheduleIndex(e) != schedule) continue;
-			if (e.issued >= std::max<uint16_t>(1, e.limit)) return -1; // 找到了但已满
-			e.issued++;
-			return 1;
-		}
-		return 0;
-	};
-	/* 同一张排程可能被登记在本站的多个场里：按场顺序找第一个还有坑位的场，
-	 * 只有「全都满了」才算失败（旧写法遇到第一个满的场就直接失败）。 */
-	for (R3RStationYard &y : this->r3r_yards) {
-		if (try_acquire(y.pool) > 0) {
-			/* R3R (第 613 轮续, KI-851): 坑位（issued）一改就要让调度池窗口重绘，
-			 * 否则窗口只在增删改命令时才刷新，列车领取后「已用/总坑位」不即时变。 */
-			InvalidateWindowData(WindowClass::StationDispatch, this->index, 0);
-			return true;
-		}
+	/* R3R (第 653 轮, KI-881): 精确在「Pick 挑中的那个场」占坑。
+	 * 旧实现按场顺序扫描全站找第一个有空位的场，可能和 Pick 实际展示/选中的
+	 * 场不是同一个（同一排程登记多处时），归还端再按旧扫描顺序扣，必然错账。 */
+	std::vector<R3RStationYard::R3RDispatchPoolEntry> *const pool_ptr = this->R3RDispatchPoolRef(yard);
+	if (pool_ptr == nullptr) return false;
+	for (R3RStationYard::R3RDispatchPoolEntry &e : *pool_ptr) {
+		if (R3RDispatchEntryScheduleIndex(e) != schedule) continue;
+		if (e.issued >= std::max<uint16_t>(1, e.limit)) return false; // 已满
+		e.issued++;
+		/* R3R (第 613 轮续, KI-851): 坑位（issued）一改就要让调度池窗口重绘，
+		 * 否则窗口只在增删改命令时才刷新，列车领取后「已用/总坑位」不即时变。 */
+		InvalidateWindowData(WindowClass::StationDispatch, this->index, 0);
+		return true;
 	}
-	if (try_acquire(this->r3r_whole_pool) > 0) {
+	return false;
+}
+
+bool Station::R3RDispatchPoolReleaseAt(uint16_t yard, uint32_t schedule)
+{
+	if (schedule == R3R_DISPATCH_NO_SCHEDULE) return false;
+	std::vector<R3RStationYard::R3RDispatchPoolEntry> *const pool_ptr = this->R3RDispatchPoolRef(yard);
+	if (pool_ptr == nullptr) return false;
+	for (R3RStationYard::R3RDispatchPoolEntry &e : *pool_ptr) {
+		if (R3RDispatchEntryScheduleIndex(e) != schedule) continue;
+		if (e.issued == 0) return false;
+		e.issued--;
 		InvalidateWindowData(WindowClass::StationDispatch, this->index, 0);
 		return true;
 	}
@@ -2766,10 +2806,14 @@ bool Station::R3RDispatchPoolAcquire(uint32_t schedule)
 bool Station::R3RDispatchPoolRelease(uint32_t schedule)
 {
 	if (schedule == R3R_DISPATCH_NO_SCHEDULE) return false;
+	/* R3R (第 653 轮, KI-881): 旧存档兜底路径：只在 issued > 0 的条目上扣，
+	 * 不能像旧版那样「找到同排程条目就返回 true」——那会把前面一个 issued==0 的
+	 * 场/站当成释放成功，真正占坑的场永久泄漏。 */
 	auto try_release = [schedule](std::vector<R3RStationYard::R3RDispatchPoolEntry> &pool) -> bool {
 		for (R3RStationYard::R3RDispatchPoolEntry &e : pool) {
 			if (R3RDispatchEntryScheduleIndex(e) != schedule) continue;
-			if (e.issued > 0) e.issued--;
+			if (e.issued == 0) continue;
+			e.issued--;
 			return true;
 		}
 		return false;
@@ -2786,6 +2830,189 @@ bool Station::R3RDispatchPoolRelease(uint32_t schedule)
 		return true;
 	}
 	return false;
+}
+
+/**
+ * R3R (第 653 轮, KI-881): 车辆归还自己占用的调度池坑位。
+ *
+ * 优先按领取时记录在车辆上的 (station, yard, schedule) 精确归还；只有旧存档
+ * （没有这三个字段，station/yard 仍是默认哨兵）才回退到旧的跨站扫描。
+ * 已完成/已作废的归属字段在函数末尾统一清空，避免重复归还。
+ *
+ * @param v   车辆（只有真正占坑的那一节会带非默认归属字段/池标志）。
+ * @param why 调用来源标签（诊断用）。
+ * @return true 表示确实扣减了一个坑位。
+ */
+bool R3RReleaseDispatchPoolClaim(Vehicle *v, const char *why)
+{
+	if (v == nullptr) return false;
+	const uint32_t schedule = v->r3r_pool_schedule;
+	const uint16_t station_index = v->r3r_pool_station;
+	const uint16_t yard = v->r3r_pool_yard;
+	bool released = false;
+
+	if (schedule != R3R_POOL_CLAIM_NO_SCHEDULE) {
+		if (station_index == R3R_POOL_CLAIM_NO_STATION && yard == R3R_POOL_CLAIM_NO_YARD) {
+			/* 旧存档（未记录站/场）：按排程跨站兜底扫描。 */
+			for (Station *st : Station::Iterate()) {
+				if (st->R3RDispatchPoolRelease(schedule)) {
+					released = true;
+					break;
+				}
+			}
+		} else if (station_index != R3R_POOL_CLAIM_NO_STATION &&
+				yard != R3R_POOL_CLAIM_NO_YARD && yard != R3R_POOL_CLAIM_VOID_YARD) {
+			Station *const st = Station::GetIfValid(StationID(station_index));
+			if (st != nullptr) released = st->R3RDispatchPoolReleaseAt(yard, schedule);
+		}
+		/* NO_STATION + VOID_YARD = 条目已删除/作废 ⇒ 不扣任何东西。 */
+	} else {
+		/* 更旧的存档：连排程归属字段也没有，只能从池标志推导。 */
+		OrderList *pool_table = nullptr;
+		if (v->r3r_follow_pool && v->r3r_follow_orders != nullptr) {
+			pool_table = v->r3r_follow_orders;
+		} else if (v->r3r_pool_orders != nullptr) {
+			pool_table = v->r3r_pool_orders;
+		}
+		if (pool_table != nullptr) {
+			const uint32_t old_schedule = pool_table->index.base();
+			for (Station *st : Station::Iterate()) {
+				if (st->R3RDispatchPoolRelease(old_schedule)) {
+					released = true;
+					break;
+				}
+			}
+		}
+	}
+
+	if (released) {
+		Debug(misc, 6, "R3R dispatch pool claim released: veh={} schedule={} station={} yard={} why={}",
+				v->index.base(), schedule, station_index, yard, why);
+	}
+	v->r3r_pool_schedule = R3R_POOL_CLAIM_NO_SCHEDULE;
+	v->r3r_pool_station = R3R_POOL_CLAIM_NO_STATION;
+	v->r3r_pool_yard = R3R_POOL_CLAIM_NO_YARD;
+	return released;
+}
+
+/**
+ * R3R (第 653 轮, KI-881): 读档后按「实际占坑的车辆」对账 issued。
+ *
+ * 1.1.4eta 及更早版本的 issued 是多条路径共同加减出来的账本，已经出现卖出/撞毁
+ * 不还坑、跨站误放等泄漏。修复版在车辆上记录了精确归属；本函数以「仍带调度池
+ * 标志的车辆」为唯一真相：先把所有条目的 issued 清零，再把每个占坑车辆计到对应
+ * 条目（旧存档没有归属字段的，按确定性顺序分配并回填归属字段）。这样旧存档
+ * 里多出来的幽灵坑位在读档时自动消失，且两端跑同一段确定性逻辑。
+ *
+ * 放在 afterload 的 R3RDispatchPoolMigrateLegacyEntries() 之后调用：车辆/订单表
+ * 都已解析完毕。
+ */
+void R3RDispatchPoolReconcile()
+{
+	struct EntryRef {
+		Station *st;
+		uint16_t yard;
+		size_t index;
+	};
+	std::map<uint32_t, std::vector<EntryRef>> entries;
+	std::map<uint32_t, std::vector<Vehicle *>> holders;
+
+	/* 1. 收集全部池条目并清零 issued。 */
+	for (Station *st : Station::Iterate()) {
+		auto clear_pool = [&entries](Station *s, uint16_t yard, std::vector<Station::R3RStationYard::R3RDispatchPoolEntry> &pool) {
+			for (size_t i = 0; i < pool.size(); i++) {
+				pool[i].issued = 0;
+				const uint32_t schedule = R3RDispatchEntryScheduleIndex(pool[i]);
+				if (schedule != Station::R3R_DISPATCH_NO_SCHEDULE) {
+					entries[schedule].push_back(EntryRef{ s, yard, i });
+				}
+			}
+		};
+		for (uint16_t y = 1; y <= st->R3RNumYards(); y++) {
+			clear_pool(st, y, st->r3r_yards[y - 1].pool);
+		}
+		clear_pool(st, Station::R3R_YARD_NONE, st->r3r_whole_pool);
+	}
+
+	/* 2. 收集所有仍占着坑位的车辆（跑着池表 follow_pool，或耦合期间挂起在 pool_orders）。 */
+	for (Vehicle *v : Vehicle::Iterate()) {
+		if (v->type != VehicleType::Train) continue;
+		uint32_t schedule = v->r3r_pool_schedule;
+		const bool flags_active = (v->r3r_follow_pool && v->r3r_follow_orders != nullptr) || v->r3r_pool_orders != nullptr;
+		if (schedule == R3R_POOL_CLAIM_NO_SCHEDULE && flags_active) {
+			OrderList *const pool = (v->r3r_follow_pool && v->r3r_follow_orders != nullptr) ? v->r3r_follow_orders : v->r3r_pool_orders;
+			if (pool != nullptr) schedule = pool->index.base();
+		}
+		if (schedule == R3R_POOL_CLAIM_NO_SCHEDULE || !flags_active) {
+			/* 没有实际占坑（含陈旧字段）：清空归属，避免以后误扣。 */
+			v->r3r_pool_schedule = R3R_POOL_CLAIM_NO_SCHEDULE;
+			v->r3r_pool_station = R3R_POOL_CLAIM_NO_STATION;
+			v->r3r_pool_yard = R3R_POOL_CLAIM_NO_YARD;
+			continue;
+		}
+		v->r3r_pool_schedule = schedule;
+		holders[schedule].push_back(v);
+	}
+
+	/* 3. 逐排程对账：精确归属的直接计数；旧存档没归属字段的按确定性顺序分配并回填，
+	 *    指向已删除条目的标记为作废（归还时不再误扣）。 */
+	for (const auto &kv : holders) {
+		const uint32_t schedule = kv.first;
+		const auto entry_it = entries.find(schedule);
+		if (entry_it == entries.end()) {
+			/* 排程已不在任何池里：没有可归还的条目，标记作废。 */
+			for (Vehicle *v : kv.second) {
+				v->r3r_pool_station = R3R_POOL_CLAIM_NO_STATION;
+				v->r3r_pool_yard = R3R_POOL_CLAIM_VOID_YARD;
+			}
+			continue;
+		}
+		const std::vector<EntryRef> &es = entry_it->second;
+		std::vector<Vehicle *> legacy;
+		for (Vehicle *v : kv.second) {
+			const uint16_t station_index = v->r3r_pool_station;
+			const uint16_t yard = v->r3r_pool_yard;
+			if (station_index == R3R_POOL_CLAIM_NO_STATION && yard == R3R_POOL_CLAIM_NO_YARD) {
+				legacy.push_back(v);
+				continue;
+			}
+			bool matched = false;
+			if (yard != R3R_POOL_CLAIM_VOID_YARD) {
+				for (const EntryRef &e : es) {
+					if (static_cast<uint16_t>(e.st->index.base()) != station_index) continue;
+					if (e.yard != yard) continue;
+					e.st->R3RDispatchPoolRef(e.yard)->at(e.index).issued++;
+					matched = true;
+					break;
+				}
+			}
+			if (!matched) {
+				/* 领取的条目已被删除（站/场重编号或手动删除）：坑位作废。 */
+				v->r3r_pool_station = R3R_POOL_CLAIM_NO_STATION;
+				v->r3r_pool_yard = R3R_POOL_CLAIM_VOID_YARD;
+			}
+		}
+		/* 旧存档车辆：按最少分配的条目均衡放置（确定性：按 stations/yards 收集顺序）。 */
+		for (Vehicle *v : legacy) {
+			const EntryRef *best = nullptr;
+			uint16_t best_issued = UINT16_MAX;
+			for (const EntryRef &e : es) {
+				auto &entry = e.st->R3RDispatchPoolRef(e.yard)->at(e.index);
+				if (best == nullptr || entry.issued < best_issued) {
+					best = &e;
+					best_issued = entry.issued;
+				}
+			}
+			if (best == nullptr) {
+				v->r3r_pool_station = R3R_POOL_CLAIM_NO_STATION;
+				v->r3r_pool_yard = R3R_POOL_CLAIM_VOID_YARD;
+				continue;
+			}
+			best->st->R3RDispatchPoolRef(best->yard)->at(best->index).issued++;
+			v->r3r_pool_station = static_cast<uint16_t>(best->st->index.base());
+			v->r3r_pool_yard = best->yard;
+		}
+	}
 }
 
 bool R3RStationYardIsFull(const Station *st, uint16_t yard)
@@ -3048,6 +3275,19 @@ CommandCost CmdR3RRemoveStationYard(DoCommandFlags flags, StationID station_id, 
 
 	if (flags.Test(DoCommandFlag::Execute)) {
 		R3RRemapOrdersAfterYardRemoval(st->index, yard);
+		/* R3R (第 653 轮, KI-881): 车辆上记录的调度池领取场号与订单场号同构，
+		 * 删场后其后各场前移一位：被删场的坑位作废，其余场号跟着前移。 */
+		const uint16_t station_index = static_cast<uint16_t>(st->index.base());
+		for (Vehicle *v : Vehicle::Iterate()) {
+			if (v->r3r_pool_station != station_index) continue;
+			if (v->r3r_pool_yard == R3R_POOL_CLAIM_NO_YARD || v->r3r_pool_yard == R3R_POOL_CLAIM_VOID_YARD) continue;
+			if (v->r3r_pool_yard == yard) {
+				v->r3r_pool_station = R3R_POOL_CLAIM_NO_STATION;
+				v->r3r_pool_yard = R3R_POOL_CLAIM_VOID_YARD;
+			} else if (v->r3r_pool_yard > yard) {
+				v->r3r_pool_yard--;
+			}
+		}
 		st->R3RRemoveYard(yard);
 
 		/* 场号变了，站场窗口与所有订单窗口的场标签都要重画。 */
@@ -3118,7 +3358,8 @@ CommandCost CmdR3RRemoveDispatchPoolEntry(DoCommandFlags flags, StationID statio
 
 /**
  * R3R (第 416 轮): 改一条池条目的坑位（同时可领用的列车数）。往下调不会打断
- * 已经借出去的列车，只是暂时不再发新的。
+ * 已经借出去的列车，只是暂时不再发新的。R3R (第 653 轮, C-1): 已占用数 issued
+ * 不截断，可能暂时大于 limit（超员在跑），待旧车归还后才恢复发牌。
  */
 CommandCost CmdR3RSetDispatchPoolLimit(DoCommandFlags flags, StationID station_id, uint16_t yard, uint16_t index, uint16_t limit)
 {

@@ -3284,6 +3284,7 @@ static_assert(WID_VD_DETAILS_TRAIN_VEHICLES   == WID_VD_DETAILS_CARGO_CARRIED + 
 static_assert(WID_VD_DETAILS_CAPACITY_OF_EACH == WID_VD_DETAILS_CARGO_CARRIED + TDW_TAB_CAPACITY);
 static_assert(WID_VD_DETAILS_TOTAL_CARGO      == WID_VD_DETAILS_CARGO_CARRIED + TDW_TAB_TOTALS  );
 static_assert(WID_VD_DETAILS_PERFORMANCE      == WID_VD_DETAILS_CARGO_CARRIED + TDW_TAB_PERF  );
+static_assert(WID_VD_DETAILS_SCHEDULE         == WID_VD_DETAILS_CARGO_CARRIED + TDW_TAB_SCHEDULE);
 
 /** Vehicle details widgets (other than train). */
 static constexpr std::initializer_list<NWidgetPart> _nested_nontrain_vehicle_details_widgets = {
@@ -3344,6 +3345,8 @@ static constexpr std::initializer_list<NWidgetPart> _nested_train_vehicle_detail
 				SetStringTip(STR_VEHICLE_DETAIL_TAB_TOTAL_CARGO, STR_VEHICLE_DETAILS_TRAIN_TOTAL_CARGO_TOOLTIP), SetFill(1, 0), SetResize(1, 0),
 		NWidget(WWT_PUSHTXTBTN, Colours::Grey, WID_VD_DETAILS_PERFORMANCE), SetMinimalSize(80, 12),
 				SetStringTip(STR_VEHICLE_DETAIL_TAB_PERFORMANCE, STR_VEHICLE_DETAILS_TRAIN_PERFORMANCE_TOOLTIP), SetFill(1, 0), SetResize(1, 0),
+		NWidget(WWT_PUSHTXTBTN, Colours::Grey, WID_VD_DETAILS_SCHEDULE), SetMinimalSize(80, 12),
+				SetStringTip(STR_VEHICLE_DETAIL_TAB_SCHEDULE, STR_VEHICLE_DETAILS_TRAIN_SCHEDULE_TOOLTIP), SetFill(1, 0), SetResize(1, 0),
 		NWidget(WWT_RESIZEBOX, Colours::Grey),
 	EndContainer(),
 };
@@ -3352,6 +3355,7 @@ static constexpr std::initializer_list<NWidgetPart> _nested_train_vehicle_detail
 extern int GetTrainDetailsWndVScroll(VehicleID veh_id, TrainDetailsWindowTabs det_tab);
 extern void DrawTrainDetails(const Train *v, const Rect &r, int vscroll_pos, uint16_t vscroll_cap, TrainDetailsWindowTabs det_tab);
 extern bool R3RTrainDetailsCargoRowClick(VehicleID veh_id, Rect r, int line_height, int vscroll_pos, uint16_t vscroll_cap, Point pt);
+extern bool R3RTrainDetailsScheduleRowClick(VehicleID veh_id, Rect r, int line_height, int vscroll_pos, uint16_t vscroll_cap, Point pt);
 extern void DrawRoadVehDetails(const Vehicle *v, const Rect &r);
 extern void DrawShipDetails(const Vehicle *v, const Rect &r);
 extern void DrawAircraftDetails(const Aircraft *v, const Rect &r);
@@ -4117,12 +4121,14 @@ struct VehicleDetailsWindow : Window {
 			case WID_VD_DETAILS_CAPACITY_OF_EACH:
 			case WID_VD_DETAILS_TOTAL_CARGO:
 			case WID_VD_DETAILS_PERFORMANCE:
+			case WID_VD_DETAILS_SCHEDULE:
 				this->SetWidgetsLoweredState(false,
 					WID_VD_DETAILS_CARGO_CARRIED,
 					WID_VD_DETAILS_TRAIN_VEHICLES,
 					WID_VD_DETAILS_CAPACITY_OF_EACH,
 					WID_VD_DETAILS_TOTAL_CARGO,
-					WID_VD_DETAILS_PERFORMANCE);
+					WID_VD_DETAILS_PERFORMANCE,
+					WID_VD_DETAILS_SCHEDULE);
 
 				this->tab = (TrainDetailsWindowTabs)(widget - WID_VD_DETAILS_CARGO_CARRIED);
 				this->SetDirty();
@@ -4131,13 +4137,19 @@ struct VehicleDetailsWindow : Window {
 			/* R3R (第 629 轮, KI-862): clicking a wagon in the cargo tab expands/collapses
 			 * its origin-destination flows. */
 			case WID_VD_MATRIX: {
-				if (this->tab != TDW_TAB_CARGO) break;
+				if (this->tab != TDW_TAB_CARGO && this->tab != TDW_TAB_SCHEDULE) break;
 				const Vehicle *const v = Vehicle::Get(this->window_number);
 				if (v->type != VehicleType::Train) break;
 				const Rect r = this->GetWidget<NWidgetBase>(WID_VD_MATRIX)->GetCurrentRect()
 						.Shrink(WidgetDimensions::scaled.matrix, RectPadding::zero);
-				if (R3RTrainDetailsCargoRowClick(v->index, r, this->resize.step_height, this->vscroll->GetPosition(), this->vscroll->GetCapacity(), pt)) {
-					this->SetDirty();
+				if (this->tab == TDW_TAB_CARGO) {
+					if (R3RTrainDetailsCargoRowClick(v->index, r, this->resize.step_height, this->vscroll->GetPosition(), this->vscroll->GetCapacity(), pt)) {
+						this->SetDirty();
+					}
+				} else {
+					/* R3R (第 653 轮): 点排程行会打开排程编辑窗口，而 ShowOrdersWindow()
+					 * 可能立刻关闭并销毁本详情窗口 —— 因此这里绝不能再用 this。 */
+					(void)R3RTrainDetailsScheduleRowClick(v->index, r, this->resize.step_height, this->vscroll->GetPosition(), this->vscroll->GetCapacity(), pt);
 				}
 				break;
 			}

@@ -4073,6 +4073,8 @@ STR_R3R_DISPATCH_POOL_DELETE_TOOLTIP                            :{BLACK}把选�
 STR_R3R_DISPATCH_POOL_SLOTS_UP                                  :{BLACK}+
 STR_R3R_DISPATCH_POOL_SLOTS_DOWN                                :{BLACK}-
 STR_R3R_DISPATCH_POOL_SLOTS_TOOLTIP                             :{BLACK}这份班次最多可同时分配给几列车
+STR_R3R_DISPATCH_POOL_ASSIGNED_USERS                            :{BLACK}查看分配得该排程的段
+STR_R3R_DISPATCH_POOL_ASSIGNED_USERS_TOOLTIP                    :{BLACK}查看正从本场领取这份排程的段
 STR_R3R_DISPATCH_RULE_SEL                                       :{BLACK}规则: {STRING}
 STR_R3R_DISPATCH_RULE_VAR_NONE                                  :{BLACK}无限制
 STR_R3R_DISPATCH_RULE_VAR_SPEED                                 :{BLACK}最高速度
@@ -4188,8 +4190,16 @@ STR_R3R_SCHEDULE_RENAME                                         :重命名
 STR_R3R_SCHEDULE_RENAME_TOOLTIP                                 :{BLACK}给选中的排程起一个自己的名字
 STR_R3R_SCHEDULE_EDIT                                           :编辑排程
 STR_R3R_SCHEDULE_EDIT_TOOLTIP                                   :{BLACK}打开选中排程的命令窗口
-STR_R3R_SCHEDULE_PREVIEW                                        :查看使用者
-STR_R3R_SCHEDULE_PREVIEW_TOOLTIP                                :{BLACK}列出正在使用选中排程的列车
+STR_R3R_SCHEDULE_PREVIEW                                        :{BLACK}自用该排程的段
+STR_R3R_SCHEDULE_PREVIEW_TOOLTIP                                :{BLACK}查看自有排程就是这份排程的段
+STR_R3R_SCHEDULE_PREVIEW_ASSIGNED                               :{BLACK}分配得该排程的段
+STR_R3R_SCHEDULE_PREVIEW_ASSIGNED_TOOLTIP                       :{BLACK}查看正从调度池分配得这份排程的段（不含耦合借用）
+STR_R3R_SCHEDULE_USERS_CAPTION_SELF                             :{BLACK}自用该排程的段：{RAW_STRING}
+STR_R3R_SCHEDULE_USERS_CAPTION_ASSIGNED                         :{BLACK}分配得该排程的段：{RAW_STRING}
+STR_R3R_SCHEDULE_USERS_CAPTION_STATION                          :{BLACK}本场分配得该排程的段：{RAW_STRING}
+STR_R3R_SCHEDULE_USERS_EMPTY                                    :{BLACK}没有符合条件的段
+STR_R3R_SCHEDULE_USERS_ROW                                      :{BLACK}第 {NUM}/{NUM} 段：{RAW_STRING}（车号 {NUM}）
+STR_R3R_SCHEDULE_USERS_TOOLTIP                                  :{BLACK}列出符合条件的段；别家公司的段只读列出。点击一行查看该段列车的订单窗口
 STR_R3R_SCHEDULE_PUBLIC                                         :公开
 STR_R3R_SCHEDULE_PUBLIC_TOOLTIP                                 :{BLACK}允许其它公司把列车指向这份排程
 STR_R3R_SCHEDULE_UNNAMED                                        :未命名排程
@@ -4972,6 +4982,14 @@ STR_VEHICLE_DETAIL_TAB_CAPACITIES                               :{BLACK}运载�
 STR_VEHICLE_DETAILS_TRAIN_CAPACITIES_TOOLTIP                    :{BLACK}显示列车的运载能力
 STR_VEHICLE_DETAIL_TAB_TOTAL_CARGO                              :{BLACK}全部货物
 STR_VEHICLE_DETAILS_TRAIN_TOTAL_CARGO_TOOLTIP                   :{BLACK}根据不同的挂车种类显示相应的总运力
+STR_VEHICLE_DETAIL_TAB_SCHEDULE                                 :{BLACK}排程
+STR_VEHICLE_DETAILS_TRAIN_SCHEDULE_TOOLTIP                      :{BLACK}显示每一段的自有排程与分配排程，点击排程可打开编辑窗口
+STR_VEHICLE_DETAILS_SCHEDULE_SEGMENT                            :{BLACK}第 {NUM}/{NUM} 段：{RAW_STRING}（车号 {NUM}）
+STR_VEHICLE_DETAILS_SCHEDULE_OWN                                :{BLACK}  自有排程：{RAW_STRING}
+STR_VEHICLE_DETAILS_SCHEDULE_ASSIGNED                           :{BLACK}  分配排程：{RAW_STRING}
+STR_VEHICLE_DETAILS_SCHEDULE_ASSIGNED_PARKED                    :{BLACK}  分配排程：{RAW_STRING}（耦合中挂起）
+STR_VEHICLE_DETAILS_SCHEDULE_BORROWED                           :{BLACK}  借用排程：{RAW_STRING}
+STR_VEHICLE_DETAILS_SCHEDULE_NONE                               :无
 
 STR_VEHICLE_DETAILS_TRAIN_ARTICULATED_RV_CAPACITY               :{BLACK}运力：{LTBLUE}{RAW_STRING}
 

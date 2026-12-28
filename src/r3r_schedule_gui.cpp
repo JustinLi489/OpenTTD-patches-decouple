@@ -40,6 +40,7 @@
 #include "vehicle_gui.h"
 #include "window_func.h"
 #include "window_gui.h"
+#include "couple_group.h"
 #include "couple_group_gui.h"
 #include "zoom_func.h"
 #include "widgets/r3r_schedule_widget.h"
@@ -65,13 +66,25 @@ static void ShowR3RScheduleAssignWindow(CompanyID company, OrderListID schedule)
  * an unnamed loose schedule to a generic label. Shared by the pool rows and the
  * train picker so both sides read the same text.
  */
-static std::string R3RScheduleLabelOf(const OrderList *ol)
+std::string R3RScheduleLabelOf(const OrderList *ol)
 {
 	if (ol == nullptr) return {};
 	if (!ol->GetR3RScheduleName().empty()) return ol->GetR3RScheduleName();
 	const Vehicle *const first = ol->GetFirstSharedVehicle();
 	if (first != nullptr) return GetString(STR_VEHICLE_NAME, first->index.base());
 	return GetString(STR_R3R_SCHEDULE_UNNAMED);
+}
+
+/** R3R (第 653 轮, 需求3): 进入给定排程的编辑窗口（有主→首车订单窗口；无主→无主排程编辑器）。 */
+void R3RShowScheduleEditorFor(const OrderList *ol)
+{
+	if (ol == nullptr) return;
+	const Vehicle *const first = ol->GetFirstSharedVehicle();
+	if (first != nullptr) {
+		ShowOrdersWindow(first);
+	} else {
+		ShowR3RScheduleEditor(const_cast<OrderList *>(ol));
+	}
 }
 
 static constexpr NWidgetPart _nested_r3r_schedule_widgets[] = {
@@ -99,7 +112,9 @@ static constexpr NWidgetPart _nested_r3r_schedule_widgets[] = {
 			NWidget(WWT_PUSHTXTBTN, Colours::Grey, WID_SCHED_NEW), SetMinimalSize(80, 12), SetStringTip(STR_R3R_SCHEDULE_NEW, STR_R3R_SCHEDULE_NEW_TOOLTIP),
 			NWidget(WWT_PUSHTXTBTN, Colours::Grey, WID_SCHED_RENAME), SetMinimalSize(80, 12), SetStringTip(STR_R3R_SCHEDULE_RENAME, STR_R3R_SCHEDULE_RENAME_TOOLTIP),
 			NWidget(WWT_PUSHTXTBTN, Colours::Grey, WID_SCHED_EDIT), SetMinimalSize(80, 12), SetStringTip(STR_R3R_SCHEDULE_EDIT, STR_R3R_SCHEDULE_EDIT_TOOLTIP),
-			NWidget(WWT_PUSHTXTBTN, Colours::Grey, WID_SCHED_PREVIEW), SetMinimalSize(80, 12), SetStringTip(STR_R3R_SCHEDULE_PREVIEW, STR_R3R_SCHEDULE_PREVIEW_TOOLTIP),
+			/* R3R (第 653 轮, 需求3): 「查看使用者」拆成自用/分配得两个只读列表。 */
+			NWidget(WWT_PUSHTXTBTN, Colours::Grey, WID_SCHED_PREVIEW_SELF), SetMinimalSize(80, 12), SetStringTip(STR_R3R_SCHEDULE_PREVIEW, STR_R3R_SCHEDULE_PREVIEW_TOOLTIP),
+			NWidget(WWT_PUSHTXTBTN, Colours::Grey, WID_SCHED_PREVIEW_ASSIGNED), SetMinimalSize(80, 12), SetStringTip(STR_R3R_SCHEDULE_PREVIEW_ASSIGNED, STR_R3R_SCHEDULE_PREVIEW_ASSIGNED_TOOLTIP),
 			SetResize(1, 0), SetFill(1, 0),
 		EndContainer(),
 		NWidget(WWT_RESIZEBOX, Colours::Grey),
@@ -339,7 +354,6 @@ public:
 		const bool can_edit = this->CanEdit();
 		const OrderList *const sel = this->GetSelectedList();
 		const bool sel_own = this->IsOwnSchedule(sel);
-		const bool sel_has_vehicle = sel != nullptr && sel->GetFirstSharedVehicle() != nullptr;
 
 		this->SetWidgetDisabledState(WID_SCHED_NEW, !can_edit);
 		/* R3R (第 418 轮): renaming, publishing and deleting stay with the owner (C-5). */
@@ -350,9 +364,12 @@ public:
 		 * refuses it (a vehicle would be left pointing at a freed list). */
 		this->SetWidgetDisabledState(WID_SCHED_DELETE, !can_edit || !sel_own || sel == nullptr);
 		/* Editing needs only the schedule itself: a loose one is edited in the dedicated
-		 * editor window (C-1). The vehicle-list preview still needs a train (C-3). */
+		 * editor window (C-1). */
 		this->SetWidgetDisabledState(WID_SCHED_EDIT, !can_edit || !sel_own);
-		this->SetWidgetDisabledState(WID_SCHED_PREVIEW, !sel_has_vehicle);
+		/* R3R (第 653 轮, 需求3): 两个用户列表是只读视图，只要有选中的排程就能打开
+		 * （无主排程/别家公司的排程同样可看，空结果给出空提示）。 */
+		this->SetWidgetDisabledState(WID_SCHED_PREVIEW_SELF, sel == nullptr);
+		this->SetWidgetDisabledState(WID_SCHED_PREVIEW_ASSIGNED, sel == nullptr);
 		/* Our own schedules are always assignable, the ones of other companies only when
 		 * they are published (C-5). The train is picked in the following window, so this
 		 * button no longer depends on a target train (KI-593). */
@@ -416,13 +433,14 @@ public:
 				break;
 			}
 
-			case WID_SCHED_PREVIEW: {
+			case WID_SCHED_PREVIEW_SELF:
+			case WID_SCHED_PREVIEW_ASSIGNED: {
 				const OrderList *const ol = this->GetSelectedList();
 				if (ol == nullptr) break;
-				const Vehicle *const first = ol->GetFirstSharedVehicle();
-				if (first == nullptr) break;
-				/* C-3 = A: reuse the shared-orders vehicle list, it draws the train images. */
-				ShowVehicleListWindow(first);
+				/* R3R (第 653 轮, 需求3): 拆成「自用该排程的段」与「分配得该排程的段」两个只读
+				 * 段列表；不再走原生共享车列表（R3R 跟随者/池领取者不在共享环上）。 */
+				ShowR3RScheduleUsersWindow(ol->index,
+						widget == WID_SCHED_PREVIEW_SELF ? R3RScheduleUsersMode::Own : R3RScheduleUsersMode::Assigned);
 				break;
 			}
 
@@ -486,7 +504,7 @@ void R3RSchedulePoolWindow::DeleteScheduleCallback(Window *w, bool confirmed)
 }
 
 static WindowDesc _r3r_schedule_desc(__FILE__, __LINE__,
-	WindowPosition::Automatic, "r3r_schedule_pool", 380, 230,
+	WindowPosition::Automatic, "r3r_schedule_pool", 470, 230,
 	WindowClass::R3RSchedule, WindowClass::None,
 	{}, _nested_r3r_schedule_widgets
 );
@@ -698,6 +716,190 @@ static void ShowR3RScheduleAssignWindow(CompanyID company, OrderListID schedule)
 	}
 	w->SetSchedule(schedule);
 	BringWindowToFrontById(WindowClass::R3RSchedule, 1);
+}
+
+/* R3R (第 653 轮, 需求3): 排程使用者（段）列表窗口。
+ *
+ * 「自用该排程的段」列出所有自有排程 == 该排程的段；「分配得该排程的段」列出
+ * 调度池分配得该排程的段（第二指针，不含耦合借用）。车站调度池的「查看分配得
+ * 该排程的段」用同一个窗口，但只看从该站该场领取的段（Q3-8 = B）。
+ * 窗口挂在 WindowClass::R3RSchedule 的 2 号窗口下。 */
+
+static constexpr NWidgetPart _nested_r3r_schedule_users_widgets[] = {
+	NWidget(NWID_HORIZONTAL),
+		NWidget(WWT_CLOSEBOX, Colours::Grey),
+		NWidget(WWT_CAPTION, Colours::Grey, WID_SCHED_U_CAPTION), SetStringTip(STR_R3R_SCHEDULE_USERS_CAPTION_SELF, STR_TOOLTIP_WINDOW_TITLE_DRAG_THIS),
+		NWidget(WWT_SHADEBOX, Colours::Grey),
+		NWidget(WWT_DEFSIZEBOX, Colours::Grey),
+		NWidget(WWT_STICKYBOX, Colours::Grey),
+	EndContainer(),
+
+	NWidget(NWID_HORIZONTAL),
+		NWidget(WWT_PANEL, Colours::Grey, WID_SCHED_U_LIST), SetMinimalSize(360, 130), SetResize(1, 10), SetToolTip(STR_R3R_SCHEDULE_USERS_TOOLTIP), SetScrollbar(WID_SCHED_U_SCROLLBAR), EndContainer(),
+		NWidget(NWID_VSCROLLBAR, Colours::Grey, WID_SCHED_U_SCROLLBAR),
+	EndContainer(),
+};
+
+static WindowDesc _r3r_schedule_users_desc(__FILE__, __LINE__,
+	WindowPosition::Automatic, "r3r_schedule_users", 380, 200,
+	WindowClass::R3RSchedule, WindowClass::None,
+	WindowDefaultFlag::Construction,
+	_nested_r3r_schedule_users_widgets
+);
+
+struct R3RScheduleUsersWindow : Window {
+private:
+	/** One listed segment. Stores the vehicle ID (never a raw pointer): the window can
+	 * stay open while trains are sold or destroyed, so a pointer would dangle. */
+	struct Row {
+		VehicleID id;
+		uint index;
+		uint total;
+	};
+	Scrollbar *scroll = nullptr;
+	OrderListID schedule = OrderListID::Invalid();
+	R3RScheduleUsersMode mode = R3RScheduleUsersMode::Own;
+	StationID filter_station = StationID::Invalid();
+	uint16_t filter_yard = 0;
+	std::vector<Row> rows;
+
+	void Rebuild()
+	{
+		this->rows.clear();
+		if (OrderList::GetIfValid(this->schedule) != nullptr) {
+			const uint32_t sched = this->schedule.base();
+			const bool station_scoped = (this->filter_station != StationID::Invalid());
+			for (const R3RSegmentScheduleInfo &info : R3RGetAllSegmentSchedules()) {
+				const Vehicle *const seg = info.seg;
+				if (seg == nullptr) continue;
+				if (station_scoped) {
+					/* Q3-8 = B：只列从本车站/本场领取该排程的段（领取归属字段）。 */
+					if (info.assigned == nullptr || info.assigned->index.base() != sched) continue;
+					if (seg->r3r_pool_schedule != sched) continue;
+					if (seg->r3r_pool_station != static_cast<uint16_t>(this->filter_station.base())) continue;
+					if (seg->r3r_pool_yard != this->filter_yard) continue;
+				} else {
+					const OrderList *const match = (this->mode == R3RScheduleUsersMode::Own) ? info.own : info.assigned;
+					if (match == nullptr || match->index.base() != sched) continue;
+				}
+				this->rows.push_back(Row{ seg->index, info.index, info.total });
+			}
+		}
+		this->scroll->SetCount(this->rows.size());
+	}
+
+public:
+	R3RScheduleUsersWindow(WindowDesc &desc, OrderListID schedule, R3RScheduleUsersMode mode, StationID filter_station, uint16_t filter_yard)
+		: Window(desc), schedule(schedule), mode(mode), filter_station(filter_station), filter_yard(filter_yard)
+	{
+		this->CreateNestedTree();
+		this->scroll = this->GetScrollbar(WID_SCHED_U_SCROLLBAR);
+		this->FinishInitNested(2);
+	}
+
+	void OnInit() override
+	{
+		this->Rebuild();
+	}
+
+	void SetTarget(OrderListID new_schedule, R3RScheduleUsersMode new_mode, StationID new_station, uint16_t new_yard)
+	{
+		this->schedule = new_schedule;
+		this->mode = new_mode;
+		this->filter_station = new_station;
+		this->filter_yard = new_yard;
+		this->Rebuild();
+		this->SetDirty();
+	}
+
+	void UpdateWidgetSize(WidgetID widget, Dimension &size, const Dimension &padding, Dimension &fill, Dimension &resize) override
+	{
+		if (widget == WID_SCHED_U_LIST) {
+			resize.height = GetCharacterHeight(FontSize::Normal) + 2;
+			size.height = resize.height * 10 + WidgetDimensions::scaled.framerect.Vertical();
+		}
+	}
+
+	void DrawWidget(const Rect &r, WidgetID widget) const override
+	{
+		if (widget != WID_SCHED_U_LIST) return;
+		const Rect ir = r.Shrink(WidgetDimensions::scaled.framerect);
+		if (this->rows.empty()) {
+			DrawString(ir.left, ir.right, ir.top, STR_R3R_SCHEDULE_USERS_EMPTY);
+			return;
+		}
+		const NWidgetBase *const list_widget = this->GetWidget<NWidgetBase>(WID_SCHED_U_LIST);
+		const int step = (list_widget != nullptr && list_widget->resize_y > 0) ? static_cast<int>(list_widget->resize_y) : (GetCharacterHeight(FontSize::Normal) + 2);
+		int y = ir.top;
+		for (int i = this->scroll->GetPosition(); i < static_cast<int>(this->rows.size()) && this->scroll->IsVisible(i); i++, y += step) {
+			const Row &row = this->rows[i];
+			const Vehicle *const seg = Vehicle::GetIfValid(row.id);
+			if (seg == nullptr) continue;
+			int left = ir.left;
+			const Owner seg_owner = seg->owner;
+			const Colours colour = Company::IsValidID(seg_owner) ? Company::Get(seg_owner)->colour : Colours::Grey;
+			GfxFillRect(left, y + 2, left + 3, y + step - 3, GetColourGradient(colour, Shade::Dark));
+			left += 7;
+			std::string segname = R3RSegmentSectionName(seg);
+			if (segname.empty()) segname = GetString(STR_VEHICLE_NAME, seg->index.base());
+			const std::string text = GetString(STR_R3R_SCHEDULE_USERS_ROW, row.index, row.total, segname, R3RSegmentSectionUnitNumber(seg));
+			/* 别家公司的段只读列出：灰显。 */
+			const TextColour tc = (Company::IsValidID(seg_owner) && seg_owner != _local_company) ? TextColour::Grey : TextColour::White;
+			DrawString(left, ir.right, y, text, tc);
+		}
+	}
+
+	void OnResize() override
+	{
+		this->scroll->SetCapacityFromWidget(this, WID_SCHED_U_LIST, WidgetDimensions::scaled.framerect.Vertical());
+	}
+
+	std::string GetWidgetString(WidgetID widget, StringID stringid) const override
+	{
+		if (widget == WID_SCHED_U_CAPTION) {
+			const OrderList *const ol = OrderList::GetIfValid(this->schedule);
+			StringID str = STR_R3R_SCHEDULE_USERS_CAPTION_SELF;
+			if (this->filter_station != StationID::Invalid()) str = STR_R3R_SCHEDULE_USERS_CAPTION_STATION;
+			else if (this->mode == R3RScheduleUsersMode::Assigned) str = STR_R3R_SCHEDULE_USERS_CAPTION_ASSIGNED;
+			return GetString(str, R3RScheduleLabelOf(ol));
+		}
+		return this->Window::GetWidgetString(widget, stringid);
+	}
+
+	void OnPaint() override
+	{
+		this->DrawWidgets();
+	}
+
+	void OnInvalidateData(int data = 0, bool gui_scope = true) override
+	{
+		if (!gui_scope) return;
+		this->Rebuild();
+		this->SetDirty();
+	}
+
+	void OnClick(Point pt, WidgetID widget, int click_count) override
+	{
+		if (widget != WID_SCHED_U_LIST) return;
+		const size_t sel = this->scroll->GetScrolledRowFromWidget(pt.y, this, WID_SCHED_U_LIST, WidgetDimensions::scaled.framerect.top);
+		if (sel == Scrollbar::npos || sel >= this->rows.size()) return;
+		const Vehicle *const seg = Vehicle::GetIfValid(this->rows[sel].id);
+		if (seg == nullptr) return;
+		const Vehicle *const head = seg->First();
+		if (head != nullptr) ShowOrdersWindow(head);
+	}
+};
+
+void ShowR3RScheduleUsersWindow(OrderListID schedule, R3RScheduleUsersMode mode, StationID station, uint16_t yard)
+{
+	if (!OrderList::IsValidID(schedule)) return;
+	R3RScheduleUsersWindow *w = static_cast<R3RScheduleUsersWindow *>(FindWindowById(WindowClass::R3RSchedule, 2));
+	if (w == nullptr) {
+		new R3RScheduleUsersWindow(_r3r_schedule_users_desc, schedule, mode, station, yard);
+		return;
+	}
+	w->SetTarget(schedule, mode, station, yard);
+	BringWindowToFrontById(WindowClass::R3RSchedule, 2);
 }
 
 /* R3R (第 610 轮): read-only preview of all companies' schedules, plus the small chooser

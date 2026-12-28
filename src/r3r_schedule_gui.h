@@ -11,7 +11,33 @@
 #define R3R_SCHEDULE_GUI_H
 
 #include "company_type.h"
+#include "order_type.h"
+#include "station_type.h"
 #include "vehicle_type.h"
+
+/** R3R (第 653 轮, 需求3): the two user lists of a schedule. */
+enum class R3RScheduleUsersMode : uint8_t {
+	Own,      ///< 自用：自有排程 == 该排程的段。
+	Assigned, ///< 分配得：调度池分配得该排程的段（不含耦合借用）。
+};
+
+struct OrderList;
+
+/** R3R (第 419 轮): 排程的显示名（自定义名优先、否则首车名/无名排程）。 */
+std::string R3RScheduleLabelOf(const OrderList *ol);
+
+/** R3R (第 653 轮, 需求3): 打开给定排程的编辑窗口（有主→首车订单窗口；无主→无主排程编辑器）。 */
+void R3RShowScheduleEditorFor(const OrderList *ol);
+
+/**
+ * R3R (第 653 轮, 需求3): open the segment list of a schedule.
+ * @param schedule  排程（OrderList 池下标）。
+ * @param mode      Own = 自有排程为它的段；Assigned = 分配得它的段（不含耦合借用）。
+ * @param station   非 Invalid 时只列从该车站领取的段（Q3-8 B），并与 \a yard 一起过滤。
+ * @param yard      领取场（0 = 整站）。
+ */
+void ShowR3RScheduleUsersWindow(OrderListID schedule, R3RScheduleUsersMode mode,
+		StationID station = StationID::Invalid(), uint16_t yard = 0);
 
 /**
  * R3R (第 417 轮): open (or bring to the front) the schedule pool window of \a company.

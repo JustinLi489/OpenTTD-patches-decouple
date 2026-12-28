@@ -20,6 +20,8 @@
 #include "zoom_func.h"
 #include "settings_type.h"
 #include "core/backup_type.hpp"
+#include "couple_group.h"
+#include "r3r_schedule_gui.h"
 #include <unordered_set> // R3R (第 629 轮, KI-862): expanded cargo-flow wagons.
 
 #include "table/strings.h"
@@ -754,6 +756,12 @@ int GetTrainDetailsWndVScroll(VehicleID veh_id, TrainDetailsWindowTabs det_tab)
 {
 	int num = 0;
 
+	/* R3R (第 653 轮, 需求3): 列车详情「排程」页，每段固定 4 行（段头 + 自有/分配/借用）。 */
+	if (det_tab == TDW_TAB_SCHEDULE) {
+		const Train *const t = Train::Get(veh_id);
+		return static_cast<int>(R3RGetChainSegmentSchedules(t).size()) * 4;
+	}
+
 	if (det_tab == TDW_TAB_TOTALS) { // Total cargo tab
 		CargoArray max_cargo{};
 		for (const Vehicle *v = Vehicle::Get(veh_id); v != nullptr; v = v->Next()) {
@@ -807,12 +815,75 @@ extern int R3RGetMovingBlockAllowedSpeed(const Train *v);
  * @param vscroll_cap Number of lines currently displayed
  * @param det_tab Selected details tab
  */
+/** R3R (第 653 轮, 需求3): 段头显示名（段行名优先，空则退回车辆名）。 */
+static std::string R3RDetailsSegmentDisplayName(const Vehicle *seg)
+{
+	if (seg == nullptr) return std::string();
+	std::string name = R3RSegmentSectionName(seg);
+	if (name.empty()) name = GetString(STR_VEHICLE_NAME, seg->index.base());
+	return name;
+}
+
+/**
+ * R3R (第 653 轮, 需求3): 列车详情「排程」页。
+ * 每个段固定 4 行：段头（第 k/N 段 + 名字 + 车号）、自有排程、分配排程、借用排程。
+ * 行数必须与 GetTrainDetailsWndVScroll() 的 TDW_TAB_SCHEDULE 分支一致。
+ */
+static void DrawR3RTrainDetailsScheduleTab(const Train *v, const Rect &r, int vscroll_pos, uint16_t vscroll_cap)
+{
+	const int line_height = r.Height();
+	const int text_y_offset = (line_height - GetCharacterHeight(FontSize::Normal)) / 2;
+	const std::vector<R3RSegmentScheduleInfo> segs = R3RGetChainSegmentSchedules(v);
+
+	int li = 0;
+	for (const R3RSegmentScheduleInfo &info : segs) {
+		const Vehicle *const seg = info.seg;
+		for (int kind = 0; kind < 4; kind++, li++) {
+			const int rel = li - vscroll_pos;
+			if (rel < 0 || rel >= static_cast<int>(vscroll_cap)) continue;
+			const int y = r.top + rel * line_height + text_y_offset;
+			if (kind == 0) {
+				const std::string segname = R3RDetailsSegmentDisplayName(seg);
+				const std::string text = GetString(STR_VEHICLE_DETAILS_SCHEDULE_SEGMENT, info.index, info.total, segname,
+						(seg != nullptr) ? R3RSegmentSectionUnitNumber(seg) : static_cast<UnitID>(0));
+				DrawString(r.left, r.right, y, text);
+				continue;
+			}
+			const OrderList *ol = nullptr;
+			StringID str = STR_EMPTY;
+			switch (kind) {
+				case 1:
+					ol = info.own;
+					str = STR_VEHICLE_DETAILS_SCHEDULE_OWN;
+					break;
+				case 2:
+					ol = info.assigned;
+					str = info.assigned_parked ? STR_VEHICLE_DETAILS_SCHEDULE_ASSIGNED_PARKED : STR_VEHICLE_DETAILS_SCHEDULE_ASSIGNED;
+					break;
+				default:
+					ol = info.borrowed;
+					str = STR_VEHICLE_DETAILS_SCHEDULE_BORROWED;
+					break;
+			}
+			const std::string label = (ol != nullptr) ? R3RScheduleLabelOf(ol) : GetString(STR_VEHICLE_DETAILS_SCHEDULE_NONE);
+			const TextColour colour = (ol != nullptr) ? TextColour::Black : TextColour::Grey;
+			DrawString(r.left, r.right, y, GetString(str, label), colour);
+		}
+	}
+}
+
 void DrawTrainDetails(const Train *v, const Rect &r, int vscroll_pos, uint16_t vscroll_cap, TrainDetailsWindowTabs det_tab)
 {
 	bool rtl = _current_text_dir == TD_RTL;
 	int line_height = r.Height();
 	int sprite_y_offset = line_height / 2;
 	int text_y_offset = (line_height - GetCharacterHeight(FontSize::Normal)) / 2;
+
+	/* R3R (第 653 轮, 需求3): 「排程」页单独画，不复用货物页的逐车循环。 */
+	if (det_tab == TDW_TAB_SCHEDULE) {
+		DrawR3RTrainDetailsScheduleTab(v, r, vscroll_pos, vscroll_cap);
+		return;
+	}
 
 	/* draw the first 3 details tabs */
 	if (det_tab != TDW_TAB_TOTALS && det_tab != TDW_TAB_PERF) {
@@ -1088,4 +1159,39 @@ bool R3RTrainDetailsCargoRowClick(VehicleID veh_id, Rect r, int line_height, int
 		if (R3RDetailsWholeConsistCapacity(cur)) break;
 	}
 	return false;
+}
+
+/**
+ * R3R (第 653 轮, 需求3): click handling for the "排程" details tab.
+ *
+ * Every segment contributes 4 fixed rows: header, own, assigned, borrowed. Clicking
+ * one of the three schedule rows opens that schedule's editor window (owned ->
+ * first shared vehicle's order window, ownerless -> the R3R loose schedule editor).
+ * Coordinates mirror DrawR3RTrainDetailsScheduleTab() exactly.
+ */
+bool R3RTrainDetailsScheduleRowClick(VehicleID veh_id, Rect r, int line_height, int vscroll_pos, uint16_t vscroll_cap, Point pt)
+{
+	const Vehicle *const vv = Vehicle::GetIfValid(veh_id);
+	if (vv == nullptr || vv->type != VehicleType::Train) return false;
+	if (line_height <= 0 || pt.y < r.top || pt.y > r.bottom) return false;
+	const int click_row = (pt.y - r.top) / line_height;
+	if (click_row < 0 || click_row >= static_cast<int>(vscroll_cap)) return false;
+	const int line_index = vscroll_pos + click_row;
+	if (line_index < 0) return false;
+
+	const std::vector<R3RSegmentScheduleInfo> segs = R3RGetChainSegmentSchedules(vv);
+	const size_t seg_index = static_cast<size_t>(line_index) / 4;
+	const int kind = line_index % 4;
+	if (seg_index >= segs.size() || kind == 0) return false;
+
+	const OrderList *ol = nullptr;
+	switch (kind) {
+		case 1: ol = segs[seg_index].own; break;
+		case 2: ol = segs[seg_index].assigned; break;
+		case 3: ol = segs[seg_index].borrowed; break;
+		default: break;
+	}
+	if (ol == nullptr) return false;
+	R3RShowScheduleEditorFor(ol);
+	return true;
 }

@@ -192,7 +192,9 @@ static std::vector<Station::R3RStationYard::R3RDispatchPoolEntry> R3RUnpackPool(
 		if (hw != 0) e.host = VehicleID(static_cast<uint32_t>(hw - 1));
 		/* 纯数值钳制：这里不能问车辆池/排程池（加载顺序不保证）。 */
 		e.limit = static_cast<uint16_t>(std::clamp<uint32_t>(lim == 0 ? 1 : lim, 1, 256));
-		e.issued = static_cast<uint16_t>(std::min<uint32_t>(iss, e.limit));
+		/* R3R (第 653 轮, KI-882, C-1): issued 不再截成 limit —— limit 调小后
+		 * issued > limit 是合法的「超员在跑」状态，读档必须保真；只做 uint16 上限钳制。 */
+		e.issued = static_cast<uint16_t>(std::min<uint32_t>(iss, UINT16_MAX));
 		e.schedule = (sw != 0) ? static_cast<uint32_t>(sw - 1) : Station::R3R_DISPATCH_NO_SCHEDULE;
 		/* 规则字段同样是纯数值钳制：越界的变量/比较符按「无条件」处理，
 		 * 避免损坏存档把一条永远不匹配的规则钉在池里。 */
