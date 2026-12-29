@@ -4743,7 +4743,8 @@ CommandCost CmdR3RDeleteLooseSchedule(DoCommandFlags flags, uint32_t ol_index)
 	 * 的表上（或让 FreeChain 误把借用关系改成归属），因此禁止删除任何仍被引用的表。 */
 	for (const Vehicle *w : Vehicle::Iterate()) {
 		if (w->orders == list || w->orders_backup == list ||
-				w->r3r_follow_orders == list || w->r3r_pool_orders == list) {
+				w->r3r_follow_orders == list || w->r3r_pool_orders == list ||
+				w->r3r_assigned_orders == list) {
 			return CMD_ERROR;
 		}
 	}
@@ -4777,7 +4778,11 @@ static OrderList *R3RGetEditableLooseSchedule(uint32_t ol_index)
 	if (!OrderList::IsValidID(OrderListID(ol_index))) return nullptr;
 	OrderList *const list = OrderList::GetIfValid(OrderListID(ol_index));
 	if (list == nullptr) return nullptr;
-	if (list->GetFirstSharedVehicle() != nullptr || list->GetNumVehicles() != 0) return nullptr;
+	/* R3R (第 654 轮): 玩家口径——所有排程编辑入口一律走无主排程编辑器，所以本编辑器
+	 * 也必须能编辑「有主」的排程（自有/分配得/借用得都可能指向有主表）。权限仍按
+	 * R3RScheduleEditableBy 判：仅属主公司可编辑；别家公司的公开排程只读（命令拒绝）。
+	 * 坐标持有者（活表/书签/池槽）的同步由下方的 R3RAdjustLooseHolders* 负责，与
+	 * 原生订单编辑命令同口径。 */
 	if (!R3RScheduleEditableBy(list, _current_company)) return nullptr;
 	return list;
 }
@@ -5171,13 +5176,11 @@ CommandCost CmdR3RAssignSchedule(DoCommandFlags flags, uint32_t veh_index, uint3
 	if (v == nullptr || list == nullptr) return CMD_ERROR;
 
 	/* Anti-crash guards: only the primary vehicle of a consist owns the schedule
-	 * pointer, and a vehicle which is currently borrowing a schedule (R3R couple
-	 * priority) or which has a parked schedule must be left alone. */
+	 * pointer. */
 	if (!IsCompanyBuildableVehicleType(v) || !v->IsPrimaryVehicle()) return CMD_ERROR;
 
 	CommandCost ret = R3RCheckScheduleEditOwnership(v);
 	if (ret.Failed()) return ret;
-	if (v->r3r_orders_borrowed || v->orders_backup != nullptr || v->IsR3RFollower()) return CMD_ERROR;
 
 	/* R3R (第 418 轮 排程池): the ownership check above only covers the train. A train
 	 * may only be pointed at a schedule of another company while that schedule is
@@ -5190,6 +5193,26 @@ CommandCost CmdR3RAssignSchedule(DoCommandFlags flags, uint32_t veh_index, uint3
 	const Vehicle *const first_shared = list->GetFirstSharedVehicle();
 	if (first_shared != nullptr && first_shared->type != v->type) return CMD_ERROR;
 
+	/* R3R (第 654 轮, 五层排程模型): 玩家口径 C-1/C-2/C-4 ——
+	 * 「分配排程」作用于链的**控制段**，把指定排程设为控制段的「分配得排程」；
+	 * 正执行排程 = 分配得非空则分配得，否则自有，链头的链执行排程随控制段的正执行
+	 * 同步。**不改写**任何段的自有排程（orders），也不拆借用得层。 */
+	if (v->type == VehicleType::Train) {
+		Train *const chain = Train::From(v->First());
+		Train *const control = R3RGetChainControlSegmentOf(v);
+		if (chain == nullptr || control == nullptr) return CMD_ERROR;
+		if (control->r3r_assigned_orders == list) return CommandCost();
+		if (flags.Test(DoCommandFlag::Execute)) {
+			/* R3R (KI-654): 修复旧档/编辑留下的未闭合挂接块，保证分配得表可执行。 */
+			R3REnsureCoupleEndOrdersInList(list, nullptr);
+			R3RApplyControlAssignedSchedule(chain, list, "assign");
+			InvalidateWindowClassesData(WindowClass::DepartureBoard);
+		}
+		return CommandCost();
+	}
+
+	/* 非列车的载具未纳入五层模型，保留旧的自有排程换指行为（原样）。 */
+	if (v->r3r_orders_borrowed || v->orders_backup != nullptr || v->IsR3RFollower()) return CMD_ERROR;
 	if (v->orders == list) return CommandCost();
 
 	if (flags.Test(DoCommandFlag::Execute)) {
@@ -5213,28 +5236,17 @@ CommandCost CmdR3RAssignSchedule(DoCommandFlags flags, uint32_t veh_index, uint3
 		v->cur_real_order_index = 0;
 		v->cur_timetable_order_index = INVALID_VEH_ORDER_ID;
 		v->current_order.Free();
-		/* R3R (第 613 轮, KI-850): 换指排程后旧排程的 lookahead 必须丢弃。
-		 * lookahead 缓存了旧排程的终点/站项/限速项，ValidateLookAhead() 只验终点格
-		 * 还有没有那条轨，不验排程是否换过 ⇒ 不清就会被 FollowTrainReservation() /
-		 * GetCurrentMaxSpeedInfo() / AdvanceOrdersFromLookahead() 继续消费。
-		 * 只清 lookahead（与 CmdStartStopVehicle 同手法），预留本体仍按原生规则处理。 */
 		if (v->type == VehicleType::Train) Train::From(v)->lookahead.reset();
 		v->ResetDepotUnbunching();
 		v->StopSeparation();
 
-		/* R3R (KI-654): a pool schedule edited by an older build (or by an edit
-		 * path which did not restore the invariant) may still hold an unclosed
-		 * coupling block. Repair it before the list is adopted, so
-		 * Initialize() below registers the marker as well. */
+		/* R3R (KI-654): repair unclosed coupling blocks before adopting the list. */
 		R3REnsureCoupleEndOrdersInList(list, nullptr);
 
 		v->orders = list;
 		if (list->GetFirstSharedVehicle() == nullptr) {
-			/* Ownerless list: adopt it. Initialize() registers every order destination
-			 * for this vehicle, which is exactly what a loose list never did. */
 			list->Initialize(v);
 		} else {
-			/* Already used by other vehicles: join the native shared order chain. */
 			v->AddToShared(list->GetFirstSharedVehicle());
 		}
 

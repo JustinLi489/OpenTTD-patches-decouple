@@ -46,6 +46,10 @@ void ShowR3RScheduleUsersWindow(OrderListID schedule, R3RScheduleUsersMode mode,
  */
 void ShowR3RScheduleWindow(CompanyID company, VehicleID target);
 
+/** R3R (第 654 轮): 为列车打开「选择指定排程」窗口（控制段分配排程，可选本公司/
+ *  无主排程以及别家公司公开排程）。 */
+void ShowR3RScheduleAssignToTrainWindow(CompanyID company, VehicleID veh);
+
 struct OrderList;
 
 /**

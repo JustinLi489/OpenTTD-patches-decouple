@@ -4172,12 +4172,12 @@ STR_R3R_SCHEDULE_NEW_TOOLTIP                                    :{BLACK}直接�
 STR_R3R_SCHEDULE_DELETE                                         :{BLACK}删除
 STR_R3R_SCHEDULE_DELETE_TOOLTIP                                 :{BLACK}把选中的无主排程从池里删除
 STR_R3R_SCHEDULE_ASSIGN                                         :{BLACK}分配
-STR_R3R_SCHEDULE_ASSIGN_TOOLTIP                                 :{BLACK}点选一列要用这份排程的车
+STR_R3R_SCHEDULE_ASSIGN_TOOLTIP                                 :{BLACK}把这份排程设为所选列车控制段的分配得排程（不改写自有排程）
 STR_R3R_SCHEDULE_ASSIGN_PICK_TITLE                              :{BLACK}为排程选择列车: {RAW_STRING}
-STR_R3R_SCHEDULE_ASSIGN_PICK_TOOLTIP                            :{BLACK}点选要用这份排程的列车. 只会改动列车的排程指针, 不会复制任何东西
+STR_R3R_SCHEDULE_ASSIGN_PICK_TOOLTIP                            :{BLACK}点选要接收这份排程的列车: 该排程会成为其控制段的分配得排程. 不改写自有排程, 也不会复制任何东西
 STR_R3R_SCHEDULE_ASSIGN_PICK_EMPTY                              :{BLACK}你没有可以执行这份排程的列车
 STR_R3R_SCHEDULE_ASSIGN_ROW                                     :{RAW_STRING}（{RAW_STRING}）
-STR_R3R_SCHEDULE_HINT                                           :{BLACK}「分配」只改列车的排程指针: 这列车和其它使用同一排程的车跑的是同一份排程. 不会复制任何东西, 所以改动它对所有使用者同时生效
+STR_R3R_SCHEDULE_HINT                                           :{BLACK}「分配」把所选排程设为该列车控制段的分配得排程; 自有排程保留作回退. 「退出分配排程」清空分配得排程并回到自有排程; 不会复制任何东西
 STR_R3R_SCHEDULE_ROW_OWNED                                      :{RAW_STRING}: {NUM} 条命令
 STR_R3R_SCHEDULE_ROW_OWNED_SHARED                               :{RAW_STRING}: {NUM} 条命令, {NUM} 列车
 STR_R3R_SCHEDULE_ROW_LOOSE                                      :无主排程: {NUM} 条命令
@@ -4199,7 +4199,7 @@ STR_R3R_SCHEDULE_USERS_CAPTION_ASSIGNED                         :{BLACK}分配�
 STR_R3R_SCHEDULE_USERS_CAPTION_STATION                          :{BLACK}本场分配得该排程的段：{RAW_STRING}
 STR_R3R_SCHEDULE_USERS_EMPTY                                    :{BLACK}没有符合条件的段
 STR_R3R_SCHEDULE_USERS_ROW                                      :{BLACK}第 {NUM}/{NUM} 段：{RAW_STRING}（车号 {NUM}）
-STR_R3R_SCHEDULE_USERS_TOOLTIP                                  :{BLACK}列出符合条件的段；别家公司的段只读列出。点击一行查看该段列车的订单窗口
+STR_R3R_SCHEDULE_USERS_TOOLTIP                                  :{BLACK}列出符合条件的段；别家公司的段只读列出。点击一行打开该段列车的预览小窗口
 STR_R3R_SCHEDULE_PUBLIC                                         :公开
 STR_R3R_SCHEDULE_PUBLIC_TOOLTIP                                 :{BLACK}允许其它公司把列车指向这份排程
 STR_R3R_SCHEDULE_UNNAMED                                        :未命名排程
@@ -5159,7 +5159,7 @@ STR_ORDERS_STOP_SHARING_TOOLTIP                                 :{BLACK}退出�
 STR_ORDERS_R3R_EXIT_ASSIGNED_SCHEDULE                           :{BLACK}退出分配排程
 STR_ORDERS_R3R_EXIT_ASSIGNED_TOOLTIP                            :{BLACK}退出当前分配给这列车的排程，回到列车自有排程；若当前跑的是调度池排程，同时归还其所占坑位
 STR_ORDERS_R3R_MANUAL_ASSIGN_SCHEDULE                           :{BLACK}手动分配排程
-STR_ORDERS_R3R_MANUAL_ASSIGN_TOOLTIP                            :{BLACK}打开排程池，手动把其中一份排程分配给这列车
+STR_ORDERS_R3R_MANUAL_ASSIGN_TOOLTIP                            :{BLACK}为这列车的控制段选择一份分配得排程
 
 STR_ORDERS_GO_TO_BUTTON                                         :{BLACK}前往
 STR_ORDER_GO_TO_NEAREST_DEPOT                                   :前往最近的车库

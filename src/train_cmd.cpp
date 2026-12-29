@@ -2440,6 +2440,11 @@ void NormalizeTrainVehInDepot(const Train *u, bool include_front_wagon)
 				const_cast<Train *>(u)->r3r_follow_owner = VehicleID::Invalid();
 				const_cast<Train *>(u)->r3r_orders_borrowed = false;
 			}
+			/* R3R (第 654 轮): 分配得排程属于段，随排程一起交给 u。 */
+			if (v->r3r_assigned_orders != nullptr) {
+				const_cast<Train *>(u)->r3r_assigned_orders = v->r3r_assigned_orders;
+				v->r3r_assigned_orders = nullptr;
+			}
 			/* R3R (第 537 轮, KI-724): 清 `orders` 之前必须先离开共享环。
 			 *
 			 * `ArrangeTrains()` 只是把 v 的链拼到 u 后面，**不会**动共享排程的环
@@ -5268,6 +5273,9 @@ CommandCost CmdSellRailWagon(DoCommandFlags flags, Vehicle *t, bool sell_chain, 
 					/* AddToShared() 要求两边都真的持有表；first 无表时直接跳过。 */
 					if (new_head->orders != nullptr) new_head->AddToShared(first);
 				}
+				/* R3R (第 654 轮): 链头被卖时，它的「分配得排程」随段头身份交给新链头。 */
+				new_head->r3r_assigned_orders = first->r3r_assigned_orders;
+				first->r3r_assigned_orders = nullptr;
 				DeleteVehicleOrders(first);
 
 				/* Copy other important data from the front engine */
@@ -6706,6 +6714,15 @@ static Train *R3RGetControlSegment(Train *chain)
 	return R3RGetPriorityHead(chain);
 }
 
+/** R3R (第 654 轮): 取 \a v 所在链的控制段（供订单窗口/命令/排程编辑等跨文件使用）。 */
+Train *R3RGetChainControlSegmentOf(const Vehicle *v)
+{
+	if (v == nullptr || v->type != VehicleType::Train) return nullptr;
+	Train *const chain = Train::From(v->First());
+	if (chain == nullptr) return nullptr;
+	return R3RGetControlSegment(chain);
+}
+
 /**
  * R3R (第 152 轮 / P1=甲 取数探针): 记录「控制段」与「命令所有者」分歧的现场。
  *
@@ -8008,6 +8025,9 @@ static void R3RReelectControlSegment(Train *chain, const char *tag)
 	/* R3R (KI-465 修法 D): 锚表取"当前控制段实际准备交付的那张" —— 借用期它在
 	 * 跟随指针后面，GetEffectiveOrders() 已经替我们做了这个选择。 */
 	OrderList *ol = cur->GetEffectiveOrders();
+	/* R3R (第 654 轮): 控制段带「分配得排程」时，它交付的就是这张分配得表；即使该表
+	 * 恰巧是链上别的段的自有表，控制段也应是已选的 cur，不因持表者换人而重选。 */
+	if (cur->r3r_assigned_orders != nullptr && ol == cur->r3r_assigned_orders) return;
 	if (ol == nullptr) ol = cur->orders_backup;
 	/* 修法 D: 兜底取的也是链头**实际在跑**的表；跟随态下 chain->orders 只是它
 	 * 自己的空闲表，取它会把一辆空表交给新车组。 */
@@ -8318,6 +8338,10 @@ static bool R3ROrderListOwnedInChain(const Train *front, const OrderList *ol)
 {
 	if (ol == nullptr) return true;
 	for (const Train *s = front; s != nullptr; s = s->Next()) {
+		/* R3R (第 654 轮): 分配得排程（r3r_assigned_orders）属于交付它的那一段，
+		 * 不是无主孤儿表 —— 否则链头借用控制段的分配得排程时会被误判成"表已无主"
+		 * 而当场归还。 */
+		if (s->r3r_assigned_orders == ol) return true;
 		if (s->orders_backup == ol) return true;
 		if (s->orders != ol) continue;
 		/* R3R (KI-465 修法 D): 跟随别的表时 orders 仍指向自己的表，所以持有指针
@@ -8533,6 +8557,14 @@ static bool R3RReturnBorrowedOrders(Train *chain, bool orphan)
 	chain->orders_backup_real_index = keep_bk_real;
 	chain->orders_backup_implicit_index = keep_bk_impl;
 	chain->r3r_orders_borrowed = false;
+	/* R3R (第 654 轮): 归还后若正执行是「分配得排程」，活索引必须是分配得表的坐标，
+	 * 不能沿用刚还原的自有表坐标（自有书签的数值对分配得表没有意义，可能越界）。
+	 * 分配得表没有单独存进度，统一从第 0 条重新开始，保证下标一定在表内。 */
+	if (chain->r3r_follow_orders == nullptr && chain->r3r_assigned_orders != nullptr) {
+		chain->cur_real_order_index = 0;
+		chain->cur_implicit_order_index = 0;
+		chain->cur_timetable_order_index = 0;
+	}
 	/* R3R (第 613 轮, KI-850): 归还自有表/放下孤儿表都是换表，旧排程的 lookahead
 	 * 必须丢弃，否则 FollowTrainReservation()/GetCurrentMaxSpeedInfo() 仍会消费它。 */
 	chain->lookahead.reset();
@@ -8745,6 +8777,13 @@ bool R3RReturnDispatchPool(Vehicle *veh)
 	v->cur_implicit_order_index = next;
 	/* 时间表索引沿用借用前的位置（班次/时刻表是列车自己的，不跟着池表走）。 */
 	v->cur_timetable_order_index = (bk_tt != INVALID_VEH_ORDER_ID && own_num > 0 && bk_tt < own_num) ? bk_tt : next;
+	/* R3R (第 654 轮): 若该段同时有「分配得排程」，归还池表后正执行会落到分配得表上；
+	 * 上面按自有表算出的坐标对分配得表无意义且可能越界，统一从第 0 条重新开始。 */
+	if (v->r3r_follow_orders == nullptr && v->r3r_assigned_orders != nullptr) {
+		v->cur_real_order_index = 0;
+		v->cur_implicit_order_index = 0;
+		v->cur_timetable_order_index = 0;
+	}
 
 	/* 池表最后一条已经执行完，不能让它被重新触发。
 	 * R3R (round 641, KI-878): 归还发生在 Vehicle::HandleLoading() 的
@@ -8808,87 +8847,24 @@ CommandCost CmdR3RExitAssignedSchedule(DoCommandFlags flags, uint32_t veh_index)
 
 	Train *const v = Train::From(veh->First());
 	if (v == nullptr) return CMD_ERROR;
-	const bool has_follow = (v->r3r_follow_orders != nullptr);
-	const bool has_borrow = (v->r3r_orders_borrowed || v->r3r_follow_pool || v->r3r_pool_orders != nullptr);
-	if (!has_follow && !has_borrow) return CMD_ERROR;
+	Train *const control = R3RGetChainControlSegmentOf(v);
+	/* R3R (第 654 轮, 玩家口径 C-3): 只允许对控制段操作；只清控制段的「分配得排程」，
+	 * 不拆除借用得层（r3r_follow_orders / 耦合借用），并归还可能占用的调度池坑位。 */
+	if (control == nullptr || control->r3r_assigned_orders == nullptr) return CMD_ERROR;
 	if (!flags.Test(DoCommandFlag::Execute)) return CommandCost();
 
-	/* Where the borrowed tables come from, before the pointers are cleared. */
-	const bool running_pool = (v->r3r_follow_pool && v->r3r_follow_orders != nullptr);
-	OrderList *const pool_table = running_pool ? v->r3r_follow_orders : v->r3r_pool_orders;
-	const bool had_pool = (pool_table != nullptr);
-	/* R3R (第 653 轮, KI-881): 按领取归属精确归还坑位（在清掉跟随/池指针之前调，
-	 * 旧存档兜底还需要从指针推导排程）。无条件调用：即使指针已不一致，也要把车上
-	 * 残留的归属字段清掉，否则它会被存档/校验和带出去并在析构时误扣条目。 */
-	const bool released_pool = R3RReleaseDispatchPoolClaim(v, "exit-assigned");
+	/* 归还坑位（若这份分配得来自调度池领取；没有领取时是无害的空操作）。 */
+	(void)R3RReleaseDispatchPoolClaim(v, "exit-assigned");
+	if (control != v) (void)R3RReleaseDispatchPoolClaim(control, "exit-assigned");
 
-	/* Own table. 修法 D keeps it in orders; legacy saves may still have it parked in
-	 * orders_backup with the borrowed list in orders. */
-	OrderList *own = nullptr;
-	if (v->orders_backup != nullptr) {
-		own = v->orders_backup;
-		v->orders = own;
-		v->orders_backup = nullptr;
-	} else {
-		own = v->orders;
-	}
-
-	const VehicleOrderID bk = v->orders_backup_real_index;
-	const VehicleOrderID bk_impl = v->orders_backup_implicit_index;
-	const VehicleOrderID bk_tt = v->orders_backup_timetable_index;
-
-	/* Unwind every borrow layer. */
-	v->r3r_follow_orders = nullptr;
-	v->r3r_follow_owner = VehicleID::Invalid();
-	v->r3r_follow_pool = false;
-	v->r3r_pool_orders = nullptr;
-	v->r3r_pool_real_index = INVALID_VEH_ORDER_ID;
-	v->r3r_pool_implicit_index = INVALID_VEH_ORDER_ID;
-	v->r3r_pool_timetable_index = INVALID_VEH_ORDER_ID;
-	v->r3r_orders_borrowed = false;
-
-	/* Own progress. */
-	VehicleOrderID real = bk;
-	VehicleOrderID impl = bk_impl;
-	VehicleOrderID tt = bk_tt;
-	if (had_pool) {
-		/* Same D-4 rule as R3RReturnDispatchPool(): resume at the order after the
-		 * waiting-dispatch stop the assignment was claimed at. */
-		const VehicleOrderID next = (bk == INVALID_VEH_ORDER_ID) ? 0 : static_cast<VehicleOrderID>(bk + 1);
-		real = next;
-		impl = next;
-		if (tt == INVALID_VEH_ORDER_ID) tt = next;
-	} else {
-		if (tt == INVALID_VEH_ORDER_ID) tt = real;
-	}
-	const uint own_num = (own != nullptr) ? own->GetNumOrders() : 0;
-	if (own_num == 0 || real == INVALID_VEH_ORDER_ID || real >= own_num) real = 0;
-	if (own_num == 0 || impl == INVALID_VEH_ORDER_ID || impl >= own_num) impl = 0;
-	if (own_num == 0 || tt == INVALID_VEH_ORDER_ID || tt >= own_num) tt = real;
-	v->cur_real_order_index = real;
-	v->cur_implicit_order_index = impl;
-	v->cur_timetable_order_index = tt;
-	v->orders_backup_real_index = real;
-	v->orders_backup_implicit_index = impl;
-	v->orders_backup_timetable_index = INVALID_VEH_ORDER_ID;
-
-	/* Make the head the control segment so the next couple/decouple commit point does
-	 * not immediately borrow the old control segment's schedule again. */
-	v->r3r_priority = 1;
-	R3RRenumberPriorities(v);
-	R3RBorrowControlTraitsLive(v, "exit-assigned");
+	R3RApplyControlUnassignSchedule(v, "exit-assigned");
+	InvalidateWindowClassesData(WindowClass::R3RSchedule);
 
 	v->current_order.Free();
 	v->SetDestTile(INVALID_TILE);
 	v->DeleteUnreachedImplicitOrders();
 	v->lookahead.reset();
 	InvalidateVehicleOrder(v, 0);
-
-	/* R3R (第 653 轮, KI-881): 坑位归还已在清指针前完成，这里只刷新窗口。 */
-	if (had_pool) {
-		(void)released_pool;
-		InvalidateWindowClassesData(WindowClass::R3RSchedule);
-	}
 	return CommandCost();
 }
 
@@ -9044,6 +9020,133 @@ static void R3RSyncDrivingOrders(Train *chain, bool inherit_progress)
 	InvalidateVehicleOrder(chain, 0);
 	
 	
+}
+
+/**
+ * R3R (第 654 轮, 五层排程模型): 把 \a list 设为控制段的「分配得排程」。
+ *
+ * 只动分配得这一层：
+ *  - 不改写控制段的自有排程 orders；
+ *  - 若控制段原本没有分配得，先把自有表上的进度停进 orders_backup_* 书签；
+ *  - 分配得从第 0 条开始跑（控制段与链头的活索引一起归零）；
+ *  - 链头不是控制段时调用 R3RSyncDrivingOrders() 让链头借用控制段新的正执行表；
+ *    借用得层由 R3RSyncDrivingOrders 维护，不在这里直接改。
+ * 段后来不是控制段时分配得指针仍留在这辆车上（由本函数所在命令不改写它）。
+ */
+void R3RApplyControlAssignedSchedule(Train *chain, OrderList *list, const char *tag)
+{
+	if (chain == nullptr || list == nullptr) return;
+	Train *const control = R3RGetControlSegment(chain);
+	if (control == nullptr) return;
+
+	OrderList *const own = R3RSegmentOwnOrderList(control);
+	if (control->r3r_assigned_orders == nullptr && own != nullptr) {
+		/* 自有表进度书签：此刻真正在跑自有表的是谁就采谁的活索引。控制段不是链头时
+		 * 控制段的 cur_* 可能落后，链头才是当前驱动者；但两者此刻应指同一张自有表。 */
+		VehicleOrderID real = control->cur_real_order_index;
+		VehicleOrderID impl = control->cur_implicit_order_index;
+		VehicleOrderID tt = control->cur_timetable_order_index;
+		if (chain->GetEffectiveOrders() == own) {
+			real = chain->cur_real_order_index;
+			impl = chain->cur_implicit_order_index;
+			tt = chain->cur_timetable_order_index;
+		}
+		const uint onum = own->GetNumOrders();
+		if (onum > 0 && real != INVALID_VEH_ORDER_ID && real < onum) {
+			control->orders_backup_real_index = real;
+			control->orders_backup_implicit_index = (impl != INVALID_VEH_ORDER_ID && impl < onum) ? impl : real;
+			control->orders_backup_timetable_index = (tt != INVALID_VEH_ORDER_ID && tt < onum) ? tt : real;
+		}
+	}
+
+	OrderList *const old_assigned = control->r3r_assigned_orders;
+	control->r3r_assigned_orders = list;
+	/* 链头若正借用的正是旧的分配得表，先摘掉这层借用指针，避免 R3RSyncDrivingOrders()
+	 * 的孤儿表检查把旧分配得当成"无主表"而走错归还分支；下面的 Sync 会立刻按新
+	 * 分配得表重建借用。 */
+	if (old_assigned != nullptr && old_assigned != list && chain != control &&
+			chain->r3r_follow_orders == old_assigned && !chain->r3r_follow_pool) {
+		chain->r3r_follow_orders = nullptr;
+		chain->r3r_follow_owner = VehicleID::Invalid();
+	}
+	/* 新表从头跑。 */
+	control->cur_real_order_index = 0;
+	control->cur_implicit_order_index = 0;
+	control->cur_timetable_order_index = 0;
+
+	if (chain == control) {
+		chain->DeleteUnreachedImplicitOrders();
+		chain->current_order.Free();
+		chain->SetDestTile(INVALID_TILE);
+		chain->lookahead.reset();
+		InvalidateVehicleOrder(chain, 0);
+	} else {
+		/* 先同步链头借用（会把链头活索引改成控制段的新坐标 0）。 */
+		R3RSyncDrivingOrders(chain, true);
+		chain->DeleteUnreachedImplicitOrders();
+		chain->current_order.Free();
+		chain->SetDestTile(INVALID_TILE);
+		chain->lookahead.reset();
+		InvalidateVehicleOrder(chain, 0);
+	}
+	InvalidateWindowClassesData(WindowClass::VehicleOrders);
+	InvalidateWindowClassesData(WindowClass::R3RSchedule);
+	InvalidateWindowClassesData(WindowClass::R3RScheduleEditor);
+	(void)tag;
+}
+
+/**
+ * R3R (第 654 轮, 五层排程模型): 清空控制段的「分配得排程」。
+ *
+ * 只清分配得这一层：恢复自有表上的进度书签，让正执行落回自有排程并同步链头；
+ * 借用得（r3r_follow_orders 的耦合借用）与旧调度池层不动。
+ */
+void R3RApplyControlUnassignSchedule(Train *chain, const char *tag)
+{
+	if (chain == nullptr) return;
+	Train *const control = R3RGetControlSegment(chain);
+	if (control == nullptr || control->r3r_assigned_orders == nullptr) return;
+
+	OrderList *const old_assigned = control->r3r_assigned_orders;
+	control->r3r_assigned_orders = nullptr;
+	/* 链头若正借用旧的分配得表，先摘掉借用指针；下面的 Sync 会按控制段新的正执行
+	 * （自有表）重建借用，避免孤儿表检查把旧分配得表误判。 */
+	if (chain != control && chain->r3r_follow_orders == old_assigned && !chain->r3r_follow_pool) {
+		chain->r3r_follow_orders = nullptr;
+		chain->r3r_follow_owner = VehicleID::Invalid();
+	}
+	OrderList *const own = R3RSegmentOwnOrderList(control);
+	const uint onum = (own != nullptr) ? own->GetNumOrders() : 0;
+	VehicleOrderID real = control->orders_backup_real_index;
+	VehicleOrderID impl = control->orders_backup_implicit_index;
+	VehicleOrderID tt = control->orders_backup_timetable_index;
+	if (onum == 0 || real == INVALID_VEH_ORDER_ID || real >= onum) real = 0;
+	if (onum == 0 || impl == INVALID_VEH_ORDER_ID || impl >= onum) impl = real;
+	if (onum == 0 || tt == INVALID_VEH_ORDER_ID || tt >= onum) tt = real;
+	control->cur_real_order_index = real;
+	control->cur_implicit_order_index = impl;
+	control->cur_timetable_order_index = tt;
+
+	if (chain == control) {
+		chain->DeleteUnreachedImplicitOrders();
+		chain->current_order.Free();
+		chain->SetDestTile(INVALID_TILE);
+		chain->lookahead.reset();
+		InvalidateVehicleOrder(chain, 0);
+	} else {
+		/* 让链头的借用指针从旧分配得表切回控制段的（新）正执行 = 自有表，
+		 * 并继承刚恢复的自有表进度。 */
+		R3RSyncDrivingOrders(chain, true);
+		chain->DeleteUnreachedImplicitOrders();
+		chain->current_order.Free();
+		chain->SetDestTile(INVALID_TILE);
+		chain->lookahead.reset();
+		InvalidateVehicleOrder(chain, 0);
+	}
+	InvalidateWindowClassesData(WindowClass::VehicleOrders);
+	InvalidateWindowClassesData(WindowClass::R3RSchedule);
+	InvalidateWindowClassesData(WindowClass::R3RScheduleEditor);
+	(void)tag;
 }
 
 /**
@@ -11451,6 +11554,8 @@ static void R3RMoveSegmentOwner(Train *from, Train *to)
 	 * "borrowed=true 但没有跟随表"的畸形态，被各处当成旧档借用分支处理。 */
 	std::swap(to->r3r_follow_orders, from->r3r_follow_orders);
 	std::swap(to->r3r_follow_owner, from->r3r_follow_owner);
+	/* R3R (第 654 轮): 分配得排程属于段身份，随段头一起迁移。 */
+	std::swap(to->r3r_assigned_orders, from->r3r_assigned_orders);
 	/* R3R (第 611 轮): 池层挂起态（指针 + 标志 + 池表进度）同样属于段身份，必须随段头
 	 * 一起迁移。逻辑反转只搬了 follow_orders/borrowed，没搬这一组 ⇒ 翻转后新链头
 	 * 手上没有挂起的池表，解挂归还时整层被跳过，退回自有排程（玩家报告"直接丢失分配
@@ -11926,6 +12031,8 @@ static void R3RRelocateFrontIdentity(Train *from, Train *to, bool owner_moved_by
 	const uint32_t kept_pool_schedule = to->r3r_pool_schedule;
 	const uint16_t kept_pool_station = to->r3r_pool_station;
 	const uint16_t kept_pool_yard = to->r3r_pool_yard;
+	/* R3R (第 654 轮): 分配得排程也属于段身份，拷贝后照原样还原。 */
+	OrderList *const kept_assigned_orders = to->r3r_assigned_orders;
 	const uint16_t kept_priority = to->r3r_priority;
 
 	/* R3R (第 144 轮 / 需求贰): 名字属于段头车自己。下面的
@@ -11999,6 +12106,7 @@ static void R3RRelocateFrontIdentity(Train *from, Train *to, bool owner_moved_by
 	to->r3r_pool_schedule = kept_pool_schedule;
 	to->r3r_pool_station = kept_pool_station;
 	to->r3r_pool_yard = kept_pool_yard;
+	to->r3r_assigned_orders = kept_assigned_orders;
 	to->r3r_priority = kept_priority;
 
 	/* orders 与订单位置。机车 orders 独有、不与他人共享,Couple 的 orders 交接
@@ -12038,6 +12146,8 @@ static void R3RRelocateFrontIdentity(Train *from, Train *to, bool owner_moved_by
 		std::swap(to->r3r_pool_schedule, from->r3r_pool_schedule);
 		std::swap(to->r3r_pool_station, from->r3r_pool_station);
 		std::swap(to->r3r_pool_yard, from->r3r_pool_yard);
+		/* R3R (第 654 轮): 分配得排程同属段身份，随链头身份迁移。 */
+		std::swap(to->r3r_assigned_orders, from->r3r_assigned_orders);
 		std::swap(to->r3r_priority, from->r3r_priority);
 	}
 
@@ -22019,6 +22129,9 @@ void R3RUpdateStateChecksum()
 		const uint64_t backup_orders = R3ROrderListIndexOrZero(v->orders_backup, r3r_live_orders);
 		const uint64_t pool_orders   = R3ROrderListIndexOrZero(v->r3r_pool_orders, r3r_live_orders);
 		UpdateStateChecksum((idx << 40) ^ (follow_orders << 20) ^ backup_orders ^ (pool_orders << 8));
+		/* R3R (第 654 轮): 段级分配得排程指针（只取池编号）也进校验和，两端必须一致。 */
+		const uint64_t assigned_orders = R3ROrderListIndexOrZero(v->r3r_assigned_orders, r3r_live_orders);
+		UpdateStateChecksum((idx << 40) ^ (assigned_orders << 8) ^ 0x36);
 		UpdateStateChecksum((idx << 40) ^ ((uint64_t)v->r3r_follow_owner.base()) ^
 				((uint64_t)v->unitnumber_backup << 16) ^
 				((uint64_t)v->group_id_backup.base() << 32) ^
@@ -22332,6 +22445,7 @@ static bool R3RVehicleHasSyncState(const Vehicle *v)
 	return v->r3r_follow_orders != nullptr ||
 			v->r3r_follow_owner != VehicleID::Invalid() ||
 			v->r3r_pool_orders != nullptr ||
+			v->r3r_assigned_orders != nullptr ||
 			/* R3R (第 650 轮, REG-650-C): 这几个字段 R3VP 会写（见 R3RHasParkState），
 			 * 这里漏了会导致"只带这些字段的链"读档被判成无 R3R 状态而走重建规范化，
 			 * 与服务端运行期保态不一致。两处判据必须同源。 */

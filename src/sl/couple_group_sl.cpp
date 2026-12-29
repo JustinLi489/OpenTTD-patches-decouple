@@ -152,6 +152,8 @@ static const NamedSaveLoad _r3r_park_desc[] = {
 	 * （自有 → 调度池 → 耦合方），而耦合会把 follow_orders 覆盖掉，没有这一格
 	 * 池层就整层丢失，归还时还会拿耦合方的表去释放池坑位。表驱动读写，旧档读回 nullptr。 */
 	NSL("pool_orders",          SLE_REF(Vehicle, r3r_pool_orders, REF_ORDERLIST)),
+	/* R3R (第 654 轮): 段级独立「分配得排程」。表驱动读写，旧存档没有这个键 ⇒ 读回 nullptr。 */
+	NSL("assigned_orders",      SLE_REF(Vehicle, r3r_assigned_orders, REF_ORDERLIST)),
 	/* R3R (第 611 轮): 池表进度单独存放，不再借用自有表的书签。 */
 	NSL("pool_real_index",      SLE_VAR(Vehicle, r3r_pool_real_index, SLE_VEHORDERID)),
 	NSL("pool_implicit_index",  SLE_VAR(Vehicle, r3r_pool_implicit_index, SLE_VEHORDERID)),
@@ -202,6 +204,7 @@ static bool R3RHasParkState(const Vehicle *v)
 	return v->r3r_follow_orders != nullptr ||
 			v->r3r_follow_owner != VehicleID::Invalid() ||
 			v->r3r_pool_orders != nullptr ||
+			v->r3r_assigned_orders != nullptr ||
 			v->r3r_pool_real_index != INVALID_VEH_ORDER_ID ||
 			v->r3r_pool_implicit_index != INVALID_VEH_ORDER_ID ||
 			v->r3r_pool_timetable_index != INVALID_VEH_ORDER_ID ||
@@ -253,6 +256,8 @@ static void Load_R3VP()
 		v->r3r_pool_schedule = R3R_POOL_CLAIM_NO_SCHEDULE;
 		v->r3r_pool_station = R3R_POOL_CLAIM_NO_STATION;
 		v->r3r_pool_yard = R3R_POOL_CLAIM_NO_YARD;
+		/* R3R (第 654 轮): 同口径，旧存档没有 assigned_orders 键时显式归零。 */
+		v->r3r_assigned_orders = nullptr;
 	}
 
 	int index;
@@ -301,6 +306,7 @@ static void Save_R3VP()
 				v->r3r_pool_yard = R3R_POOL_CLAIM_NO_YARD;
 			}
 		}
+		if (v->r3r_assigned_orders != nullptr && !R3ROrderListIsLive(v->r3r_assigned_orders)) v->r3r_assigned_orders = nullptr;
 		if (v->r3r_pool_orders != nullptr && !R3ROrderListIsLive(v->r3r_pool_orders)) {
 			v->r3r_pool_orders = nullptr;
 			v->r3r_pool_real_index = INVALID_VEH_ORDER_ID;
@@ -326,7 +332,7 @@ static void Ptrs_R3VP()
 		 * 一个已经不存在的池索引（挂起表先于本车被销毁）。IntToReference() 遇到
 		 * 这种值会 abort 整个读档，所以要在指针解析**之前**清掉。
 		 * 此刻字段里还是原始整数 "索引 + 1"（见 ReferenceToInt()）。 */
-		for (OrderList **slot : { &v->orders_backup, &v->r3r_follow_orders, &v->r3r_pool_orders }) {
+		for (OrderList **slot : { &v->orders_backup, &v->r3r_follow_orders, &v->r3r_pool_orders, &v->r3r_assigned_orders }) {
 			const size_t raw = (size_t)*slot;
 			if (raw != 0 && !OrderList::IsValidID(raw - 1)) *slot = nullptr;
 		}

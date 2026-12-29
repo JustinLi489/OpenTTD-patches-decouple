@@ -4174,12 +4174,12 @@ STR_R3R_SCHEDULE_NEW_TOOLTIP                                    :{BLACK}Create a
 STR_R3R_SCHEDULE_DELETE                                         :{BLACK}Delete
 STR_R3R_SCHEDULE_DELETE_TOOLTIP                                 :{BLACK}Delete the selected loose schedule from the pool
 STR_R3R_SCHEDULE_ASSIGN                                         :{BLACK}Assign
-STR_R3R_SCHEDULE_ASSIGN_TOOLTIP                                 :{BLACK}Pick a train which should run the selected schedule
+STR_R3R_SCHEDULE_ASSIGN_TOOLTIP                                 :{BLACK}Pick a train whose control segment should take the selected schedule as its assigned schedule
 STR_R3R_SCHEDULE_ASSIGN_PICK_TITLE                              :{BLACK}Assign schedule: {RAW_STRING}
-STR_R3R_SCHEDULE_ASSIGN_PICK_TOOLTIP                            :{BLACK}Pick the train which should run this schedule. Only the schedule pointer of the train is changed; nothing is copied
+STR_R3R_SCHEDULE_ASSIGN_PICK_TOOLTIP                            :{BLACK}Pick the train whose control segment should take this schedule as its assigned schedule. The own schedule is kept; nothing is copied
 STR_R3R_SCHEDULE_ASSIGN_PICK_EMPTY                              :{BLACK}None of your trains can run this schedule
 STR_R3R_SCHEDULE_ASSIGN_ROW                                     :{RAW_STRING} ({RAW_STRING})
-STR_R3R_SCHEDULE_HINT                                           :{BLACK}Assigning only re-points the train's schedule pointer: the train and every other user run the very same schedule. Nothing is copied, so editing it changes it for all of them
+STR_R3R_SCHEDULE_HINT                                           :{BLACK}Assigning sets the assigned schedule of the train's control segment; the own schedule is kept as the fallback. Exiting the assignment returns to the own schedule; nothing is copied
 STR_R3R_SCHEDULE_ROW_OWNED                                      :{RAW_STRING}: {NUM} orders
 STR_R3R_SCHEDULE_ROW_OWNED_SHARED                               :{RAW_STRING}: {NUM} orders, {NUM} trains
 STR_R3R_SCHEDULE_ROW_LOOSE                                      :Loose schedule: {NUM} orders
@@ -4222,7 +4222,7 @@ STR_R3R_SCHEDULE_USERS_CAPTION_ASSIGNED                         :{BLACK}Segments
 STR_R3R_SCHEDULE_USERS_CAPTION_STATION                          :{BLACK}Segments assigned this schedule from this yard: {RAW_STRING}
 STR_R3R_SCHEDULE_USERS_EMPTY                                    :{BLACK}No matching segments
 STR_R3R_SCHEDULE_USERS_ROW                                      :{BLACK}Segment {NUM}/{NUM}: {RAW_STRING} (unit {NUM})
-STR_R3R_SCHEDULE_USERS_TOOLTIP                                  :{BLACK}Lists the matching segments; foreign companies' segments are listed read-only. Click a row to open the orders window of that segment's train
+STR_R3R_SCHEDULE_USERS_TOOLTIP                                  :{BLACK}Lists the matching segments; foreign companies' segments are listed read-only. Click a row to open the vehicle view window of that segment's train
 STR_R3R_SCHEDULE_PUBLIC                                         :Public
 STR_R3R_SCHEDULE_PUBLIC_TOOLTIP                                 :{BLACK}Let other companies point their trains at this schedule
 STR_R3R_SCHEDULE_UNNAMED                                        :Unnamed schedule
@@ -5161,7 +5161,7 @@ STR_ORDERS_STOP_SHARING_TOOLTIP                                 :{BLACK}Stop sha
 STR_ORDERS_R3R_EXIT_ASSIGNED_SCHEDULE                           :{BLACK}Leave assigned schedule
 STR_ORDERS_R3R_EXIT_ASSIGNED_TOOLTIP                            :{BLACK}Leave the schedule currently assigned to this train and return to its own schedule. If it runs a dispatch pool schedule, its slot is released as well
 STR_ORDERS_R3R_MANUAL_ASSIGN_SCHEDULE                           :{BLACK}Manually assign schedule
-STR_ORDERS_R3R_MANUAL_ASSIGN_TOOLTIP                            :{BLACK}Open the schedule pool to manually assign one of its schedules to this train
+STR_ORDERS_R3R_MANUAL_ASSIGN_TOOLTIP                            :{BLACK}Pick a schedule to assign to the control segment of this train
 
 STR_ORDERS_GO_TO_BUTTON                                         :{BLACK}Go To
 STR_ORDER_GO_TO_NEAREST_DEPOT                                   :Go to nearest depot

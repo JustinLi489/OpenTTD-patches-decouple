@@ -57,6 +57,31 @@
 
 extern Owner R3RGetChainControlOwner(const Vehicle *v);
 
+/**
+ * R3R (第 656 轮, 五层排程模型): 这辆车此刻「正执行排程」的来源层是分配得还是自有?
+ *
+ * 按 GetEffectiveOrders() 的同一优先级解析，不做指针相等猜测：
+ *  1) 仍在耦合借用 (r3r_follow_orders 非空且非旧池层): 借用得 = 控制段正执行，
+ *     于是来源层跟随控制段——控制段有分配得则为分配得，否则为自有；
+ *  2) 旧调度池层 (r3r_follow_pool): 历史上属于分配得层，视为分配得；
+ *  3) 未借用: 本段 r3r_assigned_orders 非空即分配得层，否则自有层。
+ *
+ * @param v 要查询的列车车节（任意一节即可，非列车返回 false）。
+ * @return true = 正执行排程来自「分配得排程」层；false = 来自「自有排程」层。
+ */
+static bool R3RScheduleDrivenIsAssigned(const Vehicle *v)
+{
+	if (v == nullptr || v->type != VehicleType::Train) return false;
+	const Train *const t = Train::From(v);
+	if (t->r3r_follow_orders != nullptr) {
+		if (t->r3r_follow_pool) return true;
+		const Train *const control = R3RGetChainControlSegmentOf(t);
+		if (control != nullptr && control != t) return control->r3r_assigned_orders != nullptr;
+		return t->r3r_assigned_orders != nullptr;
+	}
+	return t->r3r_assigned_orders != nullptr;
+}
+
 enum CargoTypeOrdersWindowVariant {
 	CTOWV_LOAD   = 0,
 	CTOWV_UNLOAD = 1,
@@ -2668,10 +2693,13 @@ private:
 		if (this->selected_order != this->GetNumOrdersOfHost()) return;
 		const Vehicle *const r3r_head = this->vehicle->First();
 		if (r3r_head == nullptr || !r3r_head->IsFrontEngine()) return;
-		if (r3r_head->IsR3RFollower()) {
+		const Train *const r3r_control = R3RGetChainControlSegmentOf(r3r_head);
+		if (r3r_control != nullptr && r3r_control->r3r_assigned_orders != nullptr) {
+			/* R3R (第 654 轮, C-3): 只清控制段的分配得排程，不拆借用得层。 */
 			Command<Commands::ExitR3RSchedule>::Post(STR_ERROR_CAN_T_DO_THIS, r3r_head->index.base());
 		} else {
-			ShowR3RScheduleWindow(R3RGetChainControlOwner(r3r_head), r3r_head->index);
+			/* R3R (第 654 轮, C-1=a): 弹出排程选择器（本公司排程/无主排程/别家公开排程）。 */
+			ShowR3RScheduleAssignToTrainWindow(R3RGetChainControlOwner(r3r_head), r3r_head->index);
 		}
 		this->UpdateButtonState();
 	}
@@ -3003,8 +3031,10 @@ public:
 					this->selected_order == this->GetNumOrdersOfHost());
 			r3r_sched_sel->SetDisplayedPlane(show_r3r_sched_action ? 1 : 0);
 			if (show_r3r_sched_action) {
-				const Vehicle *const r3r_head = this->vehicle->First();
-				const bool r3r_assigned = (r3r_head != nullptr && r3r_head->IsR3RFollower());
+				/* R3R (第 654 轮, 五层排程模型): 「退出分配排程」只在控制段有「分配得排程」
+				 * 时提供；不再以 IsR3RFollower()（把耦合借用也算进来）为判据。 */
+				const Train *const r3r_control = R3RGetChainControlSegmentOf(this->vehicle->First());
+				const bool r3r_assigned = (r3r_control != nullptr && r3r_control->r3r_assigned_orders != nullptr);
 				if (NWidgetCore *btn = this->GetWidget<NWidgetCore>(WID_O_R3R_SCHED_ACTION); btn != nullptr) {
 					btn->SetStringTip(r3r_assigned ? STR_ORDERS_R3R_EXIT_ASSIGNED_SCHEDULE : STR_ORDERS_R3R_MANUAL_ASSIGN_SCHEDULE,
 							r3r_assigned ? STR_ORDERS_R3R_EXIT_ASSIGNED_TOOLTIP : STR_ORDERS_R3R_MANUAL_ASSIGN_TOOLTIP);
@@ -3565,10 +3595,12 @@ public:
 			const OrderList *const ol = this->GetOrders();
 			const TextColour colour = (i == this->selected_order) ? TextColour::White : TextColour::Black;
 			if (ol != nullptr && !ol->GetR3RScheduleName().empty()) {
-				/* R3R: a named schedule shows its name, sharing state and whether this train runs
-				 * its own schedule or one assigned to it (borrowed from a consist or dispatch pool). */
+				/* R3R (第 656 轮, 五层排程模型): 让正执行排程自己说明来源层——按
+				 * GetEffectiveOrders() 的优先级解析（借用得→分配得→自有），不再做指针相等
+				 * 猜测；即使分配得表与自有表恰好是同一张，也按层优先级正确标注。 */
 				const std::string shared = GetString(ol->IsShared() ? STR_ORDERS_END_NAMED_SHARED : STR_ORDERS_END_NAMED_NOT_SHARED);
-				const std::string origin = GetString(this->vehicle->IsR3RFollower() ? STR_ORDERS_END_NAMED_ASSIGNED_SCHEDULE : STR_ORDERS_END_NAMED_OWN_SCHEDULE);
+				const bool r3r_is_assigned = R3RScheduleDrivenIsAssigned(this->vehicle);
+				const std::string origin = GetString(r3r_is_assigned ? STR_ORDERS_END_NAMED_ASSIGNED_SCHEDULE : STR_ORDERS_END_NAMED_OWN_SCHEDULE);
 				DrawString(rtl ? ir.left : middle, rtl ? middle : ir.right, y,
 						GetString(STR_ORDERS_END_OF_NAMED_ORDERS, ol->GetR3RScheduleName(), shared, origin), colour);
 			} else {

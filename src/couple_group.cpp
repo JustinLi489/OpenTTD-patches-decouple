@@ -841,18 +841,25 @@ static void R3RSegmentAssignedBorrowedOf(const Vehicle *seg, const OrderList *&a
 	borrowed = nullptr;
 	if (seg == nullptr) return;
 
-	/* 指针二：调度池分配来的表（跑着时在 follow_orders + follow_pool，耦合期间挂起在 r3r_pool_orders）。 */
-	if (seg->r3r_follow_pool && seg->r3r_follow_orders != nullptr) {
+	/* 指针二：第 654 轮五层模型——段级独立「分配得排程」优先；旧调度池层作为兼容
+	 * 回退（跑着时在 follow_orders + follow_pool，耦合期间挂起在 r3r_pool_orders）。 */
+	if (seg->r3r_assigned_orders != nullptr) {
+		assigned = seg->r3r_assigned_orders;
+	} else if (seg->r3r_follow_pool && seg->r3r_follow_orders != nullptr) {
 		assigned = seg->r3r_follow_orders;
 	} else if (seg->r3r_pool_orders != nullptr) {
 		assigned = seg->r3r_pool_orders;
 		parked = true;
 	}
-	/* 指针三：耦合借用（跟着别段的表，且不是调度池表）。旧档借用布局把借来的表放在 orders。 */
-	if (seg->r3r_follow_orders != nullptr && !seg->r3r_follow_pool) {
-		borrowed = seg->r3r_follow_orders;
-	} else if (!seg->IsR3RFollower() && seg->r3r_orders_borrowed && seg->orders_backup != nullptr) {
-		borrowed = seg->orders;
+	/* 指针三：耦合借用（跟着别段的表，且不是调度池表）。玩家 2026-12-29 纠正：
+	 * 非链头段没有借用得排程（恒为空），所以只有链头才可能报告借用。旧档借用
+	 * 布局把借来的表放在 orders。 */
+	if (seg == seg->First()) {
+		if (seg->r3r_follow_orders != nullptr && !seg->r3r_follow_pool) {
+			borrowed = seg->r3r_follow_orders;
+		} else if (!seg->IsR3RFollower() && seg->r3r_orders_borrowed && seg->orders_backup != nullptr) {
+			borrowed = seg->orders;
+		}
 	}
 }
 
@@ -1305,6 +1312,19 @@ void R3RForgetOrderList(const OrderList *ol)
 	 * r3r_pool_orders 与旧存档/旧构建留下的陈旧指针。 */
 	for (Vehicle *v : Vehicle::Iterate()) {
 		if (v->orders_backup == ol) v->orders_backup = nullptr;
+		/* R3R (第 654 轮): 段级分配得排程若指向即将销毁的表，摘掉指针（表已不存在，
+		 * 不能留下悬垂指针；正执行随之落回自有排程）。 */
+		if (v->r3r_assigned_orders == ol) {
+			v->r3r_assigned_orders = nullptr;
+			/* 表已销毁，正执行落回自有/当前驱动表：夹一下活索引，避免沿用已释放表的坐标。 */
+			if (v->r3r_follow_orders == nullptr) {
+				const OrderList *const own = (v->orders != nullptr) ? v->orders : v->orders_backup;
+				const uint n = (own != nullptr) ? own->GetNumOrders() : 0;
+				if (n == 0 || v->cur_real_order_index >= n) v->cur_real_order_index = 0;
+				if (n == 0 || v->cur_implicit_order_index >= n) v->cur_implicit_order_index = 0;
+				if (n == 0 || v->cur_timetable_order_index >= n) v->cur_timetable_order_index = v->cur_real_order_index;
+			}
+		}
 		/* R3R (第 653 轮, KI-881): 这张表若正被某车当作调度池坑位占用（跑着池表，
 		 * 或耦合期间挂起在 r3r_pool_orders），销毁前先把坑位还掉，否则 issued 永久泄漏。 */
 		const bool pool_holder = (v->r3r_follow_pool && v->r3r_follow_orders == ol) ||

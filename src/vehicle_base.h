@@ -427,7 +427,12 @@ public:
 	 * script queries. Keep using `orders` for ownership (destruction, FreeChain hand-over,
 	 * shared registration, save/load).
 	 */
-	OrderList *GetEffectiveOrders() const { return this->r3r_follow_orders != nullptr ? this->r3r_follow_orders : this->orders; }
+	OrderList *GetEffectiveOrders() const
+	{
+		if (this->r3r_follow_orders != nullptr) return this->r3r_follow_orders;
+		if (this->r3r_assigned_orders != nullptr) return this->r3r_assigned_orders;
+		return this->orders;
+	}
 	/** R3R (KI-465 修法 D): is this vehicle executing somebody else's order list? */
 	bool IsR3RFollower() const { return this->r3r_follow_orders != nullptr; }
 
@@ -453,6 +458,17 @@ public:
 	 * SAVED by the R3VP chunk.
 	 */
 	OrderList *r3r_pool_orders = nullptr;
+	/**
+	 * R3R (第 654 轮, 五层排程模型): 该段的「分配得排程」。
+	 *
+	 * 独立于自有排程 (orders)、借用得 (r3r_follow_orders) 与旧调度池层
+	 * (r3r_pool_orders)。段的正执行排程 = 分配得非空则分配得，否则自有排程；
+	 * 链头在不是控制段时借用的排程 (r3r_follow_orders) 仍是链执行排程的承载。
+	 * 分配得指针挂在段上，随段走；段后来不是控制段时仍保留在它自己的车体上。
+	 * 由「分配排程 / 退出分配排程」维护，不覆盖自有排程。
+	 * SAVED by the R3VP chunk.
+	 */
+	OrderList *r3r_assigned_orders = nullptr;
 	/* R3R (第 611 轮): progress of the parked dispatch-pool schedule.
 	 * orders_backup_*_index belongs to the vehicle's OWN table (bookmarked at dispatch claim and
 	 * needed by R3RReturnDispatchPool's D-4 next-order calculation), so the pool position needs

@@ -222,6 +222,8 @@ static void R3RMarketTransferChain(Vehicle *head, CompanyID seller, CompanyID bu
 		u->r3r_follow_owner = VehicleID::Invalid();
 		u->r3r_follow_pool = false;
 		u->r3r_pool_orders = nullptr;
+		/* R3R (第 654 轮): 卖车时分配得排程一并脱离（表本身留在池里/属原主）。 */
+		u->r3r_assigned_orders = nullptr;
 		u->r3r_pool_real_index = INVALID_VEH_ORDER_ID;
 		u->r3r_pool_implicit_index = INVALID_VEH_ORDER_ID;
 		u->r3r_pool_timetable_index = INVALID_VEH_ORDER_ID;

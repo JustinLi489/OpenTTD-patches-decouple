@@ -797,6 +797,18 @@ struct R3RSegmentScheduleInfo {
 /** R3R (第 653 轮, 需求3): 按链序枚举一条链的全部段及其三条排程指针。 */
 std::vector<R3RSegmentScheduleInfo> R3RGetChainSegmentSchedules(const Vehicle *chain);
 
+/** R3R (第 654 轮): 返回 \a v 所在链的控制段（r3r_priority 最小的段头）。 */
+struct Train;
+Train *R3RGetChainControlSegmentOf(const Vehicle *v);
+
+/** R3R (第 654 轮): 把 \a list 设为链的控制段的「分配得排程」并同步链执行排程；
+ * 不改写自有排程。 */
+void R3RApplyControlAssignedSchedule(Train *chain, OrderList *list, const char *tag);
+
+/** R3R (第 654 轮): 清空链的控制段的「分配得排程」，使正执行落回自有排程并同步链；
+ * 不拆除借用得层。 */
+void R3RApplyControlUnassignSchedule(Train *chain, const char *tag);
+
 /** R3R (第 653 轮, 需求3): 枚举全存档所有列车链的每一个段。 */
 std::vector<R3RSegmentScheduleInfo> R3RGetAllSegmentSchedules();
 

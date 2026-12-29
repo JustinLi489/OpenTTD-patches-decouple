@@ -75,16 +75,12 @@ std::string R3RScheduleLabelOf(const OrderList *ol)
 	return GetString(STR_R3R_SCHEDULE_UNNAMED);
 }
 
-/** R3R (第 653 轮, 需求3): 进入给定排程的编辑窗口（有主→首车订单窗口；无主→无主排程编辑器）。 */
+/** R3R (第 654 轮, 玩家口径): 所有 R3R 排程编辑入口一律进入无主排程编辑器
+ * （直接编辑该 OrderList），无论它是否有主、是否正被执行；原生小窗上的图标入口例外。 */
 void R3RShowScheduleEditorFor(const OrderList *ol)
 {
 	if (ol == nullptr) return;
-	const Vehicle *const first = ol->GetFirstSharedVehicle();
-	if (first != nullptr) {
-		ShowOrdersWindow(first);
-	} else {
-		ShowR3RScheduleEditor(const_cast<OrderList *>(ol));
-	}
+	ShowR3RScheduleEditor(const_cast<OrderList *>(ol));
 }
 
 static constexpr NWidgetPart _nested_r3r_schedule_widgets[] = {
@@ -422,14 +418,9 @@ public:
 			case WID_SCHED_EDIT: {
 				const OrderList *const ol = this->GetSelectedList();
 				if (ol == nullptr || !this->CanEdit() || !this->IsOwnSchedule(ol)) break;
-				const Vehicle *const first = ol->GetFirstSharedVehicle();
-				if (first != nullptr) {
-					ShowOrdersWindow(first);
-				} else {
-					/* R3R (第 421 轮, C-8 / E-2): a loose schedule has no vehicle at all,
-					 * so it is edited through the dedicated order editor. */
-					ShowR3RScheduleEditor(const_cast<OrderList *>(ol));
-				}
+				/* R3R (第 654 轮, 玩家口径): 排程池的「编辑排程」也统一走无主排程编辑器，
+				 * 不再因排程“有主”而切到车辆订单窗口。 */
+				ShowR3RScheduleEditor(const_cast<OrderList *>(ol));
 				break;
 			}
 
@@ -718,6 +709,162 @@ static void ShowR3RScheduleAssignWindow(CompanyID company, OrderListID schedule)
 	BringWindowToFrontById(WindowClass::R3RSchedule, 1);
 }
 
+/**
+ * R3R (第 654 轮, 玩家口径 C-1=a): 为列车选择「指定排程」的窗口。
+ *
+ * 订单窗口结束行「分配排程」点击后打开：列出本公司排程、无主排程，以及别家公司
+ * 的公开排程（R3RScheduleAccessibleBy），点选即把该排程设为控制段的「分配得排程」。
+ * 挂在 WindowClass::R3RSchedule 的 3 号窗口下。
+ */
+static constexpr NWidgetPart _nested_r3r_schedule_assign_to_train_widgets[] = {
+	NWidget(NWID_HORIZONTAL),
+		NWidget(WWT_CLOSEBOX, Colours::Grey),
+		NWidget(WWT_CAPTION, Colours::Grey, WID_SCHED_AS_CAPTION), SetStringTip(STR_ORDERS_R3R_MANUAL_ASSIGN_SCHEDULE, STR_TOOLTIP_WINDOW_TITLE_DRAG_THIS),
+		NWidget(WWT_SHADEBOX, Colours::Grey),
+		NWidget(WWT_STICKYBOX, Colours::Grey),
+	EndContainer(),
+
+	NWidget(NWID_HORIZONTAL),
+		NWidget(WWT_PANEL, Colours::Grey, WID_SCHED_AS_LIST), SetMinimalSize(340, 110), SetResize(1, 10), SetToolTip(STR_R3R_SCHEDULE_ASSIGN_PICK_TOOLTIP), SetScrollbar(WID_SCHED_AS_SCROLLBAR), EndContainer(),
+		NWidget(NWID_VSCROLLBAR, Colours::Grey, WID_SCHED_AS_SCROLLBAR),
+	EndContainer(),
+
+	NWidget(NWID_HORIZONTAL),
+		NWidget(WWT_PANEL, Colours::Grey), SetMinimalSize(0, 0), SetResize(1, 0), SetFill(1, 0), EndContainer(),
+		NWidget(WWT_RESIZEBOX, Colours::Grey),
+	EndContainer(),
+};
+
+/** R3R (第 654 轮): the "pick a schedule for this train" window. */
+struct R3RScheduleAssignToTrainWindow : Window {
+private:
+	Scrollbar *scroll = nullptr;
+	CompanyID company = CompanyID::Invalid();
+	VehicleID veh = VehicleID::Invalid();
+	std::vector<OrderListID> rows;
+
+	void Rebuild()
+	{
+		this->rows.clear();
+		for (OrderList *ol : OrderList::Iterate()) {
+			if (ol == nullptr) continue;
+			const Vehicle *const first = ol->GetFirstSharedVehicle();
+			if (first != nullptr && first->type != VehicleType::Train) continue;
+			if (!R3RScheduleAccessibleBy(ol, this->company)) continue;
+			this->rows.push_back(ol->index);
+		}
+		this->scroll->SetCount(this->rows.size());
+	}
+
+public:
+	void SetTarget(CompanyID new_company, VehicleID new_veh)
+	{
+		this->company = new_company;
+		this->veh = new_veh;
+		this->Rebuild();
+		this->SetDirty();
+	}
+
+	R3RScheduleAssignToTrainWindow(WindowDesc &desc, CompanyID company, VehicleID veh) : Window(desc), company(company), veh(veh)
+	{
+		this->CreateNestedTree();
+		this->scroll = this->GetScrollbar(WID_SCHED_AS_SCROLLBAR);
+		this->FinishInitNested(3);
+	}
+
+	void OnInit() override
+	{
+		this->owner = Company::IsValidID(this->company) ? this->company : _local_company;
+		this->company = static_cast<CompanyID>(this->owner);
+		this->Rebuild();
+	}
+
+	void UpdateWidgetSize(WidgetID widget, Dimension &size, const Dimension &padding, Dimension &fill, Dimension &resize) override
+	{
+		if (widget == WID_SCHED_AS_LIST) {
+			resize.height = GetCharacterHeight(FontSize::Normal) + 2;
+			size.height = resize.height * 10 + WidgetDimensions::scaled.framerect.Vertical();
+		}
+	}
+
+	void DrawWidget(const Rect &r, WidgetID widget) const override
+	{
+		if (widget != WID_SCHED_AS_LIST) return;
+		const Rect ir = r.Shrink(WidgetDimensions::scaled.framerect);
+		if (this->rows.empty()) {
+			DrawString(ir.left, ir.right, ir.top, STR_R3R_SCHEDULE_EMPTY);
+			return;
+		}
+		const NWidgetBase *const list_widget = this->GetWidget<NWidgetBase>(WID_SCHED_AS_LIST);
+		const int step = (list_widget != nullptr && list_widget->resize_y > 0) ? static_cast<int>(list_widget->resize_y) : (GetCharacterHeight(FontSize::Normal) + 2);
+		int y = ir.top;
+		for (int i = this->scroll->GetPosition(); i < static_cast<int>(this->rows.size()) && this->scroll->IsVisible(i); i++, y += step) {
+			const OrderList *const ol = OrderList::GetIfValid(this->rows[i]);
+			if (ol == nullptr) continue;
+			int left = ir.left;
+			const CompanyID owner = ol->GetR3RScheduleOwner();
+			if (Company::IsValidID(owner)) {
+				GfxFillRect(left, y + 2, left + 3, y + step - 3, GetColourGradient(Company::Get(owner)->colour, Shade::Dark));
+				left += 7;
+			}
+			DrawString(left, ir.right, y, R3RScheduleLabelOf(ol), TextColour::White);
+		}
+	}
+
+	void OnResize() override
+	{
+		this->scroll->SetCapacityFromWidget(this, WID_SCHED_AS_LIST, WidgetDimensions::scaled.framerect.Vertical());
+	}
+
+	void OnPaint() override
+	{
+		this->DrawWidgets();
+	}
+
+	void OnInvalidateData(int data = 0, bool gui_scope = true) override
+	{
+		if (!gui_scope) return;
+		this->Rebuild();
+		this->SetDirty();
+	}
+
+	void OnClick(Point pt, WidgetID widget, int click_count) override
+	{
+		if (widget != WID_SCHED_AS_LIST) return;
+		const size_t sel = this->scroll->GetScrolledRowFromWidget(pt.y, this, WID_SCHED_AS_LIST, WidgetDimensions::scaled.framerect.top);
+		if (sel == Scrollbar::npos || sel >= this->rows.size()) return;
+		const Vehicle *const v = Vehicle::GetIfValid(this->veh);
+		const OrderList *const ol = OrderList::GetIfValid(this->rows[sel]);
+		if (v == nullptr || ol == nullptr) {
+			this->Close();
+			return;
+		}
+		if (this->company != _local_company) return;
+		Command<Commands::AssignR3RSchedule>::Post(STR_ERROR_CAN_T_DO_THIS, v->index.base(), ol->index.base());
+		this->Close();
+	}
+};
+
+static WindowDesc _r3r_schedule_assign_to_train_desc(__FILE__, __LINE__,
+	WindowPosition::Center, "r3r_schedule_assign_to_train", 340, 170,
+	WindowClass::R3RSchedule, WindowClass::None,
+	{}, _nested_r3r_schedule_assign_to_train_widgets
+);
+
+void ShowR3RScheduleAssignToTrainWindow(CompanyID company, VehicleID veh)
+{
+	if (!Company::IsValidID(company)) company = _local_company;
+	if (!Vehicle::IsValidID(veh)) return;
+
+	R3RScheduleAssignToTrainWindow *w = static_cast<R3RScheduleAssignToTrainWindow *>(FindWindowById(WindowClass::R3RSchedule, 3));
+	if (w == nullptr) {
+		new R3RScheduleAssignToTrainWindow(_r3r_schedule_assign_to_train_desc, company, veh);
+		return;
+	}
+	w->SetTarget(company, veh);
+	BringWindowToFrontById(WindowClass::R3RSchedule, 3);
+}
+
 /* R3R (第 653 轮, 需求3): 排程使用者（段）列表窗口。
  *
  * 「自用该排程的段」列出所有自有排程 == 该排程的段；「分配得该排程的段」列出
@@ -886,7 +1033,9 @@ public:
 		const Vehicle *const seg = Vehicle::GetIfValid(this->rows[sel].id);
 		if (seg == nullptr) return;
 		const Vehicle *const head = seg->First();
-		if (head != nullptr) ShowOrdersWindow(head);
+		/* R3R (第 655 轮, 玩家要求): 点段行打开该列车的预览小窗口（可再进排程编辑/列车详情），
+		 * 不再直接打开订单窗口。 */
+		if (head != nullptr) ShowVehicleViewWindow(head);
 	}
 };
 
